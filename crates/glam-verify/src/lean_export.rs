@@ -872,9 +872,12 @@ fn term_mentions_any_below(term: &Term, cutoff: usize) -> bool {
 enum IndexDisjoint {
     TopNoMatch,
     TopDecide,
+    TopBytesDecide,
     NestedCases,
-    /// Outermost-last sequence of 0-based `injection` field offsets down to a `String` mismatch.
+    /// Outermost-last sequence of 0-based `injection` field offsets down to a `String`/`BitVec` mismatch.
     NestedInject(Vec<usize>),
+    /// Outermost-last sequence of 0-based `injection` field offsets down to a `ByteArray` mismatch.
+    NestedBytesInject(Vec<usize>),
 }
 
 impl IndexDisjoint {
@@ -882,6 +885,10 @@ impl IndexDisjoint {
         match self {
             Self::TopNoMatch => "(nomatch h_absurd)".into(),
             Self::TopDecide => "(False.elim (absurd h_absurd (by decide)))".into(),
+            Self::TopBytesDecide => {
+                "(False.elim (absurd (congrArg (fun b => b.data.toList) h_absurd) (by decide)))"
+                    .into()
+            }
             Self::NestedCases => "(False.elim (by cases h_absurd))".into(),
             Self::NestedInject(path) => {
                 let mut steps = String::new();
@@ -894,24 +901,46 @@ impl IndexDisjoint {
                 }
                 format!("(False.elim (by {steps}exact absurd h_absurd (by decide)))")
             }
+            Self::NestedBytesInject(path) => {
+                let mut steps = String::new();
+                for &skip in path.iter().rev() {
+                    steps.push_str("injection h_absurd with ");
+                    for _ in 0..skip {
+                        steps.push_str("_ ");
+                    }
+                    steps.push_str("h_absurd; ");
+                }
+                format!(
+                    "(False.elim (by {steps}exact absurd (congrArg (fun b => b.data.toList) h_absurd) (by decide)))"
+                )
+            }
         }
     }
 }
 
 /// Recursively prove structural disjointness between normalized index terms `ia` and `ra`
-/// (`R1V-S4-02`: handles top-level and nested `Ctor`/`Pair`/`Bool`/`Int`/`Str`/`Bytes`).
+/// (`R1V-S4-02`, `R1H-HA-03`/`HB-06`/`HC-04`: respects `!d.is_prop`, skips dependent `PSigma` `snd`
+/// and `Prop` `Exists`, short-circuits equal terms, and charges `work_budget`).
 fn check_indices_disjoint(
     env: &Env,
     indexed_inds: &BTreeMap<String, usize>,
     ia: &Term,
     ra: &Term,
     depth: usize,
-) -> Option<IndexDisjoint> {
-    if depth >= 32 {
-        return None;
+    work_budget: &mut usize,
+) -> Result<Option<IndexDisjoint>, String> {
+    if depth >= 32 || ia == ra {
+        return Ok(None);
     }
+    if *work_budget == 0 {
+        return Err("exceeded Lean export per-slot analysis work budget".into());
+    }
+    *work_budget -= 1;
     let ia_w = whnf(env, ia, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ia.clone());
     let ra_w = whnf(env, ra, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ra.clone());
+    if ia_w == ra_w {
+        return Ok(None);
+    }
     match (&ia_w, &ra_w) {
         (
             Term::Ctor {
@@ -926,75 +955,110 @@ fn check_indices_disjoint(
                 fields: f2,
                 ..
             },
-        ) if d1 == d2 => {
+        ) if d1 == d2 && env.get_inductive(d1).is_some_and(|d| !d.is_prop) => {
             if c1 != c2 {
-                return Some(if depth == 0 {
+                return Ok(Some(if depth == 0 {
                     IndexDisjoint::TopNoMatch
                 } else {
                     IndexDisjoint::NestedCases
-                });
+                }));
             }
             if f1.len() == f2.len() {
                 let idx_skip = indexed_inds.get(d1).copied().unwrap_or(0);
                 for (fi, (a, b)) in f1.iter().zip(f2.iter()).enumerate() {
-                    match check_indices_disjoint(env, indexed_inds, a, b, depth + 1) {
+                    match check_indices_disjoint(env, indexed_inds, a, b, depth + 1, work_budget)? {
                         Some(IndexDisjoint::TopDecide) => {
-                            return Some(IndexDisjoint::NestedInject(vec![idx_skip + fi]));
+                            return Ok(Some(IndexDisjoint::NestedInject(vec![idx_skip + fi])));
                         }
                         Some(IndexDisjoint::NestedInject(mut path)) => {
                             path.push(idx_skip + fi);
-                            return Some(IndexDisjoint::NestedInject(path));
+                            return Ok(Some(IndexDisjoint::NestedInject(path)));
                         }
-                        Some(_) => return Some(IndexDisjoint::NestedCases),
+                        Some(IndexDisjoint::TopBytesDecide) => {
+                            return Ok(Some(IndexDisjoint::NestedBytesInject(vec![idx_skip + fi])));
+                        }
+                        Some(IndexDisjoint::NestedBytesInject(mut path)) => {
+                            path.push(idx_skip + fi);
+                            return Ok(Some(IndexDisjoint::NestedBytesInject(path)));
+                        }
+                        Some(_) => return Ok(Some(IndexDisjoint::NestedCases)),
                         None => {}
                     }
                 }
             }
-            None
+            Ok(None)
         }
         (
             Term::Pair {
-                fst: a1, snd: b1, ..
+                fst: a1,
+                snd: b1,
+                sigma_ty: st1,
+                ..
             },
             Term::Pair {
                 fst: a2, snd: b2, ..
             },
         ) => {
-            for (fi, (a, b)) in [(a1.as_ref(), a2.as_ref()), (b1.as_ref(), b2.as_ref())]
-                .into_iter()
-                .enumerate()
-            {
-                match check_indices_disjoint(env, indexed_inds, a, b, depth + 1) {
+            let st_w = whnf(env, st1, EXPORT_WHNF_FUEL).unwrap_or_else(|_| (**st1).clone());
+            let (is_prop_sig, snd_dep) = match &st_w {
+                Term::Sigma { fst_ty, snd_ty, .. } => {
+                    let fst_is_prop = glam_kernel::infer_closed(env, fst_ty)
+                        .and_then(|s| whnf(env, &s, EXPORT_WHNF_FUEL))
+                        .is_ok_and(|s| matches!(s, Term::Sort(Sort::Prop)));
+                    let snd_dep = term_mentions_any_below(snd_ty, 1);
+                    let snd_is_prop = !snd_dep
+                        && glam_kernel::infer_closed(env, snd_ty)
+                            .and_then(|s| whnf(env, &s, EXPORT_WHNF_FUEL))
+                            .is_ok_and(|s| matches!(s, Term::Sort(Sort::Prop)));
+                    (fst_is_prop && snd_is_prop, snd_dep)
+                }
+                _ => (false, true),
+            };
+            if is_prop_sig {
+                return Ok(None);
+            }
+            let pairs: Vec<(usize, &Term, &Term)> = if snd_dep {
+                vec![(0, a1.as_ref(), a2.as_ref())]
+            } else {
+                vec![(0, a1.as_ref(), a2.as_ref()), (1, b1.as_ref(), b2.as_ref())]
+            };
+            for (fi, a, b) in pairs {
+                match check_indices_disjoint(env, indexed_inds, a, b, depth + 1, work_budget)? {
                     Some(IndexDisjoint::TopDecide) => {
-                        return Some(IndexDisjoint::NestedInject(vec![fi]));
+                        return Ok(Some(IndexDisjoint::NestedInject(vec![fi])));
                     }
                     Some(IndexDisjoint::NestedInject(mut path)) => {
                         path.push(fi);
-                        return Some(IndexDisjoint::NestedInject(path));
+                        return Ok(Some(IndexDisjoint::NestedInject(path)));
                     }
-                    Some(_) => return Some(IndexDisjoint::NestedCases),
+                    Some(IndexDisjoint::TopBytesDecide) => {
+                        return Ok(Some(IndexDisjoint::NestedBytesInject(vec![fi])));
+                    }
+                    Some(IndexDisjoint::NestedBytesInject(mut path)) => {
+                        path.push(fi);
+                        return Ok(Some(IndexDisjoint::NestedBytesInject(path)));
+                    }
+                    Some(_) => return Ok(Some(IndexDisjoint::NestedCases)),
                     None => {}
                 }
             }
-            None
+            Ok(None)
         }
-        (Term::BoolVal(b1), Term::BoolVal(b2)) if b1 != b2 => Some(if depth == 0 {
+        (Term::BoolVal(b1), Term::BoolVal(b2)) if b1 != b2 => Ok(Some(if depth == 0 {
             IndexDisjoint::TopNoMatch
         } else {
             IndexDisjoint::NestedCases
-        }),
+        })),
         (Term::IntVal(k1, v1), Term::IntVal(k2, v2))
             if k1 == k2 && k1.normalize(*v1) != k2.normalize(*v2) =>
         {
-            Some(if depth == 0 {
-                IndexDisjoint::TopDecide
-            } else {
-                IndexDisjoint::NestedCases
-            })
+            Ok(Some(IndexDisjoint::TopDecide))
         }
-        (Term::StrVal(s1), Term::StrVal(s2)) if s1 != s2 => Some(IndexDisjoint::TopDecide),
-        (Term::BytesVal(b1), Term::BytesVal(b2)) if b1 != b2 => Some(IndexDisjoint::NestedCases),
-        _ => None,
+        (Term::StrVal(s1), Term::StrVal(s2)) if s1 != s2 => Ok(Some(IndexDisjoint::TopDecide)),
+        (Term::BytesVal(b1), Term::BytesVal(b2)) if b1 != b2 => {
+            Ok(Some(IndexDisjoint::TopBytesDecide))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -1210,8 +1274,10 @@ fn build_export_env(
         let _ = env.register_inductive_group(vec![canonical_record_inductive_spec(name, fields)]);
     }
 
-    // Insert all `Abstract` and `Term` slot declarations first so `DataDecl` / `StructDecl`
-    // fields that reference type-alias slots resolve cleanly in `register_inductive_group`.
+    // Insert `Abstract` and `Term` slot declarations BEFORE `register_inductive_group`, keeping
+    // ONLY type-alias contracts transparent during registration (exact parity with `cache.rs` so
+    // deep value DAGs like `t0..t30` never exhaust `mentions_target` fuel during registration!).
+    let mut deferred_transparent: Vec<(String, Term, Term)> = Vec::new();
     for (sp, slot) in &obj.slots {
         let sym = sp.env_symbol();
         match slot {
@@ -1220,7 +1286,12 @@ fn build_export_env(
             }
             ResolvedSlot::Term { contract, .. } => {
                 if let Some(elab) = slot.elaborate_term(sp) {
-                    env.insert_transparent(GlobalKey::Slot(sym), contract.clone(), elab);
+                    if glam_obj::infer::is_type_alias_contract(contract) {
+                        env.insert_transparent(GlobalKey::Slot(sym), contract.clone(), elab);
+                    } else {
+                        env.insert_opaque(GlobalKey::Slot(sym.clone()), contract.clone());
+                        deferred_transparent.push((sym, contract.clone(), elab));
+                    }
                 } else {
                     env.insert_opaque(GlobalKey::Slot(sym), contract.clone());
                 }
@@ -1230,8 +1301,10 @@ fn build_export_env(
     }
 
     // Register all `DataDecl` and `StructDecl` slots in reverse-topological SCC order using
-    // `glam_obj::infer::partition_inductives_by_scc` (`H2`).
-    let mut items: Vec<IndGroupItem> = Vec::new();
+    // `glam_obj::infer::partition_inductives_by_scc` (`H2`), computing per-field substructural
+    // usages via `build_pre_mode_env` so `check_with_sorts` matches `glam-obj` (`R1H-HA-05`)!
+    let mut data_items: Vec<IndGroupItem> = Vec::new();
+    let mut nominal_structs: Vec<(String, glam_kernel::ResourceMode)> = Vec::new();
     for (sp, slot) in &obj.slots {
         let sym = sp.env_symbol();
         match slot {
@@ -1243,32 +1316,42 @@ fn build_export_env(
                 mode,
                 ..
             } => {
-                items.push(
+                data_items.push(
                     glam_kernel::InductiveSpec::new(sym, params.clone(), ctors.clone(), *mode)
                         .with_indices(indices.clone())
                         .with_prop(*is_prop),
                 );
             }
-            ResolvedSlot::StructDecl { fields, mode, .. } => {
-                let ctor_fields: Vec<(Usage, Term)> = fields
-                    .iter()
-                    .map(|(_, fty)| {
-                        let u = if mode.is_substructural() {
-                            Usage::One
-                        } else {
-                            Usage::Many
-                        };
-                        (u, fty.clone())
-                    })
-                    .collect();
-                items.push(glam_kernel::InductiveSpec::new(
-                    sym,
-                    Vec::new(),
-                    vec![CtorDecl::new("Mk", ctor_fields)],
-                    *mode,
-                ));
+            ResolvedSlot::StructDecl { mode, .. } => {
+                nominal_structs.push((sym, *mode));
             }
             _ => {}
+        }
+    }
+    let pre_mode_env = glam_obj::infer::build_pre_mode_env(&env, &data_items, &nominal_structs);
+    let mut items: Vec<IndGroupItem> = data_items;
+    for (sp, slot) in &obj.slots {
+        let sym = sp.env_symbol();
+        if let ResolvedSlot::StructDecl { fields, mode, .. } = slot {
+            let ctor_fields: Vec<(Usage, Term)> = fields
+                .iter()
+                .map(|(_, fty)| {
+                    let u = if mode.is_substructural()
+                        && glam_kernel::type_resource_mode(&pre_mode_env, fty).is_substructural()
+                    {
+                        Usage::One
+                    } else {
+                        Usage::Many
+                    };
+                    (u, fty.clone())
+                })
+                .collect();
+            items.push(glam_kernel::InductiveSpec::new(
+                sym,
+                Vec::new(),
+                vec![CtorDecl::new("Mk", ctor_fields)],
+                *mode,
+            ));
         }
     }
     for scc in partition_inductives_by_scc(&items, &env) {
@@ -1276,6 +1359,9 @@ fn build_export_env(
         if !group.is_empty() {
             let _ = env.register_inductive_group(group);
         }
+    }
+    for (sym, contract, elab) in deferred_transparent {
+        env.insert_transparent(GlobalKey::Slot(sym), contract, elab);
     }
     env
 }
@@ -3845,9 +3931,14 @@ impl<'a> TermExporter<'a> {
                                     index_args[j].shift(n_fields as isize, 0)
                                 };
                                 let ra = try_subst_params(raw_ra, &field_env, &mut subst_budget)?;
-                                if let Some(disj) =
-                                    check_indices_disjoint(self.env, self.indexed_inds, &ia, &ra, 0)
-                                {
+                                if let Some(disj) = check_indices_disjoint(
+                                    self.env,
+                                    self.indexed_inds,
+                                    &ia,
+                                    &ra,
+                                    0,
+                                    &mut self.work_budget,
+                                )? {
                                     witness = Some((eq_pos, disj));
                                     break;
                                 }
@@ -7444,5 +7535,108 @@ mod tests {
             "R1V-S4-03: mixed Prop/Type mutual block must not be emitted:\n{}",
             exp3.lean_source
         );
+    }
+
+    #[test]
+    fn audit_r1h_4_lean_export_prop_index_bytes_dag_and_substruct_fields() {
+        // 1. R1H-HA-03 / R1H-HB-06 / R1H-HC-04:
+        //    - Index 0 is `:prop PropOr` (MUST be skipped!), index 1 is `Bool` -> discharges via Bool!
+        //    - Nested `BoxU64` (`0` vs `1`), top-level `Bytes`, and nested `BoxBytes` -> Lean 4 valid!
+        //    - `:struct :linear Wallet (bal : :U64) (tok : LinTok)` dropping unrestricted `bal`!
+        let src = r#"(:tx
+          (:data :prop PropOr () (Inl) (Inr))
+          (:data GPropIdx () : ((~p : ^PropOr) (~b : :Bool))
+            (C0 ($n : :U64) : ((:ctor ^PropOr.Inl) :true))
+            (C1 ($n : :U64) : ((:ctor ^PropOr.Inr) :false)))
+          (:introduce only_c0 :
+            (:pi (($g : (:Data GPropIdx (:ctor PropOr.Inl) :true))) :U64) =
+            (:lam (($g : (:Data GPropIdx (:ctor PropOr.Inl) :true)))
+              (:match $g GPropIdx :U64
+                (:arm C0 ($n) $n))))
+          (:data BoxU () (MkU ($n : :U64)))
+          (:data BoxY () (MkY ($b : :Bytes)))
+          (:data GBytes () : ((~u : ^BoxU) (~y : :Bytes) (~wy : ^BoxY))
+            (B0 ($x : :U64) : ((:ctor ^BoxU.MkU 0) #x"00" (:ctor ^BoxY.MkY #x"aa")))
+            (B1 ($x : :U64) : ((:ctor ^BoxU.MkU 1) #x"00" (:ctor ^BoxY.MkY #x"aa")))
+            (B2 ($x : :U64) : ((:ctor ^BoxU.MkU 0) #x"01" (:ctor ^BoxY.MkY #x"aa")))
+            (B3 ($x : :U64) : ((:ctor ^BoxU.MkU 0) #x"00" (:ctor ^BoxY.MkY #x"bb"))))
+          (:introduce only_b0 :
+            (:pi (($g : (:Data GBytes (:ctor BoxU.MkU 0) #x"00" (:ctor BoxY.MkY #x"aa")))) :U64) =
+            (:lam (($g : (:Data GBytes (:ctor BoxU.MkU 0) #x"00" (:ctor BoxY.MkY #x"aa"))))
+              (:match $g GBytes :U64
+                (:arm B0 ($x) $x))))
+          (:data :linear LinTok () (MkTok))
+          (:struct :linear Wallet (bal : :U64) (tok : ^LinTok))
+          (:introduce take_tok : (:-> (! Wallet) LinTok) =
+            (:lam ((!w : Wallet))
+              (:match !w Wallet LinTok
+                (:arm Mk ($bal !tok) !tok))))
+        )"#;
+        let doc = parse_tx_sexpr(src).expect("parse R1H-4 Lean export test");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check R1H-4 Lean export test");
+        let exp = export_resolved_object_to_lean(&rep.resolved, "audit_r1h_4/prop_bytes_wallet");
+        assert!(
+            exp.skipped_slots.is_empty(),
+            "R1H-4 ok test must export every slot cleanly; skipped={:?}",
+            exp.skipped_slots
+        );
+        assert!(
+            exp.lean_source.contains("b.data.toList"),
+            "R1H-HA-03: BytesVal discharge must use congrArg b.data.toList:\n{}",
+            exp.lean_source
+        );
+        maybe_dump_lean("audit_r1h_4_prop_bytes_wallet.lean", &exp.lean_source);
+
+        // 2. R1H-HC-04: 30-deep DAG `Tree` (`t0..t30`) as index 0 + `Bool` index 1 MUST finish
+        //    in << 1s (no O(2^31) blowup!) and export cleanly!
+        let mut dag_src = String::from("(:tx\n  (:data Tree () (Leaf) (Node ($l : .) ($r : .)))\n");
+        dag_src.push_str("  (:introduce t0 : Tree = (:ctor Tree.Leaf))\n");
+        for i in 1..=30 {
+            dag_src.push_str(&format!(
+                "  (:introduce t{i} : Tree = (:ctor Tree.Node t{} t{}))\n",
+                i - 1,
+                i - 1
+            ));
+        }
+        dag_src.push_str(
+            "  (:data TagDag () : ((~x : ^Tree) (~b : :Bool))\n\
+               (A : (^t30 :true))\n\
+               (B : (^t30 :false)))\n\
+             (:introduce only_b : (:pi (($v : (:Data TagDag t30 :false))) :U64) =\n\
+               (:lam (($v : (:Data TagDag t30 :false)))\n\
+                 (:match $v TagDag :U64 (:arm B () 7)))))\n",
+        );
+        let doc_dag = parse_tx_sexpr(&dag_src).expect("parse R1H-HC-04 DAG");
+        let mut store_dag = SpecStore::new();
+        let root_dag = store_dag.insert(SpecNode {
+            parents: doc_dag.delta.add_parents,
+            clauses: doc_dag.delta.clauses,
+        });
+        let rep_dag = check_object(
+            &mut store_dag,
+            &mut CheckCache::new(),
+            &std_eval_env(),
+            root_dag,
+        )
+        .expect("check R1H-HC-04 DAG");
+        let t0 = std::time::Instant::now();
+        let exp_dag = export_resolved_object_to_lean(&rep_dag.resolved, "audit_r1h_4/tree_dag30");
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "R1H-HC-04: 30-deep identical DAG index must short-circuit in O(1), took {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            exp_dag.skipped_slots.is_empty(),
+            "R1H-HC-04: only_b must export cleanly via Bool index 1; skipped={:?}",
+            exp_dag.skipped_slots
+        );
+        maybe_dump_lean("audit_r1h_4_tree_dag30.lean", &exp_dag.lean_source);
     }
 }
