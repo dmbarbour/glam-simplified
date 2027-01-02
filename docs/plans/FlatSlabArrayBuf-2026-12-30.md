@@ -1,13 +1,13 @@
-# Plan: Safe Packed Little-Endian `FlatSlab` Byte-Codec for `ArrayBuf`
+# Plan: Safe Packed Little-Endian `FlatSlab` & Pluggable `BytesCodec` for `ArrayBuf`
 
-- **Date:** 2026-12-30
-- **Status:** Queued (execute during or right after Pre-Phase-5 Audit; clean standalone refactor in `glam-eval`)
-- **Primary Files:** `crates/glam-eval/src/value.rs`, `crates/glam-eval/src/eval.rs`, `crates/glam-eval/src/arena.rs`
-- **Core Constraints:** `#![forbid(unsafe_code)]`, zero third-party deps in `glam-eval`, `0` kernel LOC change, `1T == 4T` bit-identical hashes, zero regressions in `./scripts/check.sh --all-stress`.
+- **Date:** 2026-12-30 *(audited & refreshed 2027-01-01 after Canonical Record Desugaring `de79269`, GADTs/`Prop` Quotients, and Post-Check `ErasedIr` `eae7764`)*
+- **Status:** Active — Next Up (clean standalone refactor in `glam-eval`)
+- **Primary Files:** `crates/glam-eval/src/value.rs`, `crates/glam-eval/src/eval.rs`, `crates/glam-eval/src/arena.rs`, `crates/glam-eval/src/artifact.rs`
+- **Core Constraints:** `#![forbid(unsafe_code)]`, zero third-party deps in `glam-eval`, **`0` kernel LOC change**, `AUD-067` representation-independent `PartialEq`/`content_hash`, `R2-S3-11`/`R4-S3-03` bounded `O(N)` symbolic accounting, `1T == 4T` determinism, zero regressions in `./scripts/check.sh --all-stress`.
 
 ---
 
-## 1. Problem Statement & Motivation
+## 1. Problem Statement & Post-Desugaring Audit
 
 Currently, `crates/glam-eval/src/value.rs` represents unboxed runtime arrays via an ad hoc per-type enum:
 
@@ -17,51 +17,83 @@ pub enum ArrayBuf {
     U32(Vec<u32>),
     I32(Vec<i32>),
     U64(Vec<u64>),
-    Generic(Vec<Value>),
+    Generic {
+        items: Vec<Value>,
+        sym_nodes: usize,
+        has_nested_array: bool,
+    },
 }
 ```
 
-This started as a fast Phase 1 prototype (`U8`/`U32`/`U64`), then grew `I32` in Phase 4.5e when Stressor 6 (`SoA3`) needed signed immediates. Keeping per-type enum variants has four clear downsides:
-1. **Combinatorial explosion:** Covering all 8 integer widths (`U8..I64`), `Bool`, `Unit`, flat `:struct` records (e.g., `AoS` instructions), flat non-recursive `:data` enums, and fixed-size nested arrays would explode match arms across `get`, `set_in_place`, `from_values`, `encode_hash`, `symbolic_node_count`, and `array_*_to_bytes_le`.
-2. **Silent boxing fallback:** Any flat struct (`AoS3`), `U16`/`I8`/`I16`/`I64`, or `Bool` array silently falls back to `ArrayBuf::Generic(Vec<Value>)`, allocating heap `Value` trees and counting against symbolic arena nodes even though `glam-kernel` already proved `(:IsFlat T)`.
-3. **Redundant serialization:** Operations like `array_u32_to_bytes_le` (`crates/glam-eval/src/eval.rs:1141`) and `Value::content_hash` (`value.rs:299`) loop element-by-element converting host-endian `Vec<T>` back into little-endian bytes.
-4. **Misalignment with future JIT/SIMD/GPGPU:** GPU/SIMD buffers require a uniform contiguous byte slab with a known, deterministic element stride and field-offset layout—not Rust-enum-wrapped `Vec<T>`s.
+### Audit Findings (Cleanup vs. Original 2026-12-30 Draft)
+1. **No kernel `Record` type anymore:** Canonical Record Desugaring (`de79269`) removed `Term::RecordTy`/`RecordVal`/`Proj` and `Value::Record` completely—every `:Record` and `:struct` is now a single-constructor `Value::Data { data_name, ctor_idx: 0, fields }`. The old draft's `FlatLayout::Record` variant is vestigial and removed; `FlatLayout::Data` with `tag_bytes = 0` covers all flat structs/records with zero tag overhead, while `tag_bytes = 1 | 2` covers multi-constructor flat enums.
+2. **Missing `FlatLayout::Erased` (`stride = 0`):** `glam-kernel`'s `is_flat_in_ctx` (`check.rs:866-873`) marks `Eq`, `IsFlat`, `Prop`-inductives, and `Usage::Zero` `Sigma` halves as `:IsFlat`, and `ErasedIr` lowers them to `Value::Erased`. Including `FlatLayout::Erased` (`stride = 0`) ensures proof-carrying `Fin`/`Range` `Sigma` arrays (`Pair(Int(U64), Erased)`) pack at exact 8 bytes/element with zero proof overhead.
+3. **No runtime `Term` type arg (`spine[0]`):** After `ErasedIr` (`eae7764`), `array_tabulate`/`array_map`'s type parameter is statically erased to `IrId::ERASED`. Homogeneous multi-constructor flat `Data` layouts (e.g., `Option U64` where elements span multiple `ctor_idx`es) are inferred directly in a single `O(n)` pass during `ArrayBuf::from_values` (no extra runtime type descriptors required; `set_in_place` cleanly falls back to `Generic` only if an unseen wider variant is later written).
+4. **Preserve audit invariants (`AUD-067`, `R2-S3-11`, `R4-S3-03`, `artifact.rs`):**
+   - `ArrayBuf::Generic` must retain its `{ items, sym_nodes, has_nested_array }` bounded DAG metadata (not bare `Generic(Vec<Value>)`).
+   - `Value::encode_hash` must continue hashing `Flat` and `Generic` with the exact same `VAL_TAG_*` logical stream (`AUD-067`: `hash(Flat(xs)) == hash(Generic(xs))`) via a zero-allocation byte-slice walker directly over `FlatSlab::data`.
+   - Update `crates/glam-eval/src/artifact.rs` (`drop_values_and_dirs`) alongside `value.rs`, `eval.rs`, and `arena.rs`.
+
+### Remaining Motivation
+1. **Eliminate per-type enum explosion:** Cover all 8 `IntKind`s (`U8..I64`), `Bool`, `Unit`, `Erased`, flat `Pair` (including `Fin`/`Range`), flat single- & multi-ctor `Data` (covering all desugared `:Record`/`:struct`s like `AoS3`), and nested fixed flat arrays in 2 variants instead of dozens.
+2. **`O(1)` byte-slab interop & `0` symbolic arena overhead:** `array_u32_to_bytes_le` slices/moves `FlatSlab::data` directly when `layout == Int(U32)`, and `symbolic_node_count` is `0` for every `ArrayBuf::Flat(_)`.
+3. **Generalize to a `BytesCodec` boundary:** Factor encoding/decoding/hashing behind a clean `FlatCodec` (`BytesCodec`) interface with a canonical packed little-endian default codec, leaving a direct seam for alternative wire/GPU codecs (big-endian, bit-packed, `std430` aligned, or user-verified `glam` `Bytes` codecs).
 
 ---
 
-## 2. Proposed Design: `ArrayBuf::{Flat(FlatSlab), Generic(Vec<Value>)}`
-
-Replace the 5-variant enum with just **2 variants**:
+## 2. Proposed Design: `ArrayBuf::{Flat(FlatSlab), Generic { .. }}` + `FlatCodec`
 
 ```rust
 pub enum ArrayBuf {
     Flat(FlatSlab),
-    Generic(Vec<Value>),
+    Generic {
+        items: Vec<Value>,
+        sym_nodes: usize,
+        has_nested_array: bool,
+    },
 }
 ```
 
-### 2.1 Canonical Safe Packed Little-Endian `FlatLayout` + `FlatSlab`
+### 2.1 Pluggable `FlatCodec` Boundary + Default `CanonicalFlatCodec` (`FlatLayout`)
+
+Factor byte-level element serialization behind a clean, `#![forbid(unsafe_code)]` codec abstraction:
+
+```rust
+/// Safe byte-level element codec for fixed-stride contiguous `FlatSlab` arrays.
+pub trait BytesCodec: fmt::Debug + Send + Sync {
+    /// Fixed byte stride per element (0 for `Unit`/`Erased`).
+    fn stride(&self) -> usize;
+    /// Encode `val` into `dst` (`dst.len() == self.stride()`); returns `false` on shape/type mismatch.
+    fn encode_into(&self, val: &Value, dst: &mut [u8]) -> bool;
+    /// Decode one logical `Value` from `src` (`src.len() == self.stride()`).
+    fn decode_from(&self, src: &[u8]) -> Value;
+    /// Stream exact `AUD-067` canonical `Value` hash directly from `src` (zero `Value` allocations!).
+    fn encode_hash_item(&self, src: &[u8], h: &mut CanonicalHasher);
+}
+```
+
+The **default data codec** is `FlatLayout` (canonical packed little-endian, matching `glam-kernel`'s `is_flat_in_ctx` one-to-one with zero vestigial `Record` variant):
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FlatLayout {
+    Erased,                       // stride = 0 (`Prop` / `Eq` / `IsFlat` / erased `Sigma` half)
     Unit,                         // stride = 0
-    Bool,                         // stride = 1 (0x00 | 0x01)
+    Bool,                         // stride = 1 (`0x00 | 0x01`)
     Int(IntKind),                 // stride = 1 | 2 | 4 | 8 (little-endian two's complement)
-    Pair(Box<FlatLayout>, Box<FlatLayout>),
-    Record {
+    Pair {
         stride: usize,
-        fields: Vec<(String, usize, FlatLayout)>, // (field_name, byte_offset, layout)
+        fst: Box<FlatLayout>,
+        snd: Box<FlatLayout>,
     },
-    /// Flat non-recursive `DataTy` with known fixed max payload stride.
-    /// Encoded as `[tag_u8 (or tag_u16), payload_bytes..., zero_pad_to_max_payload]`.
-    FlatData {
+    /// Flat non-recursive `Value::Data` (covers BOTH desugared `:Record`/`:struct` with
+    /// `tag_bytes = 0` AND multi-ctor flat enums with `tag_bytes = 1 | 2` + zero-padded tail).
+    Data {
         data_name: String,
         stride: usize,
-        tag_bytes: usize,         // 1 for <= 256 ctors, 2 for <= 65536
-        /// Payload layouts per ctor index, each with precomputed field offsets
-        /// (populated from the resolved `DataTy` schema or inferred homogeneously).
-        variants: Vec<Vec<(usize, FlatLayout)>>,
+        tag_bytes: usize,         // 0 for single-ctor structs/wrappers, 1 (<=256) or 2 (<=65536)
+        /// Sorted `(ctor_idx, field_layouts)` entries observed for this `Data` family.
+        variants: Vec<(usize, Vec<FlatLayout>)>,
     },
     /// Fixed-length nested flat array (e.g., `Array 4 U32` inside a flat struct).
     FixedArray {
@@ -71,59 +103,50 @@ pub enum FlatLayout {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct FlatSlab {
-    pub layout: Arc<FlatLayout>,
+    /// Active byte codec (Phase F1 defaults to `FlatCodec::Canonical(Arc<FlatLayout>)`;
+    /// cleanly extensible to `Custom(Arc<dyn BytesCodec>)` without changing `ArrayBuf`!).
+    pub codec: FlatCodec,
     pub len: usize,
-    /// Packed canonical little-endian bytes (`data.len() == len * layout.stride()`).
+    /// Packed deterministic bytes (`data.len() == len * codec.stride()`).
     pub data: Vec<u8>,
 }
 ```
 
-### 2.2 Why Safe Byte-Codec (`from_le_bytes` / `to_le_bytes`) Instead of `unsafe` Transmute?
-- **100% `#![forbid(unsafe_code)]`:** Uses only safe slice indexing plus `u16/u32/u64::from_le_bytes` and `to_le_bytes`. LLVM compiles fixed-stride `from_le_bytes` on little-endian x86-64/ARM64/RISC-V down to a single unaligned load instruction with zero runtime overhead.
-- **Zero host-endianness dependence & zero uninitialized padding:** Every byte in `FlatSlab::data` is deterministically defined (canonical packed little-endian, explicit zero-fill for shorter enum variant tails), eliminating uninitialized-memory hash divergence or UB.
-- **`O(1)` canonical hashing & byte extraction:**
-  - `array_u32_to_bytes_le` (and generalized `array_flat_to_bytes_le` later) becomes an `O(1)` `slab.data` move/clone when `layout == FlatLayout::Int(IntKind::U32)`!
-  - `symbolic_node_count` (`arena.rs`) stays `0` for **every** `ArrayBuf::Flat(_)` — including unboxed `AoS` structs, all 8 integer widths, `Bool`, and flat enums!
-
-### 2.3 Canonical `PartialEq` & `content_hash` Invariant (Critical Subtlety)
-An `ArrayBuf::Flat` and an `ArrayBuf::Generic` holding the exact same logical sequence of `Value`s (including empty arrays `len == 0`) MUST never silently disagree on equality or content hashing:
-- **Empty arrays (`len == 0`):** Normalize empty `ArrayBuf::from_values(vec![])` consistently (or encode empty arrays with one canonical hash tag regardless of `Flat` vs `Generic` representation).
-- **Non-empty arrays:** Either ensure `Value::encode_hash` hashes a canonical logical representation independent of `Flat` vs `Generic` *or* guarantee `FlatSlab` is always chosen deterministically whenever all elements share an inferable `FlatLayout` (and `set_in_place` either matches the `FlatLayout` or promotes cleanly while preserving identical logical hash/equality).
-  - **Recommended:** Keep `FlatSlab` deterministic for all inferable flat values **and** verify via property tests that `hash(Flat(xs)) == hash(Generic(xs))` (or make `ArrayBuf::encode_hash` commit to `(len, layout_tag, data)` only when `Flat` is strictly canonical for that element type and never constructible as `Generic` for the same element types). Let's verify which yields faster bulk hashing with zero possibility of representation skew:
-    - If `Value::encode_hash` hashes flat scalars/structs identically to their `Value` sequence **OR** if `from_values` is the sole constructor and `set_in_place` checks layout compatibility, we must still handle empty arrays (`[]`) and heterogeneous arrays. Checking `FlatLayout` equivalence in `PartialEq` + canonicalizing `len == 0` guarantees zero `PartialEq`/`Hash` discrepancy while keeping `O(n_bytes)` single-pass BLAKE3 hashing on `FlatSlab::data` for large flat arrays!
-
-### 2.4 Layout Inference & Schema Guidance
-1. **Zero-schema fast inference (`FlatLayout::infer_from_value`):** Works immediately for `Unit`, `Bool`, all 8 `IntKind`s, `Pair`, `Record` (with fixed field names/order), nested homogeneous `Array(Flat(_))`, and single-ctor flat `Data` (e.g., `Reg5`, `Imm12`, `Qty` wrappers!).
-2. **Optional resolved-schema guidance (Phase 2 of this plan / additive):** For multi-constructor flat `DataTy` enums (e.g., `Option U32` where element 0 is `None` and element 1 is `Some 42`), pass the resolved `Term` element type from `array_tabulate`/`array_map` (`spine[0]`) when available so `FlatSlab` knows all constructors' max stride up front without falling back to `Generic`.
+### 2.2 Why Safe Byte-Codec (`from_le_bytes` / `to_le_bytes`) + `FlatCodec`?
+- **100% `#![forbid(unsafe_code)]`:** Only safe slice indexing + `u16`/`u32`/`u64::from_le_bytes` / `to_le_bytes`. LLVM compiles fixed-stride little-endian loads/stores down to single instructions on x86-64/ARM64/RISC-V.
+- **Zero uninitialized padding & deterministic hashes:** Unused variant tail bytes are explicitly zeroed on encode; `encode_hash_item` streams exact `VAL_TAG_*` tokens directly from `data` without heap-allocating `Value`s, preserving `AUD-067` (`hash(Flat) == hash(Generic)`) for every type and for empty arrays.
+- **`O(1)` byte-view fast path:** `FlatSlab::as_canonical_u32_bytes()` / `as_flat_bytes(&FlatLayout::Int(IntKind::U32))` turns `array_u32_to_bytes_le` into a single slice copy/move of `slab.data`.
+- **Clean codec extensibility:** Keeping `FlatCodec::Canonical(Arc<FlatLayout>)` (zero vtable indirection on the hot default path) alongside an optional `FlatCodec::Custom(Arc<dyn BytesCodec>)` (or future `glam`-defined verified `BytesCodec` bridge) lets custom packed/aligned/wire codecs plug straight into `FlatSlab` without re-expanding `ArrayBuf`.
 
 ---
 
-## 3. Concrete Implementation Steps
+## 3. Concrete Implementation Phases
 
-1. **Define `FlatLayout` & `FlatSlab` in `crates/glam-eval/src/value.rs`:**
-   - Implement `stride(&self) -> usize`, `encode_into(&self, val: &Value, dst: &mut [u8]) -> bool`, `decode_from(&self, src: &[u8]) -> Value`, and `infer_from_value(val: &Value) -> Option<FlatLayout>`.
-   - Replace `ArrayBuf::{U8, U32, I32, U64, Generic}` with `ArrayBuf::{Flat(FlatSlab), Generic(Vec<Value>)}`.
-   - Implement `len`, `is_empty`, `get`, `set_in_place` (fast path writes directly into `&mut data[off..off+stride]`, fallback promotes to `Generic` only on layout mismatch), and `from_values`.
-   - Add zero-copy/fast-slice helper `as_flat_bytes(&self, expected: &FlatLayout) -> Option<&[u8]>` and `into_flat_bytes`.
-2. **Update `crates/glam-eval/src/eval.rs` & `crates/glam-eval/src/arena.rs`:**
-   - Simplify `array_u32_to_bytes_le` (`eval.rs:1141`) to move/slice `FlatSlab::data` directly when `layout == FlatLayout::Int(IntKind::U32)`.
-   - Simplify `symbolic_node_count` (`arena.rs:126`) to `ArrayBuf::Flat(_) => 0`.
-   - Check `parallel_map` / `parallel_reduce` / `parallel_scan` (`eval.rs:1389..1510`) to ensure `FlatSlab` slices decode cleanly across worker threads with zero lock contention.
-3. **Optional schema-guided multi-ctor `FlatData` construction:**
-   - Wire `eval.rs`'s `array_tabulate` (`spine[0]`) and `array_map` (`spine[1]`) element-type argument into `FlatLayout::from_type(ty, resolved)` when `ty` is a closed flat `DataTy`, enabling unboxed arrays of multi-variant flat enums (e.g., `Array n (Option U64)`).
-4. **Tests & Verification:**
-   - Unit tests for all 8 `IntKind`s (including negative `I8`/`I16`/`I32`/`I64` sign-extension roundtrips), `Unit`, `Bool`, nested flat `Record`s (like `AoS3`), nested `Pair`s, single-ctor and multi-ctor `FlatData`, nested `FixedArray`, empty arrays, and `set_in_place` both matching and mismatching layouts.
-   - Property/invariant tests verifying `get(i)` matches `Generic`, `PartialEq` symmetry across `Flat` vs `Generic`, `1T == 4T` BLAKE3 hash parity, and `symbolic_node_count == 0` for all `FlatSlab`s.
-   - Run `./scripts/check.sh --all-stress` and compare `eval` throughput + peak RSS on Stressor 6 (`AoS`/`SoA`/`Packed`) and `spike2` benchmarks in `results/metrics.sqlite`.
+### Phase F1 — `FlatLayout`, `BytesCodec`, & `FlatSlab` Refactor in `glam-eval` (`0` kernel LOC)
+1. **Implement `BytesCodec`, `FlatLayout`, `FlatCodec`, and `FlatSlab` in `crates/glam-eval/src/value.rs`:**
+   - Support `Erased`, `Unit`, `Bool`, all 8 `IntKind`s (with exact signed normalization on `I8`/`I16`/`I32`/`I64`), `Pair`, single- & multi-ctor `Data` (covering all canonical desugared `:Record`/`:struct`s with `tag_bytes = 0`), and nested `FixedArray`.
+   - Implement single-pass `FlatLayout::infer_slice(vals: &[Value]) -> Option<FlatLayout>` (bounded recursion depth to stay stack-safe on adversarial nested values).
+   - Replace `ArrayBuf::{U8, U32, I32, U64, Generic}` with `ArrayBuf::{Flat(FlatSlab), Generic { items, sym_nodes, has_nested_array }}`.
+   - Preserve exact `AUD-067` `PartialEq` & `Value::encode_hash`, `cow_clone_step_cost` (`slab.data.len() / 64`), and `set_in_place` (fast in-place overwrite into `&mut data[off..off+stride]`, safe promotion to `Generic` only if a new element violates the inferred layout).
+   - Add `as_flat_bytes(&self, expected: &FlatLayout) -> Option<&[u8]>` fast accessor.
+2. **Update `crates/glam-eval/src/{eval,arena,artifact}.rs`:**
+   - `eval.rs`: simplify `ArrayU32ToBytesLe` to copy `slab.data` directly when `layout == FlatLayout::Int(IntKind::U32)`.
+   - `arena.rs`: simplify `ArrayBuf::U8(_) | ...` arms to `ArrayBuf::Flat(_) => {}` (`0` symbolic nodes for ALL flat arrays including `AoS` structs, `Fin`/`Range`, `Bool`, and all 8 int kinds!).
+   - `artifact.rs` & `value.rs` (`Drop`): `ArrayBuf::Flat(_)` has zero nested `Value`s or `Dir`s (`O(1)` drop!).
+3. **Tests & Verification:**
+   - Unit tests for all 8 `IntKind`s (including min/max negative signed roundtrips), `Erased`, `Unit`, `Bool`, `Fin`/`Range` `Pair(U64, Erased)`, canonical desugared struct `Data` (`tag_bytes = 0`), multi-ctor enum `Data` (`tag_bytes = 1`), nested `FixedArray`, empty arrays, `set_in_place` hit & mismatch-promotion, `AUD-067` `Flat == Generic` equality & `content_hash` parity, `symbolic_node_count == 0`, and a custom `BytesCodec` smoke test.
+   - Run `./scripts/check.sh --all-stress` and verify zero regressions across all 18 stress tests (especially Stressor 7 `AoS`/`SoA`/`Packed` and Stressor 5 `Fin`/`Range`).
+
+### Phase F2 (Future / Additive) — Pure-`glam` Verified `BytesCodec` Bridge & GPU Alignment Modes
+- Add a pure-`glam` second-class `BytesCodec` trait bundle (`stride`, `encode`, `decode`, `law_len`, `law_roundtrip`) in `stdlib/` and optional `AlignMode::{Packed, Std430}` / `Endian::{Little, Big}` on `FlatLayout` when Phase 6 SIMD/GPGPU or custom wire-format arrays demand it.
 
 ---
 
 ## 4. Rationale & Revisit Triggers
-
-- **Why packed stride (alignment = 1) now?** Guarantees a single canonical, padding-free wire/hash format across all host architectures under `#![forbid(unsafe_code)]`, and avoids padding-byte leakage in hashes.
-- **Revisit Triggers (change this design if any of these occur):**
-  1. **SIMD / GPGPU Alignment Requirements (Phase 6):** If a native JIT or Vulkan/WGPU/CUDA backend requires 4/8/16-byte aligned struct fields (`std140`/`std430`/C-ABI layout), add an explicit `AlignMode::{Packed, Std430}` parameter to `FlatLayout` (with canonical zero-filled padding bytes) rather than breaking packed wire compatibility.
-  2. **Zero-Copy Sub-Slices / Column Views:** If large arrays frequently take read-only sub-slices or strided column views, replace `data: Vec<u8>` with `Arc<Vec<u8>>` + `byte_offset` + `len` (preserving Copy-on-Write / unique-ref `Arc::make_mut` for `O(1)` linear `set_in_place`).
-  3. **Hot-Loop `Value` Boxing Overhead:** If `get()` decoding a flat struct back into `Value::Record` dominates CPU profiles before Phase 6 JIT lands, add specialized `FlatSlab` bulk combinators (e.g., direct primitive column scan/reduce) without re-expanding the `ArrayBuf` enum.
+- **Why packed little-endian default (`alignment = 1`)?** Canonical, padding-free across architectures under `#![forbid(unsafe_code)]`, directly matches `array_u32_to_bytes_le`, and prevents uninitialized padding leakage.
+- **Revisit triggers:**
+  1. **GPU / SIMD alignment (Phase 6):** Add `AlignMode::Std430` (explicit zero-filled padding) as a `FlatCodec` mode rather than changing the packed default.
+  2. **Zero-copy sub-slices / strided column views:** Upgrade `FlatSlab::data` from `Vec<u8>` to `Arc<Vec<u8>>` + `(byte_offset, len)` with `Arc::make_mut` for linear `set_in_place`.
+  3. **Hot-loop decode overhead:** Add direct `FlatSlab` primitive column combinators if `get()` decoding flat structs dominates profiles before Phase 6 JIT lands.

@@ -16,7 +16,7 @@ This plan adds **static opportunistic parallelism** over `ErasedIr` that:
 2. Uses compositional work-size heuristics so trivial steps stay sequential and coarse steps parallelize automatically, and
 3. Is **robust to refactoring** (helper extraction/inlining, OOP `prior` layering, struct flattening/nesting, `:state` ↔ `:seq` ↔ `:let` ↔ `:focus`/`:zoom` rewrites, and `ConfluentAccum` operand reordering never silently degrade inferred parallelism).
 
-Out of scope here: dynamic/speculative runtime conflict tracking for data-dependent array indices (deferred to Phase 7 transaction-loop experiments).
+Out of scope here: full runtime speculative conflict tracking (STM / Phase 7 transaction-loop experiments). As a **middle tier** between pure field-path tries and runtime STM, dynamic array indexing can still parallelize statically whenever disjoint index ranges or strides are statically proven (see §2.6).
 
 ---
 
@@ -49,6 +49,12 @@ Out of scope here: dynamic/speculative runtime conflict tracking for data-depend
      - Because `Untouched(p)` statically proves `f` only forwards path `p` verbatim into its output `Ctor`, `f` executes on a projected `S` with `Value::Erased` in its `Untouched` slots (zero `Arc` sharing of `g`'s linear/unique fields!) and `empty` in `ConfluentWrite` slots (for non-first parallel branches).
      - On join, a deterministic field-wise stitch constructs the merged `S`: taking each worker's `ExclusiveWrite` paths, combining `ConfluentWrite` paths via deterministic left-to-right `op(...)`, and preserving original outer values for `ReadOnly`/`Untouched` paths.
    - Steps containing `SeqReversible`, `:try-alt` fallibles, or potentially trapping `IntExact` ops act as conservative serialization barriers unless confined to parallel-safe cells.
+
+6. **Intermediate Tier — Statically Proven Disjoint Dynamic Index Ranges & Strides:**
+   - Between static struct field-path tries and full runtime STM sits **affine/index-set disjointness** over a single `Array` (or packed `FlatSlab`) cell:
+     - **Disjoint sub-ranges:** e.g. worker 1 writes `[lo1, hi1)` and worker 2 writes `[lo2, hi2)` with a statically discharged proof `hi1 <= lo2` (or `hi2 <= lo1`).
+     - **Disjoint strides / residue classes:** e.g. even indices `2*k` vs. odd indices `2*k + 1` (or general `s*k + r1` vs. `s*k + r2` with `r1 != r2 mod s`, useful for red-black Gauss-Seidel, FFT butterflies, and SIMD lane passes).
+   - Disjointness obligations can be discharged via `Prop` witnesses or existing `glam-verify` `QF_ABV` checks (`0` new kernel LOC), enabling safe parallel in-place slab/array writes without full runtime read/write-set tracking.
 
 ---
 
