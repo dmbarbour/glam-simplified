@@ -331,18 +331,34 @@ structure AbsurdUsageVec where
   absurd : Bool
   deriving DecidableEq, Repr
 
-/-- Checks that no `Usage.one` linear binder was duplicated (`Usage.many`) even before
-    reaching an absurd `0`-arm match (`ensure_no_absurd_linear_dup` in `check.rs`). -/
-def noAbsurdLinearDup : List Usage → UsageVec → Bool
-  | [], [] => true
-  | m :: ms, u :: us => (!(m == .one && u == .many)) && noAbsurdLinearDup ms us
-  | _, _ => false
+/-- Checks compatibility of an absurd branch (`u_absurd`) joined with a live sibling (`u_live`)
+    (`join_absurd_with_live` in `check.rs`, `R2V-S1-02`):
+    - `Usage.zero` locals can NEVER be used at runtime (`ua == .zero`),
+    - `Usage.one` locals can NEVER be duplicated (`ua != .many`) or silently captured when unused
+      in the live sibling (`ul == .zero → ua == .zero`). -/
+def absurdCompatibleLive : List Usage → UsageVec → UsageVec → Bool
+  | [], [], [] => true
+  | m :: ms, ua :: uas, ul :: uls =>
+    let ok :=
+      match m with
+      | .zero => ua == .zero
+      | .one  => ua != .many && !(ul == .zero && ua != .zero)
+      | .many => true
+    ok && absurdCompatibleLive ms uas uls
+  | _, _, _ => false
 
-/-- Exact Lean 4 mirror of `join_branch_usages` (`check.rs`, `R1V-S1-04`). -/
+/-- Exact Lean 4 mirror of `join_branch_usages` (`check.rs`, `R1V-S1-04`, hardened `R2V-S1-02`).
+    Merges with `Usage.max` so second-class `&T`/`Comp` captures in absurd branches never vanish! -/
 def joinBranchAbsurd (mults : List Usage) (u1 u2 : AbsurdUsageVec) : Option AbsurdUsageVec :=
   match u1.absurd, u2.absurd with
-  | true, false  => if noAbsurdLinearDup mults u1.uses then some u2 else none
-  | false, true  => if noAbsurdLinearDup mults u2.uses then some u1 else none
+  | true, false  =>
+    if absurdCompatibleLive mults u1.uses u2.uses then
+      some { uses := List.zipWith Usage.max u2.uses u1.uses, absurd := false }
+    else none
+  | false, true  =>
+    if absurdCompatibleLive mults u2.uses u1.uses then
+      some { uses := List.zipWith Usage.max u1.uses u2.uses, absurd := false }
+    else none
   | true, true   =>
     if u1.uses.length == u2.uses.length then
       some { uses := List.zipWith Usage.max u1.uses u2.uses, absurd := true }
@@ -356,15 +372,31 @@ def checkMultAbsurd (declared consumed : Usage) (absurd : Bool) : Bool :=
   if absurd && declared == .one && consumed == .zero then true
   else declared.allows consumed
 
-/-- Polymorphic absurd branch joins with ANY live sibling branch `u_live` (no `hLin`
-    restriction — works whether linear vars were consumed before, during, or after `if`!)
-    provided the absurd branch itself did not duplicate any linear binder. -/
+/-- Polymorphic absurd branch joins with a compatible live sibling, preserving `Usage.max`
+    (so second-class `&T`/`Comp` captures are never dropped while ex-falso still discharges
+    live linear consumptions). -/
 theorem zero_arm_discharge_joins_live (mults : List Usage)
     (u_live : UsageVec) (u_absurd : UsageVec)
-    (hNoDup : noAbsurdLinearDup mults u_absurd = true) :
+    (hCompat : absurdCompatibleLive mults u_absurd u_live = true) :
     joinBranchAbsurd mults { uses := u_live, absurd := false } { uses := u_absurd, absurd := true } =
-      some { uses := u_live, absurd := false } := by
-  simp [joinBranchAbsurd, hNoDup]
+      some { uses := List.zipWith Usage.max u_live u_absurd, absurd := false } := by
+  simp [joinBranchAbsurd, hCompat]
+
+/-- Joining an absurd branch with a live sibling NEVER drops a non-zero capture (`R2V-S1-02`). -/
+theorem absurd_join_preserves_capture (ul ua : Usage) (h : ua ≠ .zero) :
+    Usage.max ul ua ≠ .zero := by
+  cases ul <;> cases ua <;> simp_all [Usage.max]
+
+/-- An absurd branch NEVER permits runtime use of an erased `Usage.zero` local (`R2V-S1-02`). -/
+theorem absurd_forbids_zero_runtime_use (ua ul : Usage) (ms uas uls : List Usage)
+    (h : ua ≠ .zero) :
+    absurdCompatibleLive (.zero :: ms) (ua :: uas) (ul :: uls) = false := by
+  cases ua <;> simp_all [absurdCompatibleLive]
+
+/-- An absurd branch NEVER hides a `Usage.one` consumption when the live sibling is `Usage.zero` (`R2V-S1-02`). -/
+theorem absurd_forbids_hidden_linear_capture (ms uas uls : List Usage) :
+    absurdCompatibleLive (.one :: ms) (.one :: uas) (.zero :: uls) = false := by
+  rfl
 
 /-- Absurd ex-falso NEVER permits linear duplication (`Usage.one` with `Usage.many`). -/
 theorem absurd_forbids_linear_duplication (absurd : Bool) :

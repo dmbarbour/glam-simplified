@@ -2191,8 +2191,10 @@ pub fn compile_layer_to_ir_with_ind_cache(
         return Ok(Some(IrId::ERASED));
     }
     let (env, term, contract, layer_u32) = build_layer_kernel_env(obj, base_env, path, Some(idx))?;
-    if let Some(out) = ind_cache_out {
-        out.merge_inductives_from(&env);
+    if let Some(out) = ind_cache_out
+        && env.iter_inductives().count() > base_env.iter_inductives().count()
+    {
+        *out = env.clone();
     }
     if let Ok(Term::Sort(s)) = glam_kernel::infer_closed(&env, &contract)
         .and_then(|st| whnf(&env, &st, glam_kernel::DEFAULT_WHNF_FUEL))
@@ -2254,6 +2256,9 @@ pub fn compile_object_to_ir(
     let mut roots = BTreeMap::new();
     let mut ind_cache = base_env.clone();
     for path in obj.slots.keys() {
+        ind_cache.remove(&GlobalKey::slot(path.env_symbol()));
+    }
+    for path in obj.slots.keys() {
         let mut new_inds = Env::new();
         if let Some(root) = compile_layer_to_ir_with_ind_cache(
             obj,
@@ -2263,7 +2268,12 @@ pub fn compile_object_to_ir(
             &mut arena,
             Some(&mut new_inds),
         )? {
-            ind_cache.merge_inductives_from(&new_inds);
+            ind_cache
+                .merge_inductives_from(&new_inds)
+                .map_err(|(name, err)| ObjError::KernelCheckFailed {
+                    slot: SlotPath::from_dotted(&name),
+                    err,
+                })?;
             roots.insert(path.clone(), root);
         }
     }

@@ -870,7 +870,8 @@ impl ObjectEvaluator {
                 ) {
                     Ok(Some(IrId::ERASED)) => {
                         if new_inds.iter_inductives().next().is_some() {
-                            self.base_env
+                            let _ = self
+                                .base_env
                                 .write()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .merge_inductives_from(&new_inds);
@@ -879,7 +880,8 @@ impl ObjectEvaluator {
                     }
                     Ok(Some(root)) => {
                         if new_inds.iter_inductives().next().is_some() {
-                            self.base_env
+                            let _ = self
+                                .base_env
                                 .write()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .merge_inductives_from(&new_inds);

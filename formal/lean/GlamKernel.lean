@@ -37,6 +37,9 @@ import GlamKernel.AutoPar
 #print axioms GlamKernel.IndexedInductive.pbox_param_not_recursive
 #print axioms GlamKernel.IndexedInductive.glam_acc_rec_beta
 #print axioms GlamKernel.IndexedInductive.zero_arm_discharge_joins_live
+#print axioms GlamKernel.IndexedInductive.absurd_join_preserves_capture
+#print axioms GlamKernel.IndexedInductive.absurd_forbids_zero_runtime_use
+#print axioms GlamKernel.IndexedInductive.absurd_forbids_hidden_linear_capture
 #print axioms GlamKernel.IndexedInductive.absurd_forbids_linear_duplication
 #print axioms GlamKernel.IndexedInductive.non_absurd_forbids_linear_drop
 #print axioms GlamKernel.Quotient.substructural_cannot_quotient
