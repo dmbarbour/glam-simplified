@@ -171,8 +171,16 @@ impl FlatLayout {
         }
     }
 
-    fn infer_single(val: &Value, depth: usize, rem_ast: &mut usize) -> Option<Self> {
-        if depth >= MAX_FLAT_LAYOUT_DEPTH || !Self::charge_ast(rem_ast, 1) {
+    fn infer_single(
+        val: &Value,
+        depth: usize,
+        rem_ast: &mut usize,
+        rem_work: &mut usize,
+    ) -> Option<Self> {
+        if depth >= MAX_FLAT_LAYOUT_DEPTH
+            || !Self::charge_ast(rem_ast, 1)
+            || !Self::charge_ast(rem_work, 1)
+        {
             return None;
         }
         let layout = match val {
@@ -181,8 +189,8 @@ impl FlatLayout {
             Value::Bool(_) => FlatLayout::Bool,
             Value::Int(k, _) => FlatLayout::Int(*k),
             Value::Pair(ab) => {
-                let fst = Self::infer_single(&ab.0, depth + 1, rem_ast)?;
-                let snd = Self::infer_single(&ab.1, depth + 1, rem_ast)?;
+                let fst = Self::infer_single(&ab.0, depth + 1, rem_ast, rem_work)?;
+                let snd = Self::infer_single(&ab.1, depth + 1, rem_ast, rem_work)?;
                 let stride = fst.stride().checked_add(snd.stride())?;
                 if stride > MAX_FLAT_STRIDE {
                     return None;
@@ -204,7 +212,7 @@ impl FlatLayout {
                 let mut flayouts = Vec::with_capacity(fields.len());
                 let mut payload = 0usize;
                 for f in fields.iter() {
-                    let fl = Self::infer_single(f, depth + 1, rem_ast)?;
+                    let fl = Self::infer_single(f, depth + 1, rem_ast, rem_work)?;
                     payload = payload.checked_add(fl.stride())?;
                     if payload > MAX_FLAT_STRIDE {
                         return None;
@@ -233,9 +241,12 @@ impl FlatLayout {
                         }
                         Arc::clone(arc_l)
                     }
-                    ArrayBuf::Generic { items, .. } => {
-                        Arc::new(Self::infer_slice_depth(items, depth + 1, rem_ast)?)
-                    }
+                    ArrayBuf::Generic { items, .. } => Arc::new(Self::infer_slice_nested(
+                        items,
+                        depth + 1,
+                        rem_ast,
+                        rem_work,
+                    )?),
                 };
                 let stride = elem.stride().checked_mul(len)?;
                 if stride > MAX_FLAT_STRIDE {
@@ -250,8 +261,14 @@ impl FlatLayout {
         layout.within_bounds(depth).then_some(layout)
     }
 
-    fn unify_with(&mut self, val: &Value, depth: usize, rem_ast: &mut usize) -> bool {
-        if depth >= MAX_FLAT_LAYOUT_DEPTH {
+    fn unify_with(
+        &mut self,
+        val: &Value,
+        depth: usize,
+        rem_ast: &mut usize,
+        rem_work: &mut usize,
+    ) -> bool {
+        if depth >= MAX_FLAT_LAYOUT_DEPTH || !Self::charge_ast(rem_work, 1) {
             return false;
         }
         match (&mut *self, val) {
@@ -260,8 +277,8 @@ impl FlatLayout {
             | (FlatLayout::Bool, Value::Bool(_)) => true,
             (FlatLayout::Int(k1), Value::Int(k2, _)) => k1 == k2,
             (FlatLayout::Pair { stride, fst, snd }, Value::Pair(ab)) => {
-                if !fst.unify_with(&ab.0, depth + 1, rem_ast)
-                    || !snd.unify_with(&ab.1, depth + 1, rem_ast)
+                if !fst.unify_with(&ab.0, depth + 1, rem_ast, rem_work)
+                    || !snd.unify_with(&ab.1, depth + 1, rem_ast, rem_work)
                 {
                     return false;
                 }
@@ -298,7 +315,7 @@ impl FlatLayout {
                         }
                         let mut payload = 0usize;
                         for (fl, fv) in fls.iter_mut().zip(fields.iter()) {
-                            if !fl.unify_with(fv, depth + 1, rem_ast) {
+                            if !fl.unify_with(fv, depth + 1, rem_ast, rem_work) {
                                 return false;
                             }
                             let Some(next) = payload.checked_add(fl.stride()) else {
@@ -325,7 +342,8 @@ impl FlatLayout {
                         }
                         let mut fls = Vec::with_capacity(fields.len());
                         for f in fields.iter() {
-                            let Some(fl) = Self::infer_single(f, depth + 1, rem_ast) else {
+                            let Some(fl) = Self::infer_single(f, depth + 1, rem_ast, rem_work)
+                            else {
                                 return false;
                             };
                             fls.push(fl);
@@ -378,7 +396,7 @@ impl FlatLayout {
                         let elem_mut = Arc::make_mut(elem);
                         for i in 0..*len {
                             let item = slab.get(i).unwrap();
-                            if !elem_mut.unify_with(&item, depth + 1, rem_ast) {
+                            if !elem_mut.unify_with(&item, depth + 1, rem_ast, rem_work) {
                                 return false;
                             }
                         }
@@ -386,7 +404,7 @@ impl FlatLayout {
                     ArrayBuf::Generic { items, .. } => {
                         let elem_mut = Arc::make_mut(elem);
                         for item in items {
-                            if !elem_mut.unify_with(item, depth + 1, rem_ast) {
+                            if !elem_mut.unify_with(item, depth + 1, rem_ast, rem_work) {
                                 return false;
                             }
                         }
@@ -405,11 +423,22 @@ impl FlatLayout {
         }
     }
 
-    fn infer_slice_depth(vals: &[Value], depth: usize, rem_ast: &mut usize) -> Option<Self> {
+    /// Infer a nested `FixedArray` element layout sharing the enclosing element's `rem_work`
+    /// budget (`R3V-S3-01`: prevents combinatorial traversal amplification inside `unify_with`).
+    fn infer_slice_nested(
+        vals: &[Value],
+        depth: usize,
+        rem_ast: &mut usize,
+        rem_work: &mut usize,
+    ) -> Option<Self> {
         let first = vals.first()?;
-        let mut layout = Self::infer_single(first, depth, rem_ast)?;
+        let mut layout = Self::infer_single(first, depth, rem_ast, rem_work)?;
         for v in &vals[1..] {
-            if !layout.unify_with(v, depth, rem_ast) {
+            let ast_before = *rem_ast;
+            if !layout.unify_with(v, depth, rem_ast, rem_work) {
+                return None;
+            }
+            if *rem_ast != ast_before && !layout.within_bounds(depth) {
                 return None;
             }
         }
@@ -418,8 +447,21 @@ impl FlatLayout {
 
     /// Infer the tightest canonical `FlatLayout` covering all elements of a non-empty slice.
     pub fn infer_slice(vals: &[Value]) -> Option<Self> {
+        let first = vals.first()?;
         let mut rem_ast = MAX_FLAT_LAYOUT_AST_NODES;
-        Self::infer_slice_depth(vals, 0, &mut rem_ast)
+        let mut first_work = MAX_FLAT_LOGICAL_NODES;
+        let mut layout = Self::infer_single(first, 0, &mut rem_ast, &mut first_work)?;
+        for v in &vals[1..] {
+            let ast_before = rem_ast;
+            let mut elem_work = MAX_FLAT_LOGICAL_NODES;
+            if !layout.unify_with(v, 0, &mut rem_ast, &mut elem_work) {
+                return None;
+            }
+            if rem_ast != ast_before && !layout.within_bounds(0) {
+                return None;
+            }
+        }
+        layout.within_bounds(0).then_some(layout)
     }
 }
 

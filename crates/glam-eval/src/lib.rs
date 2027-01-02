@@ -9990,4 +9990,205 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn audit_r3v_s3_01_flat_layout_unify_combinatorial_dos_bounded() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        // 1. Direct `FlatLayout::infer_slice` adversarial trigger from `R3V-S3-01`:
+        //    4-level nested `Generic` arrays with 0-stride `Data` constructors where inserting
+        //    `D2#1` previously caused >2.36e8 unmetered `unify_with` calls on a single element!
+        let c3a = Value::Data {
+            data_name: "D3".into(),
+            ctor_idx: 0,
+            fields: Arc::new(vec![]),
+        };
+        let a3_g = Value::Array(Arc::new(ArrayBuf::generic(vec![c3a; 63])));
+        let c2a = Value::Data {
+            data_name: "D2".into(),
+            ctor_idx: 0,
+            fields: Arc::new(vec![]),
+        };
+        let c2b = Value::Data {
+            data_name: "D2".into(),
+            ctor_idx: 1,
+            fields: Arc::new(vec![a3_g; 63]),
+        };
+        let c1a = Value::Data {
+            data_name: "D1".into(),
+            ctor_idx: 0,
+            fields: Arc::new(vec![]),
+        };
+        let c1b_2a = Value::Data {
+            data_name: "D1".into(),
+            ctor_idx: 1,
+            fields: Arc::new(vec![Value::Array(Arc::new(ArrayBuf::generic(vec![
+                c2a;
+                15
+            ])))]),
+        };
+        let c1b_2b = Value::Data {
+            data_name: "D1".into(),
+            ctor_idx: 1,
+            fields: Arc::new(vec![Value::Array(Arc::new(ArrayBuf::generic(vec![
+                c2b;
+                15
+            ])))]),
+        };
+        let c0a = Value::Data {
+            data_name: "D0".into(),
+            ctor_idx: 0,
+            fields: Arc::new(vec![]),
+        };
+        let c0b_1a = Value::Data {
+            data_name: "D0".into(),
+            ctor_idx: 1,
+            fields: Arc::new(vec![Value::Array(Arc::new(ArrayBuf::generic(vec![
+                c1a;
+                63
+            ])))]),
+        };
+        let c0b_1b_2a = Value::Data {
+            data_name: "D0".into(),
+            ctor_idx: 1,
+            fields: Arc::new(vec![Value::Array(Arc::new(ArrayBuf::generic(vec![
+                c1b_2a;
+                63
+            ])))]),
+        };
+        let c0b_1b_2b = Value::Data {
+            data_name: "D0".into(),
+            ctor_idx: 1,
+            fields: Arc::new(vec![Value::Array(Arc::new(ArrayBuf::generic(vec![
+                c1b_2b;
+                63
+            ])))]),
+        };
+
+        let a0_0 = Value::Array(Arc::new(ArrayBuf::from_values(vec![c0a; 63])));
+        let a0_1 = Value::Array(Arc::new(ArrayBuf::generic(vec![c0b_1a; 63])));
+        let a0_2 = Value::Array(Arc::new(ArrayBuf::generic(vec![c0b_1b_2a; 63])));
+        let a0_3 = Value::Array(Arc::new(ArrayBuf::generic(vec![c0b_1b_2b; 63])));
+
+        let mut bomb = vec![a0_0, a0_1, a0_2];
+        for _ in 0..100 {
+            bomb.push(a0_3.clone());
+        }
+        let t0 = Instant::now();
+        let inferred = FlatLayout::infer_slice(&bomb);
+        let dt = t0.elapsed();
+        assert!(
+            inferred.is_none(),
+            "R3V-S3-01: layout exceeding MAX_FLAT_LOGICAL_NODES MUST be rejected"
+        );
+        assert!(
+            dt.as_millis() < 250,
+            "R3V-S3-01: FlatLayout::infer_slice took {:?} (expected <250ms, bounded by per-element work budget)",
+            dt
+        );
+
+        // 2. End-to-end well-typed Glam trigger via `:array-tabulate`:
+        let src = r#"(:tx
+          (:data D3 () (C3a) (C3s ($s : :Str)))
+          (:data D2 () (C2a) (C2b ($x : (:Array 63 ^D3))))
+          (:data D1 () (C1a) (C1b ($x : (:Array 15 ^D2))))
+          (:data D0 () (C0a) (C0b ($x : (:Array 63 ^D1))))
+          (:introduce run : :U64 =
+            (:let ($a3_g : (:Array 63 D3))
+              (:array-set D3 63
+                (:array-tabulate D3 63
+                  (:lam (($i : :U64))
+                    (:if (:u64.eq $i 0) (:ctor D3.C3s "") (:ctor D3.C3a))))
+                0 (:ctor D3.C3a))
+              (:let ($a0_0 : (:Array 63 D0))
+                (:array-tabulate D0 63 (:lam (($i : :U64)) (:ctor D0.C0a)))
+                (:let ($c1a_arr : (:Array 63 D1))
+                  (:array-tabulate D1 63 (:lam (($j : :U64)) (:ctor D1.C1a)))
+                  (:let ($c2a_arr : (:Array 15 D2))
+                    (:array-tabulate D2 15 (:lam (($k : :U64)) (:ctor D2.C2a)))
+                    (:let ($c2b_arr : (:Array 15 D2))
+                      (:array-tabulate D2 15 (:lam (($k : :U64)) (:ctor D2.C2b $a3_g)))
+                      (:let ($c1b_2a_arr : (:Array 63 D1))
+                        (:array-tabulate D1 63 (:lam (($j : :U64)) (:ctor D1.C1b $c2a_arr)))
+                        (:let ($c1b_2b_arr : (:Array 63 D1))
+                          (:array-tabulate D1 63 (:lam (($j : :U64)) (:ctor D1.C1b $c2b_arr)))
+                          (:let ($a0_1 : (:Array 63 D0))
+                            (:array-tabulate D0 63 (:lam (($i : :U64)) (:ctor D0.C0b $c1a_arr)))
+                            (:let ($a0_2 : (:Array 63 D0))
+                              (:array-tabulate D0 63 (:lam (($i : :U64)) (:ctor D0.C0b $c1b_2a_arr)))
+                              (:let ($a0_3 : (:Array 63 D0))
+                                (:array-tabulate D0 63 (:lam (($i : :U64)) (:ctor D0.C0b $c1b_2b_arr)))
+                                (:let ($outer : (:Array 20 (:Array 63 D0)))
+                                  (:array-tabulate (:Array 63 D0) 20
+                                    (:lam (($i : :U64))
+                                      (:if (:u64.eq $i 0) $a0_0
+                                        (:if (:u64.eq $i 1) $a0_1
+                                          (:if (:u64.eq $i 2) $a0_2 $a0_3)))))
+                                  (:match (:array-get D0 63 (:array-get (:Array 63 D0) 20 $outer 3) 0) D0 :U64
+                                    (:arm C0a () 0)
+                                    (:arm C0b ($x) 42)))))))))))))))"#;
+        let tx = glam_obj::parse_tx_sexpr(src).expect("parse R3V-S3-01 glam");
+        let mut store = glam_obj::SpecStore::new();
+        let sh = store.insert(glam_obj::SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let mut cache = glam_obj::CheckCache::new();
+        let env = crate::std_eval_env();
+        let rep = glam_obj::check_object(&mut store, &mut cache, &env, sh).expect("check");
+        let ev = ObjectEvaluator::new(
+            rep.resolved,
+            EvalConfig {
+                max_steps: 20_000,
+                ..EvalConfig::default()
+            },
+        );
+        let t1 = Instant::now();
+        let val = ev
+            .eval_slot(&glam_obj::SlotPath::single("run"))
+            .expect("eval R3V-S3-01");
+        let dt1 = t1.elapsed();
+        assert_eq!(val.as_u64(), Some(42));
+        assert!(
+            dt1.as_millis() < 500,
+            "R3V-S3-01: end-to-end eval took {:?} (expected <500ms)",
+            dt1
+        );
+
+        // 3. Negative control: valid boundary `Generic` array of 63 `U64`s (exact 64 logical nodes)
+        //    and multi-variant `Data` within bounds MUST still flatten to `ArrayBuf::Flat`!
+        let g63 = Value::Array(Arc::new(ArrayBuf::generic(
+            (0..63u64)
+                .map(|v| Value::Int(glam_kernel::IntKind::U64, v))
+                .collect(),
+        )));
+        assert!(
+            matches!(
+                ArrayBuf::from_values(vec![g63.clone(), g63]),
+                ArrayBuf::Flat(_)
+            ),
+            "R3V-S3-01 negative control: 63-elem U64 array (logical_nodes=64) MUST still flatten"
+        );
+        let d_pair_0 = Value::Data {
+            data_name: "Opt".into(),
+            ctor_idx: 0,
+            fields: Arc::new(vec![]),
+        };
+        let d_pair_1 = Value::Data {
+            data_name: "Opt".into(),
+            ctor_idx: 1,
+            fields: Arc::new(vec![Value::pair(
+                Value::Int(glam_kernel::IntKind::U64, 1),
+                Value::Int(glam_kernel::IntKind::U64, 2),
+            )]),
+        };
+        assert!(
+            matches!(
+                ArrayBuf::from_values(vec![d_pair_0, d_pair_1]),
+                ArrayBuf::Flat(_)
+            ),
+            "R3V-S3-01 negative control: valid multi-variant Data MUST still flatten"
+        );
+    }
 }

@@ -10603,4 +10603,220 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r3v_s1_01_borrowed_match_dependent_fields_and_ret_indices_preserve_ctx_wf() {
+        let data_ty = |name: &str, args: Vec<Term>| Term::DataTy {
+            name: name.into(),
+            args,
+        };
+        let match_dep =
+            |scrut: Term, motive_arity: usize, ret_ty: Term, arms: Vec<MatchArm>| Term::Match {
+                scrutinee: scrut.into(),
+                motive_arity,
+                ret_ty: ret_ty.into(),
+                arms,
+            };
+        let mut env = Env::new();
+        // Linear `Tok` with 0-field `MkTok`.
+        env.register_inductive_with_mode(
+            "Tok",
+            vec![],
+            vec![CtorDecl::new("MkTok", vec![])],
+            ResourceMode::LINEAR,
+        )
+        .unwrap();
+        let tok_ty = data_ty("Tok", vec![]);
+        let mk_tok = Term::Ctor {
+            data_name: "Tok".into(),
+            ctor_idx: 0,
+            type_args: vec![],
+            fields: vec![],
+        };
+
+        // 1. `DepTok`: linear indexed inductive whose `Usage::Zero` proof field depends on linear `Tok` field.
+        env.register_inductive_group(vec![InductiveSpec {
+            name: "DepTok".into(),
+            params: vec![],
+            indices: vec![(Usage::Zero, tok_ty.clone())],
+            ctors: vec![CtorDecl::indexed(
+                "MkDep",
+                vec![
+                    (Usage::One, tok_ty.clone()),
+                    (
+                        Usage::Zero,
+                        Term::eq(tok_ty.clone(), Term::Var(0), mk_tok.clone()),
+                    ),
+                ],
+                vec![Term::Var(1)],
+            )],
+            mode: ResourceMode::LINEAR,
+            is_prop: false,
+        }])
+        .unwrap();
+
+        let proof_ty = Term::pi(
+            Usage::Zero,
+            tok_ty.clone(),
+            Term::pi(
+                Usage::Zero,
+                data_ty("DepTok", vec![Term::Var(0)]),
+                Term::eq(tok_ty.clone(), Term::Var(1), mk_tok.clone()),
+            ),
+        );
+        let proof_term = Term::lam(
+            Usage::Zero,
+            tok_ty.clone(),
+            Term::lam(
+                Usage::Zero,
+                data_ty("DepTok", vec![Term::Var(0)]),
+                Term::borrow(
+                    Term::Var(0),
+                    match_dep(
+                        Term::Var(0),
+                        2,
+                        Term::eq(tok_ty.clone(), Term::Var(1), mk_tok.clone()),
+                        vec![MatchArm {
+                            ctor_idx: 0,
+                            field_count: 2,
+                            body: Term::Var(0),
+                        }],
+                    ),
+                    Term::Var(0),
+                ),
+            ),
+        );
+        let runtime_term = Term::let_in(Usage::Zero, proof_ty, proof_term, Term::u64_val(42));
+        let r_plain = check(&env, &runtime_term, &Term::u64_ty());
+        let r_sorts = check_with_sorts(&env, &runtime_term, &Term::u64_ty());
+        assert!(
+            matches!(r_plain, Err(KernelError::TypeMismatch { .. })),
+            "R3V-S1-01a: plain check() MUST reject borrowed Match with Usage::Zero field depending on borrowed linear field: {r_plain:?}"
+        );
+        assert!(
+            matches!(r_sorts, Err(KernelError::TypeMismatch { .. })),
+            "R3V-S1-01a: check_with_sorts() MUST agree with check(): {r_sorts:?}"
+        );
+
+        // 2. `IdxOnlyTok`: linear indexed inductive with NO `Usage::Zero` field, only `ret_indices = [Var(0)]`
+        //    pointing at the borrowed linear `Tok` field!
+        env.register_inductive_group(vec![InductiveSpec {
+            name: "IdxOnlyTok".into(),
+            params: vec![],
+            indices: vec![(Usage::Zero, tok_ty.clone())],
+            ctors: vec![CtorDecl::indexed(
+                "MkIdx",
+                vec![(Usage::One, tok_ty.clone())],
+                vec![Term::Var(0)],
+            )],
+            mode: ResourceMode::LINEAR,
+            is_prop: false,
+        }])
+        .unwrap();
+        let idx_proof_ty = Term::pi(
+            Usage::Zero,
+            tok_ty.clone(),
+            Term::pi(
+                Usage::Zero,
+                data_ty("IdxOnlyTok", vec![Term::Var(0)]),
+                Term::eq(tok_ty.clone(), Term::Var(1), Term::Var(1)),
+            ),
+        );
+        let idx_proof_term = Term::lam(
+            Usage::Zero,
+            tok_ty.clone(),
+            Term::lam(
+                Usage::Zero,
+                data_ty("IdxOnlyTok", vec![Term::Var(0)]),
+                Term::borrow(
+                    Term::Var(0),
+                    match_dep(
+                        Term::Var(0),
+                        2,
+                        Term::eq(tok_ty.clone(), Term::Var(1), Term::Var(1)),
+                        vec![MatchArm {
+                            ctor_idx: 0,
+                            field_count: 1,
+                            body: Term::refl(tok_ty.clone(), Term::Var(0)),
+                        }],
+                    ),
+                    Term::Var(0),
+                ),
+            ),
+        );
+        let idx_runtime = Term::let_in(Usage::Zero, idx_proof_ty, idx_proof_term, Term::u64_val(7));
+        let r2_plain = check(&env, &idx_runtime, &Term::u64_ty());
+        let r2_sorts = check_with_sorts(&env, &idx_runtime, &Term::u64_ty());
+        assert!(
+            matches!(r2_plain, Err(KernelError::TypeMismatch { .. })),
+            "R3V-S1-01b: plain check() MUST reject borrowed dependent Match when ret_indices references borrowed linear field: {r2_plain:?}"
+        );
+        assert!(
+            matches!(r2_sorts, Err(KernelError::TypeMismatch { .. })),
+            "R3V-S1-01b: check_with_sorts() MUST agree with check(): {r2_sorts:?}"
+        );
+
+        // 3. Negative control: borrowed dependent Match over a linear inductive whose dependent
+        //    `Usage::Zero` field and `ret_indices` depend ONLY on a copyable `U64` field MUST pass BOTH!
+        env.register_inductive_group(vec![InductiveSpec {
+            name: "DepU64Lin".into(),
+            params: vec![],
+            indices: vec![(Usage::Zero, Term::u64_ty())],
+            ctors: vec![CtorDecl::indexed(
+                "MkCopyIdx",
+                vec![
+                    (Usage::Many, Term::u64_ty()),
+                    (Usage::One, tok_ty.clone()),
+                    (
+                        Usage::Zero,
+                        Term::eq(Term::u64_ty(), Term::Var(1), Term::u64_val(0)),
+                    ),
+                ],
+                vec![Term::Var(2)],
+            )],
+            mode: ResourceMode::LINEAR,
+            is_prop: false,
+        }])
+        .unwrap();
+        let ok_proof_ty = Term::pi(
+            Usage::Zero,
+            Term::u64_ty(),
+            Term::pi(
+                Usage::Zero,
+                data_ty("DepU64Lin", vec![Term::Var(0)]),
+                Term::eq(Term::u64_ty(), Term::Var(1), Term::u64_val(0)),
+            ),
+        );
+        let ok_proof_term = Term::lam(
+            Usage::Zero,
+            Term::u64_ty(),
+            Term::lam(
+                Usage::Zero,
+                data_ty("DepU64Lin", vec![Term::Var(0)]),
+                Term::borrow(
+                    Term::Var(0),
+                    match_dep(
+                        Term::Var(0),
+                        2,
+                        Term::eq(Term::u64_ty(), Term::Var(1), Term::u64_val(0)),
+                        vec![MatchArm {
+                            ctor_idx: 0,
+                            field_count: 3,
+                            body: Term::Var(0),
+                        }],
+                    ),
+                    Term::Var(0),
+                ),
+            ),
+        );
+        let ok_runtime = Term::let_in(Usage::Zero, ok_proof_ty, ok_proof_term, Term::u64_val(1));
+        assert!(
+            check(&env, &ok_runtime, &Term::u64_ty()).is_ok(),
+            "R3V-S1-01c: copyable-field dependent borrowed Match MUST pass check()"
+        );
+        assert!(
+            check_with_sorts(&env, &ok_runtime, &Term::u64_ty()).is_ok(),
+            "R3V-S1-01c: copyable-field dependent borrowed Match MUST pass check_with_sorts()"
+        );
+    }
 }
