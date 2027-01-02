@@ -627,6 +627,8 @@ enum BuiltinArg {
 }
 
 /// Clean 3-variant runtime environment slot — zero type-flag guesswork!
+/// All composite payloads (`env`, `applied`, `args`) are `Arc`-shared so `EnvSlot::clone()` is
+/// strictly `O(1)` and iterative `Drop` prevents stack overflow on deep curried chains (`R2V-S3-01`).
 #[derive(Clone, Debug)]
 enum EnvSlot {
     /// First-order runtime value (`linear == true` iff `IrOwn::Move`, enabling `O(1)` in-place move).
@@ -636,13 +638,68 @@ enum EnvSlot {
         unit: Arc<CompiledIr>,
         node: IrId,
         env: Arc<[EnvSlot]>,
-        applied: Vec<EnvSlot>,
+        applied: Arc<[EnvSlot]>,
     },
     /// Partially applied runtime builtin intrinsic.
     PartialBuiltin {
         builtin: BuiltinId,
-        args: Vec<BuiltinArg>,
+        args: Arc<[BuiltinArg]>,
     },
+}
+
+impl Drop for EnvSlot {
+    fn drop(&mut self) {
+        let mut slots: Vec<EnvSlot> = Vec::new();
+        let mut bargs: Vec<BuiltinArg> = Vec::new();
+        let drain_slot =
+            |s: &mut EnvSlot, slots: &mut Vec<EnvSlot>, bargs: &mut Vec<BuiltinArg>| match s {
+                EnvSlot::Val { .. } => {}
+                EnvSlot::Closure { env, applied, .. } => {
+                    let mut old_env = std::mem::replace(env, Arc::from([]));
+                    if let Some(slice) = Arc::get_mut(&mut old_env) {
+                        for item in slice.iter_mut() {
+                            slots.push(std::mem::replace(item, EnvSlot::val(Value::Erased)));
+                        }
+                    }
+                    let mut old_app = std::mem::replace(applied, Arc::from([]));
+                    if let Some(slice) = Arc::get_mut(&mut old_app) {
+                        for item in slice.iter_mut() {
+                            slots.push(std::mem::replace(item, EnvSlot::val(Value::Erased)));
+                        }
+                    }
+                }
+                EnvSlot::PartialBuiltin { args, .. } => {
+                    let mut old_args = std::mem::replace(args, Arc::from([]));
+                    if let Some(slice) = Arc::get_mut(&mut old_args) {
+                        for item in slice.iter_mut() {
+                            bargs.push(std::mem::replace(
+                                item,
+                                BuiltinArg::Slot(EnvSlot::val(Value::Erased)),
+                            ));
+                        }
+                    }
+                }
+            };
+        drain_slot(self, &mut slots, &mut bargs);
+        loop {
+            if let Some(mut s) = slots.pop() {
+                drain_slot(&mut s, &mut slots, &mut bargs);
+            } else if let Some(b) = bargs.pop() {
+                match b {
+                    BuiltinArg::Slot(mut s) => drain_slot(&mut s, &mut slots, &mut bargs),
+                    BuiltinArg::Thunk { mut env, .. } => {
+                        if let Some(slice) = Arc::get_mut(&mut env) {
+                            for item in slice.iter_mut() {
+                                slots.push(std::mem::replace(item, EnvSlot::val(Value::Erased)));
+                            }
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 impl EnvSlot {
@@ -652,20 +709,17 @@ impl EnvSlot {
     }
 
     #[inline]
-    fn with_own(self, own: IrOwn) -> Self {
-        match self {
-            EnvSlot::Val { val, .. } => EnvSlot::Val {
-                val,
-                linear: own == IrOwn::Move,
-            },
-            other => other,
+    fn with_own(mut self, own: IrOwn) -> Self {
+        if let EnvSlot::Val { ref mut linear, .. } = self {
+            *linear = own == IrOwn::Move;
         }
+        self
     }
 
     #[inline]
-    fn into_value(self) -> Result<Value, EvalError> {
-        match self {
-            EnvSlot::Val { val, .. } => Ok(val),
+    fn into_value(mut self) -> Result<Value, EvalError> {
+        match &mut self {
+            EnvSlot::Val { val, .. } => Ok(std::mem::replace(val, Value::Erased)),
             EnvSlot::Closure { .. } | EnvSlot::PartialBuiltin { .. } => {
                 Err(EvalError::FirstClassFunctionEscaped)
             }
@@ -711,6 +765,8 @@ pub struct ObjectEvaluator {
     compiled: RwLock<HashMap<(SlotPath, Option<u32>), CompiledEntry>>,
     memo: RwLock<HashMap<SlotPath, Value>>,
     layer_memo: RwLock<HashMap<(u32, String), Value>>,
+    /// Leaf-level memoized `(eval_cone_hash, cone_len)` per slot for `hash_ir_subgraph` (`R2V-S3-03`).
+    cone_hashes: RwLock<HashMap<SlotPath, (Digest, usize)>>,
     steps: AtomicUsize,
     active_par_threads: AtomicUsize,
     arena: ArenaTracker,
@@ -729,6 +785,7 @@ impl ObjectEvaluator {
             compiled: RwLock::new(HashMap::new()),
             memo: RwLock::new(HashMap::new()),
             layer_memo: RwLock::new(HashMap::new()),
+            cone_hashes: RwLock::new(HashMap::new()),
             steps: AtomicUsize::new(0),
             active_par_threads: AtomicUsize::new(0),
             arena: ArenaTracker::new(),
@@ -1044,7 +1101,7 @@ impl ObjectEvaluator {
                         unit: Arc::clone(unit),
                         node: root,
                         env: Arc::from([]),
-                        applied: Vec::new(),
+                        applied: Arc::from([]),
                     });
                 }
                 IrNode::Builtin(BuiltinId::DirEmpty) => {
@@ -1056,7 +1113,7 @@ impl ObjectEvaluator {
                     }
                     return Ok(EnvSlot::PartialBuiltin {
                         builtin: b,
-                        args: Vec::new(),
+                        args: Arc::from([]),
                     });
                 }
                 _ => {
@@ -1151,7 +1208,7 @@ impl ObjectEvaluator {
                     unit,
                     node: root,
                     env: Arc::from([]),
-                    applied: Vec::new(),
+                    applied: Arc::from([]),
                 });
             }
             IrNode::Builtin(BuiltinId::DirEmpty) => {
@@ -1163,7 +1220,7 @@ impl ObjectEvaluator {
                 }
                 return Ok(EnvSlot::PartialBuiltin {
                     builtin: b,
-                    args: Vec::new(),
+                    args: Arc::from([]),
                 });
             }
             _ => {}
@@ -1447,7 +1504,7 @@ impl ObjectEvaluator {
                         }
                         return Ok(EnvSlot::PartialBuiltin {
                             builtin: b,
-                            args: Vec::new(),
+                            args: Arc::from([]),
                         });
                     }
                     IrNode::Lam { .. } | IrNode::Rec { .. } => {
@@ -1456,7 +1513,7 @@ impl ObjectEvaluator {
                             unit,
                             node,
                             env: snap,
-                            applied: Vec::new(),
+                            applied: Arc::from([]),
                         });
                     }
                     IrNode::Prim { op, args } => {
@@ -1736,20 +1793,25 @@ impl ObjectEvaluator {
                                 EnvSlot::Val {
                                     val: Value::Erased, ..
                                 } => return Ok(EnvSlot::val(Value::Erased)),
-                                EnvSlot::Val { val, .. } => {
+                                EnvSlot::Val { ref val, .. } => {
                                     return Err(EvalError::TypeError(format!(
                                         "cannot apply non-callable value {val}"
                                     )));
                                 }
                                 EnvSlot::PartialBuiltin {
                                     builtin,
-                                    args: mut prev,
+                                    args: ref prev_arc,
                                 } => {
                                     let Some((arity, erased_mask)) = builtin_spec(builtin) else {
                                         return Err(EvalError::UnknownSlot(format!("{builtin:?}")));
                                     };
+                                    if prev_arc.len() >= 16 {
+                                        self.charge_steps(prev_arc.len() / 16)?;
+                                    }
                                     let rem = arg_ids.len() - idx;
-                                    let take = rem.min(arity.saturating_sub(prev.len()));
+                                    let take = rem.min(arity.saturating_sub(prev_arc.len()));
+                                    let mut prev = Vec::with_capacity(prev_arc.len() + take);
+                                    prev.extend(prev_arc.iter().cloned());
                                     for j in 0..take {
                                         let pos = prev.len();
                                         let aid = arg_ids[idx + j];
@@ -1795,7 +1857,7 @@ impl ObjectEvaluator {
                                     if prev.len() < arity {
                                         return Ok(EnvSlot::PartialBuiltin {
                                             builtin,
-                                            args: prev,
+                                            args: Arc::from(prev),
                                         });
                                     }
                                     cur_fun = self.eval_builtin_saturated(
@@ -1806,11 +1868,13 @@ impl ObjectEvaluator {
                                     )?;
                                 }
                                 EnvSlot::Closure {
-                                    unit: c_unit,
+                                    unit: ref c_unit_ref,
                                     node: c_node,
-                                    env: c_env,
-                                    mut applied,
+                                    env: ref c_env_ref,
+                                    applied: ref app_arc,
                                 } => {
+                                    let c_unit = Arc::clone(c_unit_ref);
+                                    let c_env = Arc::clone(c_env_ref);
                                     let (params_range, c_body, is_rec) = match c_unit
                                         .arena
                                         .node(c_node)
@@ -1824,9 +1888,14 @@ impl ObjectEvaluator {
                                         }
                                     };
                                     let params = c_unit.arena.own_slice(params_range);
-                                    let need = params.len().saturating_sub(applied.len());
+                                    if app_arc.len() >= 16 {
+                                        self.charge_steps(app_arc.len() / 16)?;
+                                    }
+                                    let need = params.len().saturating_sub(app_arc.len());
                                     let rem = arg_ids.len() - idx;
                                     let take = rem.min(need);
+                                    let mut applied = Vec::with_capacity(app_arc.len() + take);
+                                    applied.extend(app_arc.iter().cloned());
                                     for j in 0..take {
                                         let p_own = params[applied.len()];
                                         let aid = arg_ids[idx + j];
@@ -1845,7 +1914,7 @@ impl ObjectEvaluator {
                                             unit: c_unit,
                                             node: c_node,
                                             env: c_env,
-                                            applied,
+                                            applied: Arc::from(applied),
                                         });
                                     }
                                     let final_call = idx == arg_ids.len();
@@ -1861,7 +1930,7 @@ impl ObjectEvaluator {
                                                 unit: Arc::clone(&c_unit),
                                                 node: c_node,
                                                 env: Arc::clone(&c_env),
-                                                applied: Vec::new(),
+                                                applied: Arc::from([]),
                                             });
                                         }
                                         for (&p_own, slot) in params.iter().zip(applied) {
@@ -1883,7 +1952,7 @@ impl ObjectEvaluator {
                                             unit: Arc::clone(&c_unit),
                                             node: c_node,
                                             env: Arc::clone(&c_env),
-                                            applied: Vec::new(),
+                                            applied: Arc::from([]),
                                         });
                                     }
                                     for (&p_own, slot) in params.iter().zip(applied) {
@@ -1955,10 +2024,7 @@ impl ObjectEvaluator {
             {
                 cached
             } else {
-                let (d, work) = hash_ir_subgraph(unit, &self.object, body)?;
-                if work >= 16 {
-                    self.charge_steps(work / 16)?;
-                }
+                let d = self.hash_ir_subgraph(unit, body)?;
                 unit.lazy_hashes
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2014,6 +2080,11 @@ impl ObjectEvaluator {
         depth: usize,
         task_live: &mut usize,
     ) -> Result<EnvSlot, EvalError> {
+        // `R2V-S3-02`: enforce `MAX_EVAL_DEPTH` across `apply_sc_to_slot <-> eval_builtin_saturated`
+        // (e.g., nested `QuotLift` chains cannot overflow the native Rust stack!).
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        }
         let mut cur_fun = sc.clone();
         let mut pending: VecDeque<EnvSlot> = args.into();
         while !pending.is_empty() {
@@ -2024,23 +2095,28 @@ impl ObjectEvaluator {
                     self.charge_steps(1)?;
                     return Ok(EnvSlot::val(Value::Erased));
                 }
-                EnvSlot::Val { val, .. } => {
+                EnvSlot::Val { ref val, .. } => {
                     return Err(EvalError::TypeError(format!(
                         "cannot invoke non-callable value {val}"
                     )));
                 }
                 EnvSlot::PartialBuiltin {
                     builtin,
-                    args: mut prev,
+                    args: ref prev_arc,
                 } => {
                     let Some((arity, _)) = builtin_spec(builtin) else {
                         return Err(EvalError::UnknownSlot(format!("{builtin:?}")));
                     };
+                    if prev_arc.len() >= 16 {
+                        self.charge_steps(prev_arc.len() / 16)?;
+                    }
+                    let mut prev = Vec::with_capacity(arity.min(prev_arc.len() + pending.len()));
+                    prev.extend(prev_arc.iter().cloned());
                     while prev.len() < arity {
                         let Some(a) = pending.pop_front() else {
                             return Ok(EnvSlot::PartialBuiltin {
                                 builtin,
-                                args: prev,
+                                args: Arc::from(prev),
                             });
                         };
                         prev.push(BuiltinArg::Slot(a));
@@ -2048,11 +2124,13 @@ impl ObjectEvaluator {
                     cur_fun = self.eval_builtin_saturated(builtin, prev, depth + 1, task_live)?;
                 }
                 EnvSlot::Closure {
-                    unit: c_unit,
+                    unit: ref c_unit_ref,
                     node: c_node,
-                    env: c_env,
-                    mut applied,
+                    env: ref c_env_ref,
+                    applied: ref app_arc,
                 } => {
+                    let c_unit = Arc::clone(c_unit_ref);
+                    let c_env = Arc::clone(c_env_ref);
                     let (params_range, c_body, is_rec) = match c_unit.arena.node(c_node) {
                         IrNode::Lam { params, body } => (params, body, false),
                         IrNode::Rec { params, body } => (params, body, true),
@@ -2063,13 +2141,19 @@ impl ObjectEvaluator {
                         }
                     };
                     let params = c_unit.arena.own_slice(params_range);
+                    if app_arc.len() >= 16 {
+                        self.charge_steps(app_arc.len() / 16)?;
+                    }
+                    let mut applied =
+                        Vec::with_capacity(params.len().min(app_arc.len() + pending.len()));
+                    applied.extend(app_arc.iter().cloned());
                     while applied.len() < params.len() {
                         let Some(a) = pending.pop_front() else {
                             return Ok(EnvSlot::Closure {
                                 unit: c_unit,
                                 node: c_node,
                                 env: c_env,
-                                applied,
+                                applied: Arc::from(applied),
                             });
                         };
                         applied.push(a);
@@ -2084,7 +2168,7 @@ impl ObjectEvaluator {
                             unit: Arc::clone(&c_unit),
                             node: c_node,
                             env: Arc::clone(&c_env),
-                            applied: Vec::new(),
+                            applied: Arc::from([]),
                         });
                     }
                     for (&p_own, slot) in params.iter().zip(applied) {
@@ -2142,6 +2226,9 @@ impl ObjectEvaluator {
         depth: usize,
         task_live: &mut usize,
     ) -> Result<EnvSlot, EvalError> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        }
         self.charge_steps(1)?;
         let mut it = args.into_iter();
         let val = match builtin {
@@ -2213,9 +2300,11 @@ impl ObjectEvaluator {
                     .try_set_in_place_no_promote(idx, val)
                     .map_err(EvalError::PrimOpError)?
                 {
-                    // `R1V-S3-05`: meter `Flat -> Generic` promotion BEFORE allocating `Vec<Value>`!
-                    self.charge_steps((arr_len / 8).max(1))?;
-                    self.arena.alloc_symbolic(task_live, arr_len);
+                    // `R1V-S3-05` & `R2V-S3-06`: meter `Flat -> Generic` promotion scaled by
+                    // `flat_logical_nodes()` BEFORE allocating `Vec<Value>`!
+                    let promo_nodes = arr_len.saturating_mul(dst_buf.flat_logical_nodes());
+                    self.charge_steps((promo_nodes / 8).max(1))?;
+                    self.arena.alloc_symbolic(task_live, promo_nodes);
                     dst_buf
                         .set_in_place(idx, val_back)
                         .map_err(EvalError::PrimOpError)?;
@@ -3026,8 +3115,14 @@ impl ObjectEvaluator {
         }
 
         let proj_refs: Vec<&ProjPlan> = plan.branches.iter().map(|b| &b.input_proj).collect();
-        let (preserved, branch_states) =
-            project_all_branches(&unit.arena, state_in, &proj_refs, &empties, &plan.join)?;
+        let (preserved, branch_states) = project_all_branches(
+            &unit.arena,
+            state_in,
+            &proj_refs,
+            &empties,
+            &plan.join,
+            depth,
+        )?;
 
         // Build pruned worker environments (`[pruned_outer..., projected_state]`).
         let outer_slice = &env[frame_base..];
@@ -3205,9 +3300,25 @@ impl ObjectEvaluator {
         depth: usize,
         task_live: &mut usize,
     ) -> Result<Value, EvalError> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        }
+        let take_branch = |outs: &mut [Option<Value>],
+                           bi: usize,
+                           ctx: &str|
+         -> Result<Option<Value>, EvalError> {
+            outs.get_mut(bi).map(Option::take).ok_or_else(|| {
+                EvalError::TypeError(format!(
+                    "{ctx}: branch index {bi} out of bounds (len={})",
+                    outs.len()
+                ))
+            })
+        };
         match join {
             JoinPlan::KeepInput => Ok(preserved.unwrap_or(Value::Erased)),
-            JoinPlan::TakeBranch(bi) => Ok(branch_outs[*bi].take().unwrap_or(Value::Erased)),
+            JoinPlan::TakeBranch(bi) => {
+                Ok(take_branch(branch_outs, *bi, "TakeBranch")?.unwrap_or(Value::Erased))
+            }
             JoinPlan::ConfluentFold { op_slot, branches } => {
                 let op_fn = self.eval_unit_slot_or_layer(
                     unit,
@@ -3220,10 +3331,12 @@ impl ObjectEvaluator {
                 let first_bi = *iter
                     .next()
                     .ok_or_else(|| EvalError::TypeError("empty ConfluentFold join".into()))?;
-                let mut acc = branch_outs[first_bi].take().unwrap_or(Value::Erased);
+                let mut acc =
+                    take_branch(branch_outs, first_bi, "ConfluentFold")?.unwrap_or(Value::Erased);
                 for &bi in iter {
-                    let rhs = branch_outs[bi].take().unwrap_or(Value::Erased);
-                    acc = self.invoke_sc(&op_fn, vec![acc, rhs], depth, task_live)?;
+                    let rhs =
+                        take_branch(branch_outs, bi, "ConfluentFold")?.unwrap_or(Value::Erased);
+                    acc = self.invoke_sc(&op_fn, vec![acc, rhs], depth + 1, task_live)?;
                 }
                 Ok(acc)
             }
@@ -3231,9 +3344,10 @@ impl ObjectEvaluator {
                 base_branch,
                 patches,
             } => {
-                let base_v = branch_outs[*base_branch].take().ok_or_else(|| {
-                    EvalError::TypeError("missing base branch in ArrayDisjointMerge".into())
-                })?;
+                let base_v = take_branch(branch_outs, *base_branch, "ArrayDisjointMerge base")?
+                    .ok_or_else(|| {
+                        EvalError::TypeError("missing base branch in ArrayDisjointMerge".into())
+                    })?;
                 let Some(mut base_arc) = base_v.into_array() else {
                     return Err(EvalError::TypeError(
                         "ArrayDisjointMerge expected Array base".into(),
@@ -3247,15 +3361,25 @@ impl ObjectEvaluator {
                 }
                 let dst_buf = Arc::make_mut(&mut base_arc);
                 for (bi, spec) in patches {
-                    let src_v = branch_outs[*bi].take().ok_or_else(|| {
-                        EvalError::TypeError("missing patch branch in ArrayDisjointMerge".into())
-                    })?;
+                    let src_v = take_branch(branch_outs, *bi, "ArrayDisjointMerge patch")?
+                        .ok_or_else(|| {
+                            EvalError::TypeError(
+                                "missing patch branch in ArrayDisjointMerge".into(),
+                            )
+                        })?;
                     let Some(src_arc) = src_v.into_array() else {
                         return Err(EvalError::TypeError(
                             "ArrayDisjointMerge expected Array patch".into(),
                         ));
                     };
-                    self.apply_array_patch(dst_buf, &src_arc, spec, outer_env, task_live)?;
+                    self.apply_array_patch(
+                        dst_buf,
+                        &src_arc,
+                        spec,
+                        outer_env,
+                        depth + 1,
+                        task_live,
+                    )?;
                 }
                 Ok(Value::Array(base_arc))
             }
@@ -3317,7 +3441,7 @@ impl ObjectEvaluator {
                         pf,
                         &mut br_fields[fi],
                         outer_env,
-                        depth,
+                        depth + 1,
                         task_live,
                     )?);
                 }
@@ -3334,8 +3458,12 @@ impl ObjectEvaluator {
         src: &ArrayBuf,
         spec: &ArrayPatchSpec,
         outer_env: &[EnvSlot],
+        depth: usize,
         task_live: &mut usize,
     ) -> Result<(), EvalError> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        }
         let len = dst.len();
         if src.len() != len {
             return Err(EvalError::TypeError(format!(
@@ -3372,8 +3500,9 @@ impl ObjectEvaluator {
                         .try_set_in_place_no_promote(i, v)
                         .map_err(EvalError::PrimOpError)?
                     {
-                        self.charge_steps((len / 8).max(1))?;
-                        self.arena.alloc_symbolic(task_live, len);
+                        let promo_nodes = len.saturating_mul(dst.flat_logical_nodes());
+                        self.charge_steps((promo_nodes / 8).max(1))?;
+                        self.arena.alloc_symbolic(task_live, promo_nodes);
                         dst.set_in_place(i, v_back)
                             .map_err(EvalError::PrimOpError)?;
                     }
@@ -3414,8 +3543,9 @@ impl ObjectEvaluator {
                         .try_set_in_place_no_promote(i, v)
                         .map_err(EvalError::PrimOpError)?
                     {
-                        self.charge_steps((len / 8).max(1))?;
-                        self.arena.alloc_symbolic(task_live, len);
+                        let promo_nodes = len.saturating_mul(dst.flat_logical_nodes());
+                        self.charge_steps((promo_nodes / 8).max(1))?;
+                        self.arena.alloc_symbolic(task_live, promo_nodes);
                         dst.set_in_place(i, v_back)
                             .map_err(EvalError::PrimOpError)?;
                     }
@@ -3426,11 +3556,443 @@ impl ObjectEvaluator {
             ArrayPatchSpec::Multi(specs) => {
                 self.charge_steps(specs.len().max(1))?;
                 for s in specs {
-                    self.apply_array_patch(dst, src, s, outer_env, task_live)?;
+                    self.apply_array_patch(dst, src, s, outer_env, depth + 1, task_live)?;
                 }
                 Ok(())
             }
         }
+    }
+
+    /// Cached, metered evaluation-cone hash for `sp` (`R2V-S3-03`: leaf-level `cone_hashes` lock,
+    /// charges `cone_len / 16` on miss and `1` on hit).
+    fn slot_cone_hash_metered(&self, sp: &SlotPath) -> Result<Digest, EvalError> {
+        if let Some(&(d, _)) = self
+            .cone_hashes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sp)
+        {
+            self.charge_steps(1)?;
+            return Ok(d);
+        }
+        let cone_len = glam_obj::eval_cone(&self.object, sp).len();
+        self.charge_steps((cone_len / 16).max(1))?;
+        let d = glam_obj::eval_cone_hash(&self.object, sp);
+        self.cone_hashes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sp.clone(), (d, cone_len));
+        Ok(d)
+    }
+
+    /// Deterministic structural BLAKE3-256 Merkle-DAG digest of a reachable `IrArena` subgraph
+    /// (`R1V-S3-01`/`02`, `R1H-HC-02`, `R2V-S3-03` cached/metered cone hashing, `R2V-S3-04`
+    /// cycle detection + structural hashing of `local_slots`/`local_layers` overrides).
+    #[inline(never)]
+    fn hash_ir_subgraph(&self, unit: &CompiledIr, root: IrId) -> Result<Digest, EvalError> {
+        let arena = &unit.arena;
+        let encode_own = |h: &mut CanonicalHasher, o: IrOwn| {
+            h.write_u8(match o {
+                IrOwn::Erased => 0,
+                IrOwn::Copy => 1,
+                IrOwn::Move => 2,
+                IrOwn::Borrow => 3,
+            });
+        };
+        let mut memo: HashMap<IrId, Digest> = HashMap::new();
+        let mut in_progress: HashSet<IrId> = HashSet::new();
+        let mut stack: Vec<(IrId, bool)> = vec![(root, false)];
+        let mut work = 0usize;
+        while let Some((id, ready)) = stack.pop() {
+            if memo.contains_key(&id) {
+                continue;
+            }
+            if !ready {
+                if !in_progress.insert(id) {
+                    return Err(EvalError::TypeError(
+                        "cyclic IrArena subgraph in lazy body hash".into(),
+                    ));
+                }
+                stack.push((id, true));
+                match arena.node(id) {
+                    IrNode::Slot(sid) => {
+                        let name = arena.string(sid);
+                        if let Some(&lid) = unit.local_slots.get(name.as_ref())
+                            && !memo.contains_key(&lid)
+                            && !in_progress.contains(&lid)
+                        {
+                            stack.push((lid, false));
+                        }
+                    }
+                    IrNode::Layer { slot, layer } => {
+                        let name = arena.string(slot);
+                        if let Some(&lid) =
+                            unit.local_layers.get(&(name.as_ref().to_string(), layer))
+                            && !memo.contains_key(&lid)
+                            && !in_progress.contains(&lid)
+                        {
+                            stack.push((lid, false));
+                        }
+                    }
+                    IrNode::Prim { args, .. } | IrNode::Ctor { fields: args, .. } => {
+                        for &a in arena.id_slice(args) {
+                            if !memo.contains_key(&a) {
+                                stack.push((a, false));
+                            }
+                        }
+                    }
+                    IrNode::Lam { body, .. }
+                    | IrNode::Rec { body, .. }
+                    | IrNode::Lazy { body }
+                    | IrNode::Force(body) => {
+                        if !memo.contains_key(&body) {
+                            stack.push((body, false));
+                        }
+                    }
+                    IrNode::App { fun, args, .. } => {
+                        if !memo.contains_key(&fun) {
+                            stack.push((fun, false));
+                        }
+                        for &a in arena.id_slice(args) {
+                            if !memo.contains_key(&a) {
+                                stack.push((a, false));
+                            }
+                        }
+                    }
+                    IrNode::Let { val, body, .. }
+                    | IrNode::LetPair {
+                        scrut: val, body, ..
+                    } => {
+                        for c in [val, body] {
+                            if !memo.contains_key(&c) {
+                                stack.push((c, false));
+                            }
+                        }
+                    }
+                    IrNode::Pair { fst, snd } => {
+                        for c in [fst, snd] {
+                            if !memo.contains_key(&c) {
+                                stack.push((c, false));
+                            }
+                        }
+                    }
+                    IrNode::Match { scrut, arms } => {
+                        if !memo.contains_key(&scrut) {
+                            stack.push((scrut, false));
+                        }
+                        for a in arena.arm_slice(arms) {
+                            if !memo.contains_key(&a.body) {
+                                stack.push((a.body, false));
+                            }
+                        }
+                    }
+                    IrNode::If {
+                        cond,
+                        then_br,
+                        else_br,
+                    } => {
+                        for c in [cond, then_br, else_br] {
+                            if !memo.contains_key(&c) {
+                                stack.push((c, false));
+                            }
+                        }
+                    }
+                    IrNode::Borrow {
+                        target,
+                        obs,
+                        cont,
+                        obs_erased,
+                        ..
+                    } => {
+                        if !memo.contains_key(&target) {
+                            stack.push((target, false));
+                        }
+                        if !obs_erased && !memo.contains_key(&obs) {
+                            stack.push((obs, false));
+                        }
+                        if !memo.contains_key(&cont) {
+                            stack.push((cont, false));
+                        }
+                    }
+                    IrNode::TryAlt { primary, fallback } => {
+                        for c in [primary, fallback] {
+                            if !memo.contains_key(&c) {
+                                stack.push((c, false));
+                            }
+                        }
+                    }
+                    IrNode::ParState { plan } => {
+                        let p = arena.par_plan(plan);
+                        if !memo.contains_key(&p.state_in) {
+                            stack.push((p.state_in, false));
+                        }
+                        for br in &p.branches {
+                            if !memo.contains_key(&br.expr) {
+                                stack.push((br.expr, false));
+                            }
+                        }
+                        if !memo.contains_key(&p.cont) {
+                            stack.push((p.cont, false));
+                        }
+                        for &es in &p.empty_slots {
+                            let ename = arena.string(es);
+                            if let Some(&lid) = unit.local_slots.get(ename.as_ref())
+                                && !memo.contains_key(&lid)
+                                && !in_progress.contains(&lid)
+                            {
+                                stack.push((lid, false));
+                            }
+                        }
+                        let mut join_ops = Vec::new();
+                        collect_join_op_slots(&p.join, &mut join_ops);
+                        for op_sid in join_ops {
+                            let oname = arena.string(op_sid);
+                            if let Some(&lid) = unit.local_slots.get(oname.as_ref())
+                                && !memo.contains_key(&lid)
+                                && !in_progress.contains(&lid)
+                            {
+                                stack.push((lid, false));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            in_progress.remove(&id);
+            work = work.saturating_add(1);
+            if work.is_multiple_of(16) {
+                self.charge_steps(1)?;
+            }
+            let mut h = CanonicalHasher::new(b"glam:ir_lazy_node:v3");
+            let write_slot_binding = |h: &mut CanonicalHasher,
+                                      name: &str,
+                                      layer: Option<u32>,
+                                      memo: &HashMap<IrId, Digest>|
+             -> Result<(), EvalError> {
+                let local_lid = match layer {
+                    Some(l) => unit.local_layers.get(&(name.to_string(), l)).copied(),
+                    None => unit.local_slots.get(name).copied(),
+                };
+                if let Some(lid) = local_lid {
+                    if let Some(&d) = memo.get(&lid) {
+                        h.write_u8(1).write_digest(d);
+                    } else {
+                        // Recursive back-edge to an in-progress local slot definition.
+                        h.write_u8(2).write_str(name);
+                    }
+                } else {
+                    let sp = SlotPath::from_dotted(name);
+                    let cone_h = self.slot_cone_hash_metered(&sp)?;
+                    h.write_u8(0).write_digest(cone_h);
+                }
+                Ok(())
+            };
+            match arena.node(id) {
+                IrNode::Erased => {
+                    h.write_u8(0);
+                }
+                IrNode::Unreachable => {
+                    h.write_u8(1);
+                }
+                IrNode::Var(v) => {
+                    h.write_u8(2).write_u32(v);
+                }
+                IrNode::StaticRef(sid) => {
+                    let (sd, sw) = unit.static_hash(sid)?;
+                    if sw >= 16 {
+                        self.charge_steps(sw / 16)?;
+                    }
+                    work = work.saturating_add(sw);
+                    h.write_u8(3).write_digest(sd);
+                }
+                IrNode::Slot(sid) => {
+                    let name = arena.string(sid);
+                    h.write_u8(4).write_str(name);
+                    write_slot_binding(&mut h, name, None, &memo)?;
+                }
+                IrNode::Layer { slot, layer } => {
+                    let name = arena.string(slot);
+                    h.write_u8(5).write_str(name).write_u32(layer);
+                    write_slot_binding(&mut h, name, Some(layer), &memo)?;
+                }
+                IrNode::Builtin(b) => {
+                    h.write_u8(6);
+                    GlobalKey::Builtin(b).encode(&mut h);
+                }
+                IrNode::Unit => {
+                    h.write_u8(7);
+                }
+                IrNode::Bool(b) => {
+                    h.write_u8(8).write_bool(b);
+                }
+                IrNode::Int(k, v) => {
+                    h.write_u8(9).write_u8(k.tag()).write_u64(v);
+                }
+                IrNode::Prim { op, args } => {
+                    let ids = arena.id_slice(args);
+                    h.write_u8(10);
+                    op.encode(&mut h);
+                    h.write_usize(ids.len());
+                    for &a in ids {
+                        h.write_digest(memo[&a]);
+                    }
+                }
+                IrNode::Lam { params, body } => {
+                    let ps = arena.own_slice(params);
+                    h.write_u8(11).write_usize(ps.len());
+                    for &p in ps {
+                        encode_own(&mut h, p);
+                    }
+                    h.write_digest(memo[&body]);
+                }
+                IrNode::App { fun, args, is_tail } => {
+                    let ids = arena.id_slice(args);
+                    h.write_u8(12)
+                        .write_bool(is_tail)
+                        .write_digest(memo[&fun])
+                        .write_usize(ids.len());
+                    for &a in ids {
+                        h.write_digest(memo[&a]);
+                    }
+                }
+                IrNode::Let { own, val, body } => {
+                    h.write_u8(13);
+                    encode_own(&mut h, own);
+                    h.write_digest(memo[&val]).write_digest(memo[&body]);
+                }
+                IrNode::Pair { fst, snd } => {
+                    h.write_u8(14)
+                        .write_digest(memo[&fst])
+                        .write_digest(memo[&snd]);
+                }
+                IrNode::LetPair {
+                    own1,
+                    own2,
+                    scrut,
+                    body,
+                } => {
+                    h.write_u8(15);
+                    encode_own(&mut h, own1);
+                    encode_own(&mut h, own2);
+                    h.write_digest(memo[&scrut]).write_digest(memo[&body]);
+                }
+                IrNode::Ctor {
+                    data,
+                    ctor_idx,
+                    fields,
+                } => {
+                    let fs = arena.id_slice(fields);
+                    h.write_u8(16)
+                        .write_str(arena.string(data))
+                        .write_u32(ctor_idx as u32)
+                        .write_usize(fs.len());
+                    for &f in fs {
+                        h.write_digest(memo[&f]);
+                    }
+                }
+                IrNode::Match { scrut, arms } => {
+                    let aslice = arena.arm_slice(arms);
+                    h.write_u8(17)
+                        .write_digest(memo[&scrut])
+                        .write_usize(aslice.len());
+                    for a in aslice {
+                        let fowns = arena.own_slice(a.field_owns);
+                        h.write_u32(a.ctor_idx as u32).write_usize(fowns.len());
+                        for &o in fowns {
+                            encode_own(&mut h, o);
+                        }
+                        h.write_digest(memo[&a.body]);
+                    }
+                }
+                IrNode::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    h.write_u8(18)
+                        .write_digest(memo[&cond])
+                        .write_digest(memo[&then_br])
+                        .write_digest(memo[&else_br]);
+                }
+                IrNode::Borrow {
+                    target,
+                    obs,
+                    cont,
+                    target_own,
+                    obs_own,
+                    obs_erased,
+                } => {
+                    h.write_u8(19).write_bool(obs_erased);
+                    encode_own(&mut h, target_own);
+                    encode_own(&mut h, obs_own);
+                    h.write_digest(memo[&target]);
+                    if !obs_erased {
+                        h.write_digest(memo[&obs]);
+                    }
+                    h.write_digest(memo[&cont]);
+                }
+                IrNode::Lazy { body } => {
+                    h.write_u8(20).write_digest(memo[&body]);
+                }
+                IrNode::Force(inner) => {
+                    h.write_u8(21).write_digest(memo[&inner]);
+                }
+                IrNode::TryAlt { primary, fallback } => {
+                    h.write_u8(22)
+                        .write_digest(memo[&primary])
+                        .write_digest(memo[&fallback]);
+                }
+                IrNode::Rec { params, body } => {
+                    let ps = arena.own_slice(params);
+                    h.write_u8(23).write_usize(ps.len());
+                    for &p in ps {
+                        encode_own(&mut h, p);
+                    }
+                    h.write_digest(memo[&body]);
+                }
+                IrNode::ParState { plan } => {
+                    let p = arena.par_plan(plan);
+                    h.write_u8(24)
+                        .write_bool(p.state_in_linear)
+                        .write_digest(memo[&p.state_in])
+                        .write_digest(memo[&p.cont]);
+                    encode_own(&mut h, p.state_own);
+                    h.write_usize(p.side_owns.len());
+                    for &so in &p.side_owns {
+                        encode_own(&mut h, so);
+                    }
+                    h.write_usize(p.empty_slots.len());
+                    for &es in &p.empty_slots {
+                        let ename = arena.string(es);
+                        h.write_str(ename);
+                        write_slot_binding(&mut h, ename, None, &memo)?;
+                    }
+                    encode_join_plan(
+                        arena,
+                        &mut |op_name, h| write_slot_binding(h, op_name, None, &memo),
+                        &mut h,
+                        &p.join,
+                    )?;
+                    h.write_usize(p.branches.len());
+                    for br in &p.branches {
+                        h.write_u8(match br.ret_shape {
+                            StateRetShape::Direct => 0,
+                            StateRetShape::PairFst => 1,
+                        });
+                        encode_own(&mut h, br.branch_state_own);
+                        encode_proj_plan(arena, &mut h, &br.input_proj);
+                        h.write_usize(br.free_outer_vars.len());
+                        for &fv in &br.free_outer_vars {
+                            h.write_u32(fv);
+                        }
+                        h.write_digest(memo[&br.expr]);
+                    }
+                }
+            }
+            memo.insert(id, h.finish());
+        }
+        Ok(memo[&root])
     }
 }
 
@@ -3444,7 +4006,13 @@ fn project_all_branches(
     plans: &[&ProjPlan],
     empties: &[Value],
     join: &JoinPlan,
+    depth: usize,
 ) -> Result<(Option<Value>, Vec<Value>), EvalError> {
+    if depth >= MAX_EVAL_DEPTH {
+        return Err(EvalError::TypeError(
+            "ParState projection nesting depth exceeded".into(),
+        ));
+    }
     let k = plans.len();
     let keep_input = join.needs_input();
     if plans.iter().all(|p| matches!(p, ProjPlan::Erase)) {
@@ -3458,19 +4026,28 @@ fn project_all_branches(
         } => Some((*data, *ctor_idx, fields.len())),
         _ => None,
     }) {
-        // `R1V-S3-08`: validate sibling `ProjPlan::Ctor` shape compatibility AND runtime `Data` tag!
+        // `R1V-S3-08` & `R2V-S3-05`: validate sibling `ProjPlan` compatibility (reject
+        // mismatched `Ctor` shapes AND incompatible `ConfluentEmpty` siblings!) + runtime tag!
         for p in plans {
-            if let ProjPlan::Ctor {
-                data: d2,
-                ctor_idx: c2,
-                fields: fs2,
-            } = p
-                && (*d2 != data || *c2 != ctor_idx || fs2.len() != arity)
-            {
-                return Err(EvalError::TypeError(format!(
-                    "ParState Ctor projection sibling mismatch: got ({d2},{c2},{}) vs ({data},{ctor_idx},{arity})",
-                    fs2.len()
-                )));
+            match p {
+                ProjPlan::Ctor {
+                    data: d2,
+                    ctor_idx: c2,
+                    fields: fs2,
+                } => {
+                    if *d2 != data || *c2 != ctor_idx || fs2.len() != arity {
+                        return Err(EvalError::TypeError(format!(
+                            "ParState Ctor projection sibling mismatch: got ({d2},{c2},{}) vs ({data},{ctor_idx},{arity})",
+                            fs2.len()
+                        )));
+                    }
+                }
+                ProjPlan::Erase | ProjPlan::MoveOrClone => {}
+                ProjPlan::ConfluentEmpty(idx) => {
+                    return Err(EvalError::TypeError(format!(
+                        "ParState Ctor projection incompatible with sibling ConfluentEmpty({idx})"
+                    )));
+                }
             }
         }
         let expected_name = arena.string(data).as_ref();
@@ -3507,7 +4084,8 @@ fn project_all_branches(
                 })
                 .collect();
             let sub_join = join_fields.map_or(join, |fs| &fs[fi]);
-            let (pf, bfs) = project_all_branches(arena, fv, &sub_plans, empties, sub_join)?;
+            let (pf, bfs) =
+                project_all_branches(arena, fv, &sub_plans, empties, sub_join, depth + 1)?;
             if let Some(ref mut pvec) = pres_fields {
                 pvec.push(pf.unwrap_or(Value::Erased));
             }
@@ -3793,13 +4371,24 @@ fn encode_proj_plan(arena: &IrArena, h: &mut CanonicalHasher, plan: &ProjPlan) {
     }
 }
 
+fn collect_join_op_slots(plan: &JoinPlan, out: &mut Vec<u32>) {
+    match plan {
+        JoinPlan::ConfluentFold { op_slot, .. } => out.push(*op_slot),
+        JoinPlan::StitchCtor { fields, .. } => {
+            for f in fields {
+                collect_join_op_slots(f, out);
+            }
+        }
+        JoinPlan::KeepInput | JoinPlan::TakeBranch(_) | JoinPlan::ArrayDisjointMerge { .. } => {}
+    }
+}
+
 fn encode_join_plan(
     arena: &IrArena,
-    obj: &ResolvedObject,
-    cone_cache: &mut HashMap<SlotPath, Digest>,
+    write_op_binding: &mut impl FnMut(&str, &mut CanonicalHasher) -> Result<(), EvalError>,
     h: &mut CanonicalHasher,
     plan: &JoinPlan,
-) {
+) -> Result<(), EvalError> {
     match plan {
         JoinPlan::KeepInput => {
             h.write_u8(0);
@@ -3809,14 +4398,9 @@ fn encode_join_plan(
         }
         JoinPlan::ConfluentFold { op_slot, branches } => {
             let name = arena.string(*op_slot);
-            let sp = SlotPath::from_dotted(name);
-            let cone_h = *cone_cache
-                .entry(sp.clone())
-                .or_insert_with(|| glam_obj::eval_cone_hash(obj, &sp));
-            h.write_u8(2)
-                .write_str(name)
-                .write_digest(cone_h)
-                .write_usize(branches.len());
+            h.write_u8(2).write_str(name);
+            write_op_binding(name, h)?;
+            h.write_usize(branches.len());
             for &b in branches {
                 h.write_usize(b);
             }
@@ -3843,359 +4427,11 @@ fn encode_join_plan(
                 .write_u32(*ctor_idx as u32)
                 .write_usize(fields.len());
             for f in fields {
-                encode_join_plan(arena, obj, cone_cache, h, f);
+                encode_join_plan(arena, write_op_binding, h, f)?;
             }
         }
     }
-}
-
-/// Deterministic structural BLAKE3-256 Merkle-DAG digest of a reachable `IrArena` subgraph
-/// (`R1V-S3-01` complete encoding of `PrimOp`, `Match` arity, `ParState` `join`/`proj`/`free_outer_vars`;
-/// `R1V-S3-02` `O(|DAG|)` post-order memoization + cached `CompiledIr::static_hash` + work count).
-#[inline(never)]
-fn hash_ir_subgraph(
-    unit: &CompiledIr,
-    obj: &ResolvedObject,
-    root: IrId,
-) -> Result<(Digest, usize), EvalError> {
-    let arena = &unit.arena;
-    let encode_own = |h: &mut CanonicalHasher, o: IrOwn| {
-        h.write_u8(match o {
-            IrOwn::Erased => 0,
-            IrOwn::Copy => 1,
-            IrOwn::Move => 2,
-            IrOwn::Borrow => 3,
-        });
-    };
-    let mut memo: HashMap<IrId, Digest> = HashMap::new();
-    let mut cone_cache: HashMap<SlotPath, Digest> = HashMap::new();
-    let slot_cone = |name: &str, cc: &mut HashMap<SlotPath, Digest>| -> Digest {
-        let sp = SlotPath::from_dotted(name);
-        *cc.entry(sp.clone())
-            .or_insert_with(|| glam_obj::eval_cone_hash(obj, &sp))
-    };
-    let mut stack: Vec<(IrId, bool)> = vec![(root, false)];
-    let mut work = 0usize;
-    while let Some((id, ready)) = stack.pop() {
-        if memo.contains_key(&id) {
-            continue;
-        }
-        if !ready {
-            stack.push((id, true));
-            match arena.node(id) {
-                IrNode::Prim { args, .. } | IrNode::Ctor { fields: args, .. } => {
-                    for &a in arena.id_slice(args) {
-                        if !memo.contains_key(&a) {
-                            stack.push((a, false));
-                        }
-                    }
-                }
-                IrNode::Lam { body, .. }
-                | IrNode::Rec { body, .. }
-                | IrNode::Lazy { body }
-                | IrNode::Force(body) => {
-                    if !memo.contains_key(&body) {
-                        stack.push((body, false));
-                    }
-                }
-                IrNode::App { fun, args, .. } => {
-                    if !memo.contains_key(&fun) {
-                        stack.push((fun, false));
-                    }
-                    for &a in arena.id_slice(args) {
-                        if !memo.contains_key(&a) {
-                            stack.push((a, false));
-                        }
-                    }
-                }
-                IrNode::Let { val, body, .. }
-                | IrNode::LetPair {
-                    scrut: val, body, ..
-                } => {
-                    for c in [val, body] {
-                        if !memo.contains_key(&c) {
-                            stack.push((c, false));
-                        }
-                    }
-                }
-                IrNode::Pair { fst, snd } => {
-                    for c in [fst, snd] {
-                        if !memo.contains_key(&c) {
-                            stack.push((c, false));
-                        }
-                    }
-                }
-                IrNode::Match { scrut, arms } => {
-                    if !memo.contains_key(&scrut) {
-                        stack.push((scrut, false));
-                    }
-                    for a in arena.arm_slice(arms) {
-                        if !memo.contains_key(&a.body) {
-                            stack.push((a.body, false));
-                        }
-                    }
-                }
-                IrNode::If {
-                    cond,
-                    then_br,
-                    else_br,
-                } => {
-                    for c in [cond, then_br, else_br] {
-                        if !memo.contains_key(&c) {
-                            stack.push((c, false));
-                        }
-                    }
-                }
-                IrNode::Borrow {
-                    target,
-                    obs,
-                    cont,
-                    obs_erased,
-                    ..
-                } => {
-                    if !memo.contains_key(&target) {
-                        stack.push((target, false));
-                    }
-                    if !obs_erased && !memo.contains_key(&obs) {
-                        stack.push((obs, false));
-                    }
-                    if !memo.contains_key(&cont) {
-                        stack.push((cont, false));
-                    }
-                }
-                IrNode::TryAlt { primary, fallback } => {
-                    for c in [primary, fallback] {
-                        if !memo.contains_key(&c) {
-                            stack.push((c, false));
-                        }
-                    }
-                }
-                IrNode::ParState { plan } => {
-                    let p = arena.par_plan(plan);
-                    if !memo.contains_key(&p.state_in) {
-                        stack.push((p.state_in, false));
-                    }
-                    for br in &p.branches {
-                        if !memo.contains_key(&br.expr) {
-                            stack.push((br.expr, false));
-                        }
-                    }
-                    if !memo.contains_key(&p.cont) {
-                        stack.push((p.cont, false));
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        work = work.saturating_add(1);
-        let mut h = CanonicalHasher::new(b"glam:ir_lazy_node:v2");
-        match arena.node(id) {
-            IrNode::Erased => {
-                h.write_u8(0);
-            }
-            IrNode::Unreachable => {
-                h.write_u8(1);
-            }
-            IrNode::Var(v) => {
-                h.write_u8(2).write_u32(v);
-            }
-            IrNode::StaticRef(sid) => {
-                let (sd, sw) = unit.static_hash(sid)?;
-                work = work.saturating_add(sw);
-                h.write_u8(3).write_digest(sd);
-            }
-            IrNode::Slot(sid) => {
-                let name = arena.string(sid);
-                let cone_h = slot_cone(name, &mut cone_cache);
-                h.write_u8(4).write_str(name).write_digest(cone_h);
-                // Bind synthetic `local_slots` overrides absent from `obj.slots` (`R1H-HC-02`).
-                if !obj.slots.contains_key(&SlotPath::from_dotted(name))
-                    && let Some(&lid) = unit.local_slots.get(name.as_ref())
-                {
-                    h.write_u8(1).write_u32(lid.0);
-                }
-            }
-            IrNode::Layer { slot, layer } => {
-                let name = arena.string(slot);
-                let cone_h = slot_cone(name, &mut cone_cache);
-                h.write_u8(5)
-                    .write_str(name)
-                    .write_u32(layer)
-                    .write_digest(cone_h);
-            }
-            IrNode::Builtin(b) => {
-                h.write_u8(6);
-                GlobalKey::Builtin(b).encode(&mut h);
-            }
-            IrNode::Unit => {
-                h.write_u8(7);
-            }
-            IrNode::Bool(b) => {
-                h.write_u8(8).write_bool(b);
-            }
-            IrNode::Int(k, v) => {
-                h.write_u8(9).write_u8(k.tag()).write_u64(v);
-            }
-            IrNode::Prim { op, args } => {
-                let ids = arena.id_slice(args);
-                h.write_u8(10);
-                op.encode(&mut h);
-                h.write_usize(ids.len());
-                for &a in ids {
-                    h.write_digest(memo[&a]);
-                }
-            }
-            IrNode::Lam { params, body } => {
-                let ps = arena.own_slice(params);
-                h.write_u8(11).write_usize(ps.len());
-                for &p in ps {
-                    encode_own(&mut h, p);
-                }
-                h.write_digest(memo[&body]);
-            }
-            IrNode::App { fun, args, is_tail } => {
-                let ids = arena.id_slice(args);
-                h.write_u8(12)
-                    .write_bool(is_tail)
-                    .write_digest(memo[&fun])
-                    .write_usize(ids.len());
-                for &a in ids {
-                    h.write_digest(memo[&a]);
-                }
-            }
-            IrNode::Let { own, val, body } => {
-                h.write_u8(13);
-                encode_own(&mut h, own);
-                h.write_digest(memo[&val]).write_digest(memo[&body]);
-            }
-            IrNode::Pair { fst, snd } => {
-                h.write_u8(14)
-                    .write_digest(memo[&fst])
-                    .write_digest(memo[&snd]);
-            }
-            IrNode::LetPair {
-                own1,
-                own2,
-                scrut,
-                body,
-            } => {
-                h.write_u8(15);
-                encode_own(&mut h, own1);
-                encode_own(&mut h, own2);
-                h.write_digest(memo[&scrut]).write_digest(memo[&body]);
-            }
-            IrNode::Ctor {
-                data,
-                ctor_idx,
-                fields,
-            } => {
-                let fs = arena.id_slice(fields);
-                h.write_u8(16)
-                    .write_str(arena.string(data))
-                    .write_u32(ctor_idx as u32)
-                    .write_usize(fs.len());
-                for &f in fs {
-                    h.write_digest(memo[&f]);
-                }
-            }
-            IrNode::Match { scrut, arms } => {
-                let aslice = arena.arm_slice(arms);
-                h.write_u8(17)
-                    .write_digest(memo[&scrut])
-                    .write_usize(aslice.len());
-                for a in aslice {
-                    let fowns = arena.own_slice(a.field_owns);
-                    h.write_u32(a.ctor_idx as u32).write_usize(fowns.len());
-                    for &o in fowns {
-                        encode_own(&mut h, o);
-                    }
-                    h.write_digest(memo[&a.body]);
-                }
-            }
-            IrNode::If {
-                cond,
-                then_br,
-                else_br,
-            } => {
-                h.write_u8(18)
-                    .write_digest(memo[&cond])
-                    .write_digest(memo[&then_br])
-                    .write_digest(memo[&else_br]);
-            }
-            IrNode::Borrow {
-                target,
-                obs,
-                cont,
-                target_own,
-                obs_own,
-                obs_erased,
-            } => {
-                h.write_u8(19).write_bool(obs_erased);
-                encode_own(&mut h, target_own);
-                encode_own(&mut h, obs_own);
-                h.write_digest(memo[&target]);
-                if !obs_erased {
-                    h.write_digest(memo[&obs]);
-                }
-                h.write_digest(memo[&cont]);
-            }
-            IrNode::Lazy { body } => {
-                h.write_u8(20).write_digest(memo[&body]);
-            }
-            IrNode::Force(inner) => {
-                h.write_u8(21).write_digest(memo[&inner]);
-            }
-            IrNode::TryAlt { primary, fallback } => {
-                h.write_u8(22)
-                    .write_digest(memo[&primary])
-                    .write_digest(memo[&fallback]);
-            }
-            IrNode::Rec { params, body } => {
-                let ps = arena.own_slice(params);
-                h.write_u8(23).write_usize(ps.len());
-                for &p in ps {
-                    encode_own(&mut h, p);
-                }
-                h.write_digest(memo[&body]);
-            }
-            IrNode::ParState { plan } => {
-                let p = arena.par_plan(plan);
-                h.write_u8(24)
-                    .write_bool(p.state_in_linear)
-                    .write_digest(memo[&p.state_in])
-                    .write_digest(memo[&p.cont]);
-                encode_own(&mut h, p.state_own);
-                h.write_usize(p.side_owns.len());
-                for &so in &p.side_owns {
-                    encode_own(&mut h, so);
-                }
-                h.write_usize(p.empty_slots.len());
-                for &es in &p.empty_slots {
-                    let ename = arena.string(es);
-                    let econe = slot_cone(ename, &mut cone_cache);
-                    h.write_str(ename).write_digest(econe);
-                }
-                encode_join_plan(arena, obj, &mut cone_cache, &mut h, &p.join);
-                h.write_usize(p.branches.len());
-                for br in &p.branches {
-                    h.write_u8(match br.ret_shape {
-                        StateRetShape::Direct => 0,
-                        StateRetShape::PairFst => 1,
-                    });
-                    encode_own(&mut h, br.branch_state_own);
-                    encode_proj_plan(arena, &mut h, &br.input_proj);
-                    h.write_usize(br.free_outer_vars.len());
-                    for &fv in &br.free_outer_vars {
-                        h.write_u32(fv);
-                    }
-                    h.write_digest(memo[&br.expr]);
-                }
-            }
-        }
-        memo.insert(id, h.finish());
-    }
-    Ok((memo[&root], work))
+    Ok(())
 }
 
 fn value_contains_dir_with_work(val: &Value) -> (bool, usize) {

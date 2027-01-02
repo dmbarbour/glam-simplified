@@ -971,6 +971,20 @@ impl ArrayBuf {
         }
     }
 
+    /// Logical `Value` node count produced per element if promoted from `Flat` to `Generic`
+    /// (`R2V-S3-06`: prevents ~31x under-metering on zero-stride multi-node `FlatLayout`s).
+    pub fn flat_logical_nodes(&self) -> usize {
+        match self {
+            ArrayBuf::Flat(slab) => slab
+                .codec
+                .canonical_layout()
+                .and_then(|l| l.logical_nodes())
+                .unwrap_or(1)
+                .max(1),
+            ArrayBuf::Generic { .. } => 1,
+        }
+    }
+
     /// Build the tightest unboxed backing buffer from a `Vec<Value>` using canonical [`FlatLayout`].
     pub fn from_values(vals: Vec<Value>) -> Self {
         if vals.is_empty() {
