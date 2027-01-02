@@ -639,9 +639,9 @@ impl Env {
 
 /// Local context entry (type + declared multiplicity).
 #[derive(Clone, Debug)]
-struct LocalEntry {
-    mult: Usage,
-    ty: Term,
+pub struct LocalEntry {
+    pub mult: Usage,
+    pub ty: Term,
 }
 
 /// Kernel typechecking, linearity, layout, second-class, and totality errors.
@@ -690,35 +690,24 @@ impl fmt::Display for KernelError {
 
 impl std::error::Error for KernelError {}
 
-fn expect_eq(
-    env: &Env,
-    ctx: &mut Vec<LocalEntry>,
-    found: &Term,
-    expected: &Term,
-) -> Result<(), KernelError> {
-    if !def_eq(env, ctx, found, expected, DEFAULT_FUEL)? {
-        return Err(KernelError::TypeMismatch {
-            expected: Box::new(expected.clone()),
-            found: Box::new(found.clone()),
-        });
-    }
-    Ok(())
+fn check_ty_ok(ok: bool, found: &Term, expected: &Term) -> Result<(), KernelError> {
+    ok.then_some(()).ok_or_else(|| KernelError::TypeMismatch {
+        expected: Box::new(expected.clone()),
+        found: Box::new(found.clone()),
+    })
 }
 
-fn expect_sub(
-    env: &Env,
-    ctx: &mut Vec<LocalEntry>,
-    found: &Term,
-    expected: &Term,
-) -> Result<(), KernelError> {
+fn expect_eq(env: &Env, ctx: &mut Vec<LocalEntry>, f: &Term, e: &Term) -> Result<(), KernelError> {
+    check_ty_ok(def_eq(env, ctx, f, e, DEFAULT_FUEL)?, f, e)
+}
+
+fn expect_sub(env: &Env, ctx: &mut Vec<LocalEntry>, f: &Term, e: &Term) -> Result<(), KernelError> {
     let mut fuel = DEFAULT_FUEL;
-    if !sub_ty_inner(env, ctx, found, expected, &mut fuel, MAX_WHNF_DEPTH)? {
-        return Err(KernelError::TypeMismatch {
-            expected: Box::new(expected.clone()),
-            found: Box::new(found.clone()),
-        });
-    }
-    Ok(())
+    check_ty_ok(
+        sub_ty_inner(env, ctx, f, e, &mut fuel, MAX_WHNF_DEPTH)?,
+        f,
+        e,
+    )
 }
 
 fn expect_sigma(env: &Env, ty: &Term) -> Result<(Usage, Box<Term>, Box<Term>), KernelError> {
@@ -806,12 +795,20 @@ fn locals_ctx(locals: &[(Usage, Term)]) -> Vec<LocalEntry> {
         .collect()
 }
 
+pub fn infer_with_ctx(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    term: &Term,
+) -> Result<Term, KernelError> {
+    with_ctx_rollback(ctx, |c| Ok(infer(env, c, term, Usage::Zero)?.0))
+}
+
 pub fn infer_with_locals(
     env: &Env,
     locals: &[(Usage, Term)],
     term: &Term,
 ) -> Result<Term, KernelError> {
-    Ok(infer(env, &mut locals_ctx(locals), term, Usage::Zero)?.0)
+    infer_with_ctx(env, &mut locals_ctx(locals), term)
 }
 
 pub fn def_eq_with_locals(
@@ -824,20 +821,24 @@ pub fn def_eq_with_locals(
 }
 
 pub fn type_resource_mode(env: &Env, ty: &Term) -> ResourceMode {
-    let mut ctx = Vec::new();
-    ensure_sort(env, &mut ctx, ty).map_or(ResourceMode::LINEAR_UNIQUE, Sort::mode)
+    ensure_sort(env, &mut Vec::new(), ty).map_or(ResourceMode::LINEAR_UNIQUE, Sort::mode)
+}
+
+/// Returns `true` iff `ty` is concretely copyable under `ctx` (zero-clone rollback).
+pub fn is_copyable_type_with_ctx(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term) -> bool {
+    with_ctx_rollback(ctx, |c| {
+        ensure_sort(env, c, ty).and_then(|s| copy_status(env, c, ty, s))
+    })
+    .is_ok_and(CopyStatus::is_copyable)
 }
 
 /// Returns `true` iff `ty` is concretely copyable under `locals` (matches `Borrow`/`Match`).
 pub fn is_copyable_type_with_locals(env: &Env, locals: &[(Usage, Term)], ty: &Term) -> bool {
-    let mut ctx = locals_ctx(locals);
-    ensure_sort(env, &mut ctx, ty)
-        .and_then(|s| copy_status(env, &mut ctx, ty, s))
-        .is_ok_and(CopyStatus::is_copyable)
+    is_copyable_type_with_ctx(env, &mut locals_ctx(locals), ty)
 }
 
 pub fn is_copyable_type(env: &Env, ty: &Term) -> bool {
-    is_copyable_type_with_locals(env, &[], ty)
+    is_copyable_type_with_ctx(env, &mut Vec::new(), ty)
 }
 
 pub fn is_flat_type(env: &Env, ty: &Term) -> bool {
