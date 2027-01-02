@@ -10,6 +10,7 @@ pub mod lean_export;
 pub mod lrat;
 pub mod mutate;
 pub mod search;
+pub mod sync;
 pub mod vc;
 pub mod vc_sexpr;
 pub mod vc_value;

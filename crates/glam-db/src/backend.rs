@@ -32,6 +32,38 @@ pub const BLOB_INLINE_LIMIT: usize = 64 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Test-only deterministic rendezvous hook fired right between CAS blob tmpfile write and rename (`Phase C2`).
+#[cfg(test)]
+type BlobRenameHook = Box<dyn Fn(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BLOB_RENAME_HOOK: std::cell::RefCell<Option<BlobRenameHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn with_blob_rename_hook<R>(hook: impl Fn(&str) + 'static, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<BlobRenameHook>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_BLOB_RENAME_HOOK.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_BLOB_RENAME_HOOK.with(|c| c.borrow_mut().replace(Box::new(hook)));
+    let _g = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+fn fire_blob_rename_hook(hex: &str) {
+    TEST_BLOB_RENAME_HOOK.with(|c| {
+        if let Some(ref h) = *c.borrow() {
+            h(hex);
+        }
+    });
+}
+
 pub fn now_unix_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1138,6 +1170,8 @@ impl StorageBackend for SqliteBackend {
                 let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp_path = shard_dir.join(format!(".tmp.{}.{seq}", std::process::id()));
                 fs::write(&tmp_path, bytes)?;
+                #[cfg(test)]
+                fire_blob_rename_hook(&hex);
                 // Atomic rename on POSIX; tolerate concurrent writer creating identical CAS blob,
                 // but propagate genuine I/O errors if `final_path` still does not exist (AUD-081).
                 if let Err(e) = fs::rename(&tmp_path, &final_path) {

@@ -339,3 +339,70 @@ pub fn run_law_mutations(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
 }
+
+#[cfg(test)]
+mod phase_c2_mutate_concurrency_tests {
+    use super::*;
+    use std::sync::{Barrier, mpsc};
+
+    #[test]
+    fn phase_c2_mutant_cancel_panic_and_barrier_handshake() {
+        let law = GoalHash::from_digest(glam_hash::Digest::from_bytes([7u8; 32]));
+        let mut cache = MutationCache::new();
+        let started_barrier = Arc::new(Barrier::new(2));
+        let cancel_observed = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let b1 = Arc::clone(&started_barrier);
+        let m_killed = LawMutant::new("killed_a", law, "ka", move || {
+            b1.wait();
+            Err("violated invariant".into())
+        });
+        let b2 = Arc::clone(&started_barrier);
+        let m_panic = LawMutant::new("panicked_b", law, "pb", move || {
+            b2.wait();
+            panic!("synthetic worker panic")
+        });
+        let co = Arc::clone(&cancel_observed);
+        let m_timeout = LawMutant::new_cancellable("cancel_c", law, "cc", move |cancel| {
+            // Spin-yield until cancellation signal arrives (zero arbitrary sleep length!).
+            while !cancel.load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            co.store(true, Ordering::SeqCst);
+            let _ = done_tx.send(());
+            Ok(())
+        })
+        .with_allow_timeout(true);
+
+        let report = run_law_mutations(
+            vec![m_killed, m_panic, m_timeout],
+            &mut cache,
+            Duration::from_millis(25),
+        );
+        assert_eq!(report.results.len(), 3);
+        assert_eq!(report.results[0].0, "killed_a");
+        assert!(matches!(report.results[0].1, MutantOutcome::Killed { .. }));
+        assert_eq!(report.results[1].0, "panicked_b");
+        assert!(matches!(
+            report.results[1].1,
+            MutantOutcome::Panicked { .. }
+        ));
+        assert_eq!(report.results[2].0, "cancel_c");
+        assert!(matches!(
+            report.results[2].1,
+            MutantOutcome::TimedOut { .. }
+        ));
+        assert_eq!(report.killed, 1);
+        assert_eq!(report.panicked, 1);
+        assert_eq!(report.timed_out, 1);
+        assert_eq!(report.unexpected_timed_out, 0);
+        // Deterministic proof that cooperative cancel was received and worker exited cleanly!
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelled mutant worker must observe cancel flag and terminate");
+        assert!(cancel_observed.load(Ordering::SeqCst));
+        // Only definitive verdict (`killed_a`) is cached; panic and timeout are NOT cached!
+        assert_eq!(cache.verdicts.len(), 1);
+    }
+}

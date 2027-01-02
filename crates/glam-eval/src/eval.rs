@@ -15,11 +15,10 @@
 //! - **Linear `1` in-place mutation:** `IrOwn::Move` moves owned `Array`/`Dir`/`Data`/`Pair`
 //!   handles in `O(1)` so `array_set` mutates unboxed `ArrayBuf` in place.
 
+use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::{Arc, OnceLock, RwLock, atomic_try_update, thread};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
-use std::thread;
 
 use glam_hash::{CanonicalHasher, Digest};
 use glam_kernel::{
@@ -41,6 +40,197 @@ use crate::value::{ArrayBuf, LazyHandle, LazyIrPayload, Value};
 /// Hard non-tail call-depth ceiling preventing uncatchable Rust stack overflow even on
 /// 2 MiB debug test stacks (`R2-S3-10`). Tail calls (`is_tail: true`) NEVER increment `depth`!
 const MAX_EVAL_DEPTH: usize = 64;
+
+/// Deterministic adversarial chunk-partitioning mode for concurrency testing (`Phase C1`).
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChunkSplitMode {
+    #[default]
+    Even,
+    /// `[0..1)` then `[1..n)`
+    SkewedHead1,
+    /// `[0..n-1)` then `[n-1..n)`
+    SkewedTail1,
+    /// `[0..1), [1..2), ..., [k..n)`
+    SkewedSingles,
+    /// Deterministic pseudo-random non-empty chunk boundaries derived from `seed`.
+    RandomSplits(u64),
+}
+
+/// Deterministic adversarial branch/chunk scheduling order for concurrency testing (`Phase C1`).
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BranchOrderMode {
+    #[default]
+    Forward,
+    /// Execute/spawn branches in strict reverse index order `(k-1)..=0`.
+    Reverse,
+    /// Explicit permutation of `0..k` (falls back to `Forward` when `len != k`).
+    ExplicitPerm(Vec<usize>),
+    /// Deterministic Fisher-Yates shuffle of `0..k` derived from `seed`.
+    SeededShuffle(u64),
+}
+
+/// Test-only adversarial scheduling policy injected via `with_schedule_policy` (0 release cost!).
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SchedulePolicy {
+    pub chunk_split: ChunkSplitMode,
+    pub branch_order: BranchOrderMode,
+    /// Optional forced `thread::yield_now()` stagger per branch to invert OS completion timing.
+    pub yield_skew: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SCHEDULE_POLICY: std::cell::RefCell<SchedulePolicy> =
+        std::cell::RefCell::new(SchedulePolicy::default());
+}
+
+/// Run `f` under a scoped deterministic adversarial `SchedulePolicy` (restored on unwind!).
+#[cfg(test)]
+pub fn with_schedule_policy<R>(policy: SchedulePolicy, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<SchedulePolicy>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                TEST_SCHEDULE_POLICY.with(|cell| *cell.borrow_mut() = prev);
+            }
+        }
+    }
+    let prev = TEST_SCHEDULE_POLICY.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), policy));
+    let _guard = Reset(Some(prev));
+    f()
+}
+
+#[cfg(test)]
+fn active_schedule_policy() -> SchedulePolicy {
+    TEST_SCHEDULE_POLICY.with(|cell| cell.borrow().clone())
+}
+
+#[cfg(test)]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[cfg(not(test))]
+fn plan_chunk_ranges(n: usize, workers: usize) -> Vec<(usize, usize)> {
+    let chunk_sz = n.div_ceil(workers.max(1));
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        let end = start.saturating_add(chunk_sz).min(n);
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+#[cfg(test)]
+fn plan_chunk_ranges(n: usize, workers: usize) -> Vec<(usize, usize)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let w = workers.max(1).min(n);
+    match active_schedule_policy().chunk_split {
+        ChunkSplitMode::Even => {
+            let chunk_sz = n.div_ceil(w);
+            let mut ranges = Vec::new();
+            let mut start = 0usize;
+            while start < n {
+                let end = start.saturating_add(chunk_sz).min(n);
+                ranges.push((start, end));
+                start = end;
+            }
+            ranges
+        }
+        ChunkSplitMode::SkewedHead1 => {
+            if n <= 1 || w <= 1 {
+                vec![(0, n)]
+            } else {
+                vec![(0, 1), (1, n)]
+            }
+        }
+        ChunkSplitMode::SkewedTail1 => {
+            if n <= 1 || w <= 1 {
+                vec![(0, n)]
+            } else {
+                vec![(0, n - 1), (n - 1, n)]
+            }
+        }
+        ChunkSplitMode::SkewedSingles => {
+            if w <= 1 {
+                return vec![(0, n)];
+            }
+            let lead = (w - 1).min(n - 1);
+            let mut ranges = Vec::with_capacity(lead + 1);
+            for i in 0..lead {
+                ranges.push((i, i + 1));
+            }
+            ranges.push((lead, n));
+            ranges
+        }
+        ChunkSplitMode::RandomSplits(seed) => {
+            if w <= 1 || n <= 1 {
+                return vec![(0, n)];
+            }
+            let mut st = seed ^ (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut cuts: Vec<usize> = Vec::with_capacity(w);
+            cuts.push(0);
+            cuts.push(n);
+            for _ in 0..w.saturating_sub(1) {
+                let c = 1 + (splitmix64(&mut st) as usize % (n - 1));
+                cuts.push(c);
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            cuts.windows(2).map(|w| (w[0], w[1])).collect()
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn plan_branch_order(k: usize) -> (Vec<usize>, usize) {
+    ((0..k).collect(), 0)
+}
+
+#[cfg(test)]
+fn plan_branch_order(k: usize) -> (Vec<usize>, usize) {
+    let pol = active_schedule_policy();
+    let mut order: Vec<usize> = (0..k).collect();
+    match pol.branch_order {
+        BranchOrderMode::Forward => {}
+        BranchOrderMode::Reverse => order.reverse(),
+        BranchOrderMode::ExplicitPerm(ref perm) => {
+            if perm.len() == k {
+                let mut seen = vec![false; k];
+                let valid = perm.iter().all(|&x| {
+                    if x < k && !seen[x] {
+                        seen[x] = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if valid {
+                    order = perm.clone();
+                }
+            }
+        }
+        BranchOrderMode::SeededShuffle(seed) => {
+            let mut st = seed ^ (k as u64);
+            for i in (1..k).rev() {
+                let j = (splitmix64(&mut st) as usize) % (i + 1);
+                order.swap(i, j);
+            }
+        }
+    }
+    (order, pol.yield_skew)
+}
 
 /// Execution limits & concurrency settings (keeps untrusted `META.view.*` evaluation safe).
 #[derive(Clone, Copy, Debug)]
@@ -284,15 +474,22 @@ enum CompiledEntry {
 }
 
 /// RAII decrement guard bounding total concurrent parallel worker threads (`R2-S3-10`).
-struct MultiThreadSlotGuard<'a> {
+pub struct MultiThreadSlotGuard<'a> {
     counter: &'a AtomicUsize,
     reserved: usize,
+}
+
+impl MultiThreadSlotGuard<'_> {
+    /// Number of worker slots reserved by this guard.
+    pub fn reserved(&self) -> usize {
+        self.reserved
+    }
 }
 
 impl Drop for MultiThreadSlotGuard<'_> {
     fn drop(&mut self) {
         if self.reserved > 0 {
-            self.counter.fetch_sub(self.reserved, Ordering::Relaxed);
+            self.counter.fetch_sub(self.reserved, Ordering::Release);
         }
     }
 }
@@ -337,6 +534,16 @@ impl ObjectEvaluator {
         self.arena.snapshot()
     }
 
+    #[cfg(any(test, feature = "shuttle", feature = "loom"))]
+    pub fn active_par_threads(&self) -> usize {
+        self.active_par_threads.load(Ordering::Relaxed)
+    }
+
+    #[cfg(any(test, feature = "shuttle", feature = "loom"))]
+    pub fn acquire_worker_slots_for_test(&self, want: usize) -> MultiThreadSlotGuard<'_> {
+        self.acquire_worker_slots(want)
+    }
+
     #[inline]
     fn charge_steps(&self, n: usize) -> Result<(), EvalError> {
         let s = self.steps.fetch_add(n, Ordering::Relaxed).saturating_add(n);
@@ -355,14 +562,17 @@ impl ObjectEvaluator {
             };
         }
         let mut reserved = 0usize;
-        let _ = self
-            .active_par_threads
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let _ = atomic_try_update(
+            &self.active_par_threads,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |cur| {
                 let avail = cap.saturating_sub(cur);
                 let take = avail.min(want);
                 reserved = take;
                 (take > 0).then_some(cur + take)
-            });
+            },
+        );
         MultiThreadSlotGuard {
             counter: &self.active_par_threads,
             reserved,
@@ -1852,24 +2062,49 @@ impl ObjectEvaluator {
                 let (_a, _b) = (it.next().unwrap(), it.next().unwrap());
                 let pa = it.next().unwrap();
                 let pb = it.next().unwrap();
+                let (order, yield_skew) = plan_branch_order(2);
+                let reversed = order.first().copied() == Some(1);
                 let guard = self.acquire_worker_slots(1);
                 let (va, vb) = if guard.reserved > 0 {
                     let me_a = Arc::clone(self);
                     let me_b = Arc::clone(self);
                     let (ra, w_live, rb) = thread::scope(|s| {
-                        let ha = s.spawn(move || {
-                            let mut wl = 0usize;
-                            let r = me_a.force_builtin_val(pa, depth + 1, &mut wl);
-                            (r, wl)
-                        });
-                        let rb = me_b.force_builtin_val(pb, depth + 1, task_live);
-                        let (ra, wl) = ha.join().map_err(|_| {
-                            EvalError::PrimOpError("par_pair worker panicked".into())
-                        })?;
-                        Ok::<_, EvalError>((ra, wl, rb))
+                        if reversed {
+                            let hb = s.spawn(move || {
+                                let mut wl = 0usize;
+                                let r = me_b.force_builtin_val(pb, depth + 1, &mut wl);
+                                (r, wl)
+                            });
+                            for _ in 0..yield_skew {
+                                thread::yield_now();
+                            }
+                            let ra = me_a.force_builtin_val(pa, depth + 1, task_live);
+                            let (rb, wl) = hb.join().map_err(|_| {
+                                EvalError::PrimOpError("par_pair worker panicked".into())
+                            })?;
+                            Ok::<_, EvalError>((ra, wl, rb))
+                        } else {
+                            let ha = s.spawn(move || {
+                                let mut wl = 0usize;
+                                let r = me_a.force_builtin_val(pa, depth + 1, &mut wl);
+                                (r, wl)
+                            });
+                            for _ in 0..yield_skew {
+                                thread::yield_now();
+                            }
+                            let rb = me_b.force_builtin_val(pb, depth + 1, task_live);
+                            let (ra, wl) = ha.join().map_err(|_| {
+                                EvalError::PrimOpError("par_pair worker panicked".into())
+                            })?;
+                            Ok::<_, EvalError>((ra, wl, rb))
+                        }
                     })?;
                     *task_live = task_live.saturating_add(w_live);
                     (ra?, rb?)
+                } else if reversed {
+                    let vb = self.force_builtin_val(pb, depth + 1, task_live)?;
+                    let va = self.force_builtin_val(pa, depth + 1, task_live)?;
+                    (va, vb)
                 } else {
                     (
                         self.force_builtin_val(pa, depth + 1, task_live)?,
@@ -2059,43 +2294,51 @@ impl ObjectEvaluator {
             }
             return Ok(out);
         }
-        let chunk_sz = n.div_ceil(workers);
-        let parts: Vec<(Result<Vec<Value>, EvalError>, usize)> = thread::scope(|s| {
-            let mut handles = Vec::new();
-            let mut start = 0usize;
-            while start < n {
-                let end = start.saturating_add(chunk_sz).min(n);
+        let ranges = plan_chunk_ranges(n, workers);
+        let (order, yield_skew) = plan_branch_order(ranges.len());
+        type ChunkVecResult = (Result<Vec<Value>, EvalError>, usize);
+        let mut ordered_parts: Vec<Option<ChunkVecResult>> =
+            (0..ranges.len()).map(|_| None).collect();
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(order.len());
+            for (rank, &ci) in order.iter().enumerate() {
+                let (start, end) = ranges[ci];
                 let me = Arc::clone(self);
-                handles.push(s.spawn(move || {
-                    let mut wl = 0usize;
-                    let mut local = Vec::with_capacity((end - start).min(4096));
-                    for i in start..end {
-                        match me.invoke_sc(
-                            sc,
-                            vec![Value::Int(IntKind::U64, i as u64)],
-                            depth,
-                            &mut wl,
-                        ) {
-                            Ok(v) => local.push(v),
-                            Err(e) => return (Err(e), wl),
+                let skew = yield_skew.saturating_mul(rank);
+                handles.push((
+                    ci,
+                    s.spawn(move || {
+                        for _ in 0..skew {
+                            thread::yield_now();
                         }
-                    }
-                    (Ok(local), wl)
-                }));
-                start = end;
+                        let mut wl = 0usize;
+                        let mut local = Vec::with_capacity((end - start).min(4096));
+                        for i in start..end {
+                            match me.invoke_sc(
+                                sc,
+                                vec![Value::Int(IntKind::U64, i as u64)],
+                                depth,
+                                &mut wl,
+                            ) {
+                                Ok(v) => local.push(v),
+                                Err(e) => return (Err(e), wl),
+                            }
+                        }
+                        (Ok(local), wl)
+                    }),
+                ));
             }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        (
-                            Err(EvalError::PrimOpError("tabulate worker panicked".into())),
-                            0,
-                        )
-                    })
-                })
-                .collect()
+            for (ci, h) in handles {
+                ordered_parts[ci] = Some(h.join().unwrap_or_else(|_| {
+                    (
+                        Err(EvalError::PrimOpError("tabulate worker panicked".into())),
+                        0,
+                    )
+                }));
+            }
         });
+        let parts: Vec<(Result<Vec<Value>, EvalError>, usize)> =
+            ordered_parts.into_iter().map(Option::unwrap).collect();
         let mut out = Vec::with_capacity(n.min(4096));
         let mut first_err = None;
         for (res, wl) in parts {
@@ -2140,35 +2383,43 @@ impl ObjectEvaluator {
             }
             return Ok(out);
         }
-        let chunk_sz = n.div_ceil(workers);
-        let parts: Vec<(Result<Vec<Value>, EvalError>, usize)> = thread::scope(|s| {
-            let mut handles = Vec::new();
-            let mut start = 0usize;
-            while start < n {
-                let end = start.saturating_add(chunk_sz).min(n);
+        let ranges = plan_chunk_ranges(n, workers);
+        let (order, yield_skew) = plan_branch_order(ranges.len());
+        type ChunkVecResult = (Result<Vec<Value>, EvalError>, usize);
+        let mut ordered_parts: Vec<Option<ChunkVecResult>> =
+            (0..ranges.len()).map(|_| None).collect();
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(order.len());
+            for (rank, &ci) in order.iter().enumerate() {
+                let (start, end) = ranges[ci];
                 let me = Arc::clone(self);
-                handles.push(s.spawn(move || {
-                    let mut wl = 0usize;
-                    let mut local = Vec::with_capacity((end - start).min(4096));
-                    for i in start..end {
-                        match me.invoke_sc(sc, vec![buf.get(i).unwrap()], depth, &mut wl) {
-                            Ok(v) => local.push(v),
-                            Err(e) => return (Err(e), wl),
+                let skew = yield_skew.saturating_mul(rank);
+                handles.push((
+                    ci,
+                    s.spawn(move || {
+                        for _ in 0..skew {
+                            thread::yield_now();
                         }
-                    }
-                    (Ok(local), wl)
-                }));
-                start = end;
+                        let mut wl = 0usize;
+                        let mut local = Vec::with_capacity((end - start).min(4096));
+                        for i in start..end {
+                            match me.invoke_sc(sc, vec![buf.get(i).unwrap()], depth, &mut wl) {
+                                Ok(v) => local.push(v),
+                                Err(e) => return (Err(e), wl),
+                            }
+                        }
+                        (Ok(local), wl)
+                    }),
+                ));
             }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        (Err(EvalError::PrimOpError("map worker panicked".into())), 0)
-                    })
-                })
-                .collect()
+            for (ci, h) in handles {
+                ordered_parts[ci] = Some(h.join().unwrap_or_else(|_| {
+                    (Err(EvalError::PrimOpError("map worker panicked".into())), 0)
+                }));
+            }
         });
+        let parts: Vec<(Result<Vec<Value>, EvalError>, usize)> =
+            ordered_parts.into_iter().map(Option::unwrap).collect();
         let mut out = Vec::with_capacity(n.min(4096));
         let mut first_err = None;
         for (res, wl) in parts {
@@ -2214,38 +2465,45 @@ impl ObjectEvaluator {
             }
             return Ok(acc);
         }
-        let chunk_sz = n.div_ceil(workers);
-        let partials: Vec<(Result<Value, EvalError>, usize)> = thread::scope(|s| {
-            let mut handles = Vec::new();
-            let mut start = 0usize;
-            while start < n {
-                let end = start.saturating_add(chunk_sz).min(n);
+        let ranges = plan_chunk_ranges(n, workers);
+        let (order, yield_skew) = plan_branch_order(ranges.len());
+        let mut ordered_partials: Vec<Option<(Result<Value, EvalError>, usize)>> =
+            (0..ranges.len()).map(|_| None).collect();
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(order.len());
+            for (rank, &ci) in order.iter().enumerate() {
+                let (start, end) = ranges[ci];
                 let me = Arc::clone(self);
-                handles.push(s.spawn(move || {
-                    let mut wl = 0usize;
-                    let mut acc = buf.get(start).unwrap();
-                    for i in (start + 1)..end {
-                        match me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, &mut wl) {
-                            Ok(v) => acc = v,
-                            Err(e) => return (Err(e), wl),
+                let skew = yield_skew.saturating_mul(rank);
+                handles.push((
+                    ci,
+                    s.spawn(move || {
+                        for _ in 0..skew {
+                            thread::yield_now();
                         }
-                    }
-                    (Ok(acc), wl)
-                }));
-                start = end;
+                        let mut wl = 0usize;
+                        let mut acc = buf.get(start).unwrap();
+                        for i in (start + 1)..end {
+                            match me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, &mut wl) {
+                                Ok(v) => acc = v,
+                                Err(e) => return (Err(e), wl),
+                            }
+                        }
+                        (Ok(acc), wl)
+                    }),
+                ));
             }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        (
-                            Err(EvalError::PrimOpError("reduce worker panicked".into())),
-                            0,
-                        )
-                    })
-                })
-                .collect()
+            for (ci, h) in handles {
+                ordered_partials[ci] = Some(h.join().unwrap_or_else(|_| {
+                    (
+                        Err(EvalError::PrimOpError("reduce worker panicked".into())),
+                        0,
+                    )
+                }));
+            }
         });
+        let partials: Vec<(Result<Value, EvalError>, usize)> =
+            ordered_partials.into_iter().map(Option::unwrap).collect();
         let mut vals = Vec::with_capacity(partials.len());
         let mut first_err = None;
         for (res, wl) in partials {
@@ -2300,40 +2558,42 @@ impl ObjectEvaluator {
             return Ok((prefixes, acc));
         }
 
-        let chunk_sz = n.div_ceil(workers);
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        let mut start = 0usize;
-        while start < n {
-            let end = start.saturating_add(chunk_sz).min(n);
-            ranges.push((start, end));
-            start = end;
-        }
-
-        let chunk_sums: Vec<(Result<Value, EvalError>, usize)> = thread::scope(|s| {
-            let mut handles = Vec::new();
-            for &(start, end) in &ranges {
+        let ranges = plan_chunk_ranges(n, workers);
+        let (order, yield_skew) = plan_branch_order(ranges.len());
+        let mut ordered_sums: Vec<Option<(Result<Value, EvalError>, usize)>> =
+            (0..ranges.len()).map(|_| None).collect();
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(order.len());
+            for (rank, &ci) in order.iter().enumerate() {
+                let (start, end) = ranges[ci];
                 let me = Arc::clone(self);
-                handles.push(s.spawn(move || {
-                    let mut wl = 0usize;
-                    let mut acc = buf.get(start).unwrap();
-                    for i in (start + 1)..end {
-                        match me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, &mut wl) {
-                            Ok(v) => acc = v,
-                            Err(e) => return (Err(e), wl),
+                let skew = yield_skew.saturating_mul(rank);
+                handles.push((
+                    ci,
+                    s.spawn(move || {
+                        for _ in 0..skew {
+                            thread::yield_now();
                         }
-                    }
-                    (Ok(acc), wl)
+                        let mut wl = 0usize;
+                        let mut acc = buf.get(start).unwrap();
+                        for i in (start + 1)..end {
+                            match me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, &mut wl) {
+                                Ok(v) => acc = v,
+                                Err(e) => return (Err(e), wl),
+                            }
+                        }
+                        (Ok(acc), wl)
+                    }),
+                ));
+            }
+            for (ci, h) in handles {
+                ordered_sums[ci] = Some(h.join().unwrap_or_else(|_| {
+                    (Err(EvalError::PrimOpError("scan pass1 panicked".into())), 0)
                 }));
             }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        (Err(EvalError::PrimOpError("scan pass1 panicked".into())), 0)
-                    })
-                })
-                .collect()
         });
+        let chunk_sums: Vec<(Result<Value, EvalError>, usize)> =
+            ordered_sums.into_iter().map(Option::unwrap).collect();
 
         let mut chunk_offsets = Vec::with_capacity(ranges.len());
         let mut running = empty;
@@ -2361,33 +2621,45 @@ impl ObjectEvaluator {
         }
         let total = running;
 
-        let parts: Vec<(Result<Vec<Value>, EvalError>, usize)> = thread::scope(|s| {
-            let mut handles = Vec::new();
-            for (&(start, end), offset) in ranges.iter().zip(chunk_offsets) {
+        let mut offset_slots: Vec<Option<Value>> = chunk_offsets.into_iter().map(Some).collect();
+        type ChunkVecResult = (Result<Vec<Value>, EvalError>, usize);
+        let mut ordered_parts: Vec<Option<ChunkVecResult>> =
+            (0..ranges.len()).map(|_| None).collect();
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(order.len());
+            for (rank, &ci) in order.iter().enumerate() {
+                let (start, end) = ranges[ci];
+                let offset = offset_slots[ci].take().unwrap();
                 let me = Arc::clone(self);
-                handles.push(s.spawn(move || {
-                    let mut wl = 0usize;
-                    let mut local = Vec::with_capacity((end - start).min(4096));
-                    let mut acc = offset;
-                    for i in start..end {
-                        local.push(acc.clone());
-                        match me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, &mut wl) {
-                            Ok(v) => acc = v,
-                            Err(e) => return (Err(e), wl),
+                let skew = yield_skew.saturating_mul(rank);
+                handles.push((
+                    ci,
+                    s.spawn(move || {
+                        for _ in 0..skew {
+                            thread::yield_now();
                         }
-                    }
-                    (Ok(local), wl)
+                        let mut wl = 0usize;
+                        let mut local = Vec::with_capacity((end - start).min(4096));
+                        let mut acc = offset;
+                        for i in start..end {
+                            local.push(acc.clone());
+                            match me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, &mut wl) {
+                                Ok(v) => acc = v,
+                                Err(e) => return (Err(e), wl),
+                            }
+                        }
+                        (Ok(local), wl)
+                    }),
+                ));
+            }
+            for (ci, h) in handles {
+                ordered_parts[ci] = Some(h.join().unwrap_or_else(|_| {
+                    (Err(EvalError::PrimOpError("scan pass2 panicked".into())), 0)
                 }));
             }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        (Err(EvalError::PrimOpError("scan pass2 panicked".into())), 0)
-                    })
-                })
-                .collect()
         });
+        let parts: Vec<(Result<Vec<Value>, EvalError>, usize)> =
+            ordered_parts.into_iter().map(Option::unwrap).collect();
 
         let mut out = Vec::with_capacity(n.min(4096));
         let mut first_err2 = None;
@@ -2462,23 +2734,38 @@ impl ObjectEvaluator {
         }
 
         let k = tasks.len();
+        let (order, yield_skew) = plan_branch_order(k);
+        let mut task_slots: Vec<Option<(IrId, Vec<EnvSlot>, StateRetShape)>> =
+            tasks.into_iter().map(Some).collect();
         let guard = self.acquire_worker_slots(k.saturating_sub(1));
-        let raw_results: Vec<Value> = if guard.reserved > 0 && k >= 2 {
-            let mut it = tasks.into_iter();
-            let (e0, mut env0, _) = it.next().unwrap();
-            let rest: Vec<(IrId, Vec<EnvSlot>, StateRetShape)> = it.collect();
+        let mut ordered_res: Vec<Option<Result<Value, EvalError>>> = (0..k).map(|_| None).collect();
+        if guard.reserved > 0 && k >= 2 {
+            let first_idx = order[0];
+            let (e0, mut env0, _) = task_slots[first_idx].take().unwrap();
+            let mut spawned_tasks = Vec::with_capacity(k - 1);
+            for (rank, &bi) in order[1..].iter().enumerate() {
+                let (expr, br_env, _) = task_slots[bi].take().unwrap();
+                spawned_tasks.push((bi, rank + 1, expr, br_env));
+            }
             let (r0, rest_res) = thread::scope(|s| {
-                let mut handles = Vec::with_capacity(rest.len());
-                for (expr, mut br_env, _) in rest {
+                let mut handles = Vec::with_capacity(spawned_tasks.len());
+                for (bi, rank, expr, mut br_env) in spawned_tasks {
                     let me = Arc::clone(self);
                     let u = Arc::clone(unit);
-                    handles.push(s.spawn(move || {
-                        let mut wl = 0usize;
-                        let r = me
-                            .eval_trampoline(u, expr, &mut br_env, 0, true, depth + 1, &mut wl)
-                            .and_then(EnvSlot::into_value);
-                        (r, wl)
-                    }));
+                    let skew = yield_skew.saturating_mul(rank);
+                    handles.push((
+                        bi,
+                        s.spawn(move || {
+                            for _ in 0..skew {
+                                thread::yield_now();
+                            }
+                            let mut wl = 0usize;
+                            let r = me
+                                .eval_trampoline(u, expr, &mut br_env, 0, true, depth + 1, &mut wl)
+                                .and_then(EnvSlot::into_value);
+                            (r, wl)
+                        }),
+                    ));
                 }
                 let r0 = self
                     .eval_trampoline(
@@ -2492,27 +2779,26 @@ impl ObjectEvaluator {
                     )
                     .and_then(EnvSlot::into_value);
                 let mut rest_out = Vec::with_capacity(handles.len());
-                for h in handles {
-                    rest_out.push(h.join().unwrap_or_else(|_| {
+                for (bi, h) in handles {
+                    let (r, wl) = h.join().unwrap_or_else(|_| {
                         (
                             Err(EvalError::PrimOpError("par_state worker panicked".into())),
                             0,
                         )
-                    }));
+                    });
+                    rest_out.push((bi, r, wl));
                 }
                 (r0, rest_out)
             });
-            let mut out = Vec::with_capacity(k);
-            out.push(r0?);
-            for (r, wl) in rest_res {
+            ordered_res[first_idx] = Some(r0);
+            for (bi, r, wl) in rest_res {
                 *task_live = task_live.saturating_add(wl);
-                out.push(r?);
+                ordered_res[bi] = Some(r);
             }
-            out
         } else {
-            let mut out = Vec::with_capacity(k);
-            for (expr, mut br_env, _) in tasks {
-                let v = self
+            for &bi in &order {
+                let (expr, mut br_env, _) = task_slots[bi].take().unwrap();
+                let r = self
                     .eval_trampoline(
                         Arc::clone(unit),
                         expr,
@@ -2521,12 +2807,15 @@ impl ObjectEvaluator {
                         true,
                         depth + 1,
                         task_live,
-                    )?
-                    .into_value()?;
-                out.push(v);
+                    )
+                    .and_then(EnvSlot::into_value);
+                ordered_res[bi] = Some(r);
             }
-            out
-        };
+        }
+        let mut raw_results = Vec::with_capacity(k);
+        for slot in ordered_res {
+            raw_results.push(slot.unwrap()?);
+        }
 
         let mut branch_states_out: Vec<Option<Value>> = Vec::with_capacity(k);
         let mut side_rets: Vec<Value> = Vec::with_capacity(plan.side_owns.len());

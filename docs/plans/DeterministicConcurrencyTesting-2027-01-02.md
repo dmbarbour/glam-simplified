@@ -1,9 +1,16 @@
 # Plan: Deterministic Concurrency Testing, Interleaving Fuzzing & Formal Non-Interference
 
 - **Date:** 2027-01-02
-- **Status:** Draft / Active Proposal (Ready for Review)
+- **Status:** Completed & Retired (Phases C1–C5 delivered; lasting invariants extracted to [`docs/BootstrapAndGuardrails.md`](../BootstrapAndGuardrails.md) §2.D and [`docs/Roadmap.md`](../Roadmap.md))
 - **Target Crates:** `glam-eval`, `glam-obj` (`autopar`), `glam-verify` (`search`, `mutate`), `glam-db` (`vcs`, `backend`), `glam-cli` (`http_server`), `formal/lean/`
 - **Core Constraints:** `#![forbid(unsafe_code)]`, **`0` new `glam-kernel` LOC**, **`0` third-party dependencies in default builds** of the 5 core crates (`shuttle`/`loom` strictly optional behind `--features shuttle` / `--features loom` dev-test targets), warm `fast_gate_s <= 15.0 s` (heavy interleaving sweeps live in cone-gated stress targets).
+
+### Delivered Red-Green Catches & Outcomes
+- **Phase C1 (Zero-Dep Adversarial Schedules & `autopar` Fuzzer):** Added `#[cfg(test)]` `SchedulePolicy` (`ChunkSplitMode`, `BranchOrderMode`, `yield_skew`) across `ParPair`/`ParPairLin`, `ParState`, `parallel_tabulate`/`map`/`reduce`/`scan`, `par_emit`, and `parallel_argmin_search`, plus exhaustive `4!` `ParState` permutations, non-commutative affine monoid scan/reduce matrix, nested fork slot saturation, step-budget cliffs, concurrent `LazyArtifact` races + panic recovery, and a 30-seed randomized `autopar` soundness differential fuzzer.
+- **Phase C2 (Zero-Dep Deterministic Rendezvous Barriers):** Added `#[cfg(test)]` OCC hooks (`OccHookPoint`) in `glam-db/src/vcs.rs` and atomic CAS blob rename hooks in `glam-db/src/backend.rs` forcing FF→Tier1, FF→Tier2 (`:unfold`), FF→Tier3 conflict, Tier1→Tier1 double-retry cascade, and 4-thread >64 KiB identical-blob rename races without `thread::sleep`; added barrier handshakes for `glam-verify::mutate` cancel/panic races and `glam-cli::http_server` `ConnGuard` saturation — upgrading `try_acquire_conn` from `fetch_add`/`fetch_sub` overshoot to lock-free `AtomicUsize::try_update` (fixing a real transient overshoot window).
+- **Phase C3 (Feature-Gated `shuttle` 0.9.12 PCT Suite):** Added zero-overhead `sync.rs` shims in `glam-eval` and `glam-verify` (0 default deps; safe `OnceLock` wrapper under `shuttle`/`loom`), registered 4 cone-gated PCT depth-3 stress targets (`shuttle_concurrency_stress`, `shuttle_search_stress`) plus a deterministic `shuttle::replay` harness.
+- **Phase C4 (Feature-Gated `loom` 0.7.3 Exhaustive DPOR):** Registered 4 cone-gated `loom` DPOR stress targets (`loom_sync_stress`) exhaustively verifying `LazyArtifact` / `BlobRope::lazy`, `MultiThreadSlotGuard`, `ArenaTracker`, and `ObjectEvaluator`'s 4-`RwLock` hierarchy. **`loom` caught a real concurrent mid-flight snapshot invariant violation in `ArenaTracker::snapshot()` (`current_live = 8 > peak_live = 3`)**, fixed red-green via `Acquire` clamping (`peak.max(cur)`) plus `AcqRel`/`Release` ordering on `MultiThreadSlotGuard`.
+- **Phase C5 (Lean 4.37.1 Formal Non-Interference):** Proved 9 zero-dependency (`0 sorryAx`, `--trust=0`) theorems in `formal/lean/GlamKernel/AutoPar.lean` covering §2.6 `IndexAtom`/`IndexSet` range & stride `gcd` disjointness, `FieldAccess` symmetry, `ArrayDisjointMerge` soundness & commutativity, `ConfluentAccum` monoid non-interference (0 axioms), recursive `ShapeTrie` placeholder-projected non-interference (`Value::Erased` + `ConfluentSeed`), and `k`-way `ParState` wave swap/reversal invariance (`23/23` Lake jobs).
 
 ---
 

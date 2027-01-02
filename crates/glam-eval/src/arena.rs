@@ -8,9 +8,10 @@
 //!   TLS sharing across evaluators), and parallel worker threads fold their net live-node
 //!   deltas back into their parent task on join so `1T == NT` bounded memory holds strictly.
 
+use crate::sync::Arc;
+use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::atomic_try_update;
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::value::{ArrayBuf, Value};
 
@@ -68,11 +69,12 @@ impl ArenaTracker {
             *task_live = mark;
         }
         if reclaimed > 0 {
-            let _ = self
-                .current_live
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                    Some(c.saturating_sub(reclaimed))
-                });
+            let _ = atomic_try_update(
+                &self.current_live,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |c| Some(c.saturating_sub(reclaimed)),
+            );
         }
         self.rewinds.fetch_add(1, Ordering::Relaxed);
         self.reclaimed_rewind
@@ -90,11 +92,12 @@ impl ArenaTracker {
             *task_live = target_live;
         }
         if reclaimed > 0 {
-            let _ = self
-                .current_live
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                    Some(c.saturating_sub(reclaimed))
-                });
+            let _ = atomic_try_update(
+                &self.current_live,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |c| Some(c.saturating_sub(reclaimed)),
+            );
         }
         self.ping_pong_swaps.fetch_add(1, Ordering::Relaxed);
         self.reclaimed_ping_pong
@@ -102,10 +105,15 @@ impl ArenaTracker {
     }
 
     pub fn snapshot(&self) -> ArenaStats {
+        let current_live_nodes = self.current_live.load(Ordering::Acquire);
+        let peak_live_nodes = self
+            .peak_live
+            .load(Ordering::Acquire)
+            .max(current_live_nodes);
         ArenaStats {
             total_symbolic_allocs: self.total_allocs.load(Ordering::Relaxed),
-            peak_live_nodes: self.peak_live.load(Ordering::Relaxed),
-            current_live_nodes: self.current_live.load(Ordering::Relaxed),
+            peak_live_nodes,
+            current_live_nodes,
             backtrack_rewinds: self.rewinds.load(Ordering::Relaxed),
             nodes_reclaimed_on_rewind: self.reclaimed_rewind.load(Ordering::Relaxed),
             ping_pong_swaps: self.ping_pong_swaps.load(Ordering::Relaxed),

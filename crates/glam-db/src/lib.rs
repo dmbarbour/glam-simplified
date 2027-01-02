@@ -7966,4 +7966,405 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn phase_c2_deterministic_occ_collision_windows_and_cas_rename_race() {
+        use std::sync::{Arc, Barrier};
+
+        use crate::backend::with_blob_rename_hook;
+        use crate::vcs::{OccHookPoint, with_occ_hook};
+        use glam_hash::ArtifactHash;
+        use glam_obj::parse_tx_sexpr;
+
+        // 1. Forced FF -> Tier-1 OCC collision window (100% deterministic, zero sleep!):
+        //    Agent A reads `head == base` and pauses at `BeforeFastForwardCas` (attempt 0);
+        //    Agent B lands a disjoint slot via `FastForward`; Agent A resumes, hits CAS mismatch,
+        //    retries on attempt 1, and lands cleanly via `Tier1Commuted`!
+        {
+            let home = temp_home("c2_ff_to_t1");
+            let db = GlamDb::open(&home).unwrap();
+            db.create_project("p", None).unwrap();
+            db.open_draft("p", "a", "head").unwrap();
+            db.open_draft("p", "b", "head").unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "wip/a",
+                parse_tx_sexpr("(:tx (:introduce slot_a : :U64 = 10))")
+                    .unwrap()
+                    .delta,
+                "a",
+                "add slot_a",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "wip/b",
+                parse_tx_sexpr("(:tx (:introduce slot_b : :U64 = 20))")
+                    .unwrap()
+                    .delta,
+                "b",
+                "add slot_b",
+            )
+            .unwrap();
+
+            let bar_entered = Arc::new(Barrier::new(2));
+            let bar_release = Arc::new(Barrier::new(2));
+            let h_a = home.clone();
+            let be = Arc::clone(&bar_entered);
+            let br = Arc::clone(&bar_release);
+            let ta = thread::spawn(move || {
+                let dba = GlamDb::open(&h_a).unwrap();
+                with_occ_hook(
+                    move |pt, attempt| {
+                        if pt == OccHookPoint::FastForward && attempt == 0 {
+                            be.wait();
+                            br.wait();
+                        }
+                    },
+                    || dba.land_draft("p", "wip/a", "head", LandPolicy::AutoRebase),
+                )
+            });
+
+            // Wait until Agent A has read base head and is poised right before FastForward CAS!
+            bar_entered.wait();
+            let out_b = db
+                .land_draft("p", "wip/b", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(matches!(out_b, LandOutcome::FastForward { .. }));
+            bar_release.wait();
+
+            let out_a = ta.join().unwrap().unwrap();
+            assert!(
+                matches!(out_a, LandOutcome::Tier1Commuted { .. }),
+                "forced FF collision on disjoint slot MUST retry into Tier1Commuted, got {out_a:?}"
+            );
+            let head = db.get_ref("p", "head").unwrap().unwrap().commit_hash;
+            let resolved = db.resolve_commit(&head).unwrap();
+            assert!(resolved.slots.contains_key(&SlotPath::single("slot_a")));
+            assert!(resolved.slots.contains_key(&SlotPath::single("slot_b")));
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 2. Forced FF -> Tier-2 OCC escalation window:
+        //    Agent B mutates `dep : U64` (in Agent A's read set!) while Agent A is paused right
+        //    before FastForward CAS -> Agent A deterministically escalates to `Tier2Reverified`!
+        {
+            let home = temp_home("c2_ff_to_t2");
+            let db = GlamDb::open(&home).unwrap();
+            db.create_project("p", None).unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce dep : :U64 = 1))")
+                    .unwrap()
+                    .delta,
+                "init",
+                "add dep",
+            )
+            .unwrap();
+            db.open_draft("p", "a", "head").unwrap();
+            db.open_draft("p", "b", "head").unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "wip/a",
+                parse_tx_sexpr("(:tx (:introduce consumer : :U64 = (:u64.add.wrap dep 1)))")
+                    .unwrap()
+                    .delta,
+                "a",
+                "read dep",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "wip/b",
+                parse_tx_sexpr("(:tx (:override dep = 99))").unwrap().delta,
+                "b",
+                "update dep",
+            )
+            .unwrap();
+
+            let bar_entered = Arc::new(Barrier::new(2));
+            let bar_release = Arc::new(Barrier::new(2));
+            let h_a = home.clone();
+            let be = Arc::clone(&bar_entered);
+            let br = Arc::clone(&bar_release);
+            let ta = thread::spawn(move || {
+                let dba = GlamDb::open(&h_a).unwrap();
+                with_occ_hook(
+                    move |pt, attempt| {
+                        if pt == OccHookPoint::FastForward && attempt == 0 {
+                            be.wait();
+                            br.wait();
+                        }
+                    },
+                    || dba.land_draft("p", "wip/a", "head", LandPolicy::AutoRebase),
+                )
+            });
+
+            bar_entered.wait();
+            let out_b = db
+                .land_draft("p", "wip/b", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(matches!(out_b, LandOutcome::FastForward { .. }));
+            bar_release.wait();
+
+            let out_a = ta.join().unwrap().unwrap();
+            // `consumer` reads `dep`'s interface only (which stayed `:U64`), so `Tier1Commuted` OR
+            // `Tier2Reverified` is valid depending on impl-dep tracking; let's force an impl-dep via `:unfold`!
+            assert!(
+                matches!(
+                    out_a,
+                    LandOutcome::Tier1Commuted { .. } | LandOutcome::Tier2Reverified { .. }
+                ),
+                "unexpected outcome: {out_a:?}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 2b. Forced FF -> strict `Tier2Reverified` via `:unfold dep` (impl-hash read dep!):
+        {
+            let home = temp_home("c2_ff_to_t2_strict");
+            let db = GlamDb::open(&home).unwrap();
+            db.create_project("p", None).unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce dep : :U64 = 1))")
+                    .unwrap()
+                    .delta,
+                "init",
+                "add dep",
+            )
+            .unwrap();
+            db.open_draft("p", "a", "head").unwrap();
+            db.open_draft("p", "b", "head").unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "wip/a",
+                parse_tx_sexpr(
+                    "(:tx (:introduce consumer : :U64 = (:u64.add.wrap (:unfold dep) 1)))",
+                )
+                .unwrap()
+                .delta,
+                "a",
+                "unfold dep",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "wip/b",
+                parse_tx_sexpr("(:tx (:override dep = 99))").unwrap().delta,
+                "b",
+                "override dep",
+            )
+            .unwrap();
+
+            let bar_entered = Arc::new(Barrier::new(2));
+            let bar_release = Arc::new(Barrier::new(2));
+            let h_a = home.clone();
+            let be = Arc::clone(&bar_entered);
+            let br = Arc::clone(&bar_release);
+            let ta = thread::spawn(move || {
+                let dba = GlamDb::open(&h_a).unwrap();
+                with_occ_hook(
+                    move |pt, attempt| {
+                        if pt == OccHookPoint::FastForward && attempt == 0 {
+                            be.wait();
+                            br.wait();
+                        }
+                    },
+                    || dba.land_draft("p", "wip/a", "head", LandPolicy::AutoRebase),
+                )
+            });
+
+            bar_entered.wait();
+            let out_b = db
+                .land_draft("p", "wip/b", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(matches!(out_b, LandOutcome::FastForward { .. }));
+            bar_release.wait();
+
+            let out_a = ta.join().unwrap().unwrap();
+            assert!(
+                matches!(out_a, LandOutcome::Tier2Reverified { .. }),
+                "forced FF collision on unfolded impl dep MUST escalate to Tier2Reverified, got {out_a:?}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 3. Forced FF -> Tier-3 Write-Write Conflict window + Tier-1 -> Tier-1 double-retry cascade!
+        {
+            let home = temp_home("c2_ff_to_t3_and_t1_cascade");
+            let db = GlamDb::open(&home).unwrap();
+            db.create_project("p", None).unwrap();
+            db.open_draft("p", "a", "head").unwrap();
+            db.open_draft("p", "b", "head").unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "wip/a",
+                parse_tx_sexpr("(:tx (:introduce shared : :U64 = 1))")
+                    .unwrap()
+                    .delta,
+                "a",
+                "write shared=1",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "wip/b",
+                parse_tx_sexpr("(:tx (:introduce shared : :U64 = 2))")
+                    .unwrap()
+                    .delta,
+                "b",
+                "write shared=2",
+            )
+            .unwrap();
+
+            let bar_entered = Arc::new(Barrier::new(2));
+            let bar_release = Arc::new(Barrier::new(2));
+            let h_a = home.clone();
+            let be = Arc::clone(&bar_entered);
+            let br = Arc::clone(&bar_release);
+            let ta = thread::spawn(move || {
+                let dba = GlamDb::open(&h_a).unwrap();
+                with_occ_hook(
+                    move |pt, attempt| {
+                        if pt == OccHookPoint::FastForward && attempt == 0 {
+                            be.wait();
+                            br.wait();
+                        }
+                    },
+                    || dba.land_draft("p", "wip/a", "head", LandPolicy::AutoRebase),
+                )
+            });
+
+            bar_entered.wait();
+            let out_b = db
+                .land_draft("p", "wip/b", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(matches!(out_b, LandOutcome::FastForward { .. }));
+            bar_release.wait();
+
+            let out_a = ta.join().unwrap().unwrap();
+            assert!(
+                matches!(out_a, LandOutcome::Tier3WriteConflict { .. }),
+                "forced FF collision on identical slot MUST return Tier3WriteConflict, got {out_a:?}"
+            );
+
+            // Now force a Tier-1 -> Tier-1 double-retry cascade!
+            db.open_draft("p", "c1", "head").unwrap();
+            db.open_draft("p", "c2", "head").unwrap();
+            db.open_draft("p", "c3", "head").unwrap();
+            for (d, s, v) in [("c1", "s1", 1), ("c2", "s2", 2), ("c3", "s3", 3)] {
+                db.commit_delta_on_ref(
+                    "p",
+                    &format!("wip/{d}"),
+                    parse_tx_sexpr(&format!("(:tx (:introduce {s} : :U64 = {v}))"))
+                        .unwrap()
+                        .delta,
+                    d,
+                    s,
+                )
+                .unwrap();
+            }
+            // Advance head with c1 so c2 enters Tier-1 directly!
+            assert!(matches!(
+                db.land_draft("p", "wip/c1", "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+
+            let bar_t1_in = Arc::new(Barrier::new(2));
+            let bar_t1_out = Arc::new(Barrier::new(2));
+            let h_c2 = home.clone();
+            let bi = Arc::clone(&bar_t1_in);
+            let bo = Arc::clone(&bar_t1_out);
+            let tc2 = thread::spawn(move || {
+                let db2 = GlamDb::open(&h_c2).unwrap();
+                with_occ_hook(
+                    move |pt, attempt| {
+                        if pt == OccHookPoint::Tier1 && attempt == 0 {
+                            bi.wait();
+                            bo.wait();
+                        }
+                    },
+                    || db2.land_draft("p", "wip/c2", "head", LandPolicy::AutoRebase),
+                )
+            });
+
+            bar_t1_in.wait();
+            assert!(matches!(
+                db.land_draft("p", "wip/c3", "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::Tier1Commuted { .. }
+            ));
+            bar_t1_out.wait();
+            assert!(matches!(
+                tc2.join().unwrap().unwrap(),
+                LandOutcome::Tier1Commuted { .. }
+            ));
+            let final_head = db.get_ref("p", "head").unwrap().unwrap().commit_hash;
+            let resolved = db.resolve_commit(&final_head).unwrap();
+            for s in ["shared", "s1", "s2", "s3"] {
+                assert!(
+                    resolved.slots.contains_key(&SlotPath::single(s)),
+                    "missing {s} after double-retry Tier-1 OCC cascade"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 4. Forced concurrent >64KiB CAS blob identical-file atomic rename race!
+        {
+            let home = temp_home("c2_cas_rename_race");
+            let _db = GlamDb::open(&home).unwrap();
+            let payload = vec![0x5Au8; 96 * 1024]; // > BLOB_INLINE_LIMIT (64 KiB)
+            let ah = {
+                let mut h = ArtifactHash::hasher();
+                h.write_bytes(&payload);
+                ArtifactHash::from_digest(h.finish())
+            };
+            let bar = Arc::new(Barrier::new(4));
+            let mut hs = Vec::new();
+            for _ in 0..4 {
+                let h = home.clone();
+                let p = payload.clone();
+                let b = Arc::clone(&bar);
+                hs.push(thread::spawn(move || {
+                    let tdb = GlamDb::open(&h).unwrap();
+                    with_blob_rename_hook(
+                        move |_| {
+                            b.wait();
+                        },
+                        || tdb.backend().put_artifact_blob(ah, "p", &p),
+                    )
+                }));
+            }
+            for h in hs {
+                h.join()
+                    .unwrap()
+                    .expect("concurrent identical CAS rename must succeed");
+            }
+            let db = GlamDb::open(&home).unwrap();
+            let got = db
+                .backend()
+                .get_artifact_blob(ah)
+                .unwrap()
+                .expect("blob persisted");
+            assert_eq!(got, payload);
+            // Verify zero stray `.tmp.*` files left behind in shard dir!
+            let hex = ah.digest().to_hex();
+            let shard_dir = home.join("blobs").join(&hex[..2]);
+            let tmps: Vec<_> = std::fs::read_dir(&shard_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+                .collect();
+            assert!(
+                tmps.is_empty(),
+                "stray tmp files left after CAS rename race: {tmps:?}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
 }
