@@ -1,0 +1,82 @@
+# Plan: Static Opportunistic Auto-Parallelism over `ErasedIr` (Refactoring-Robust Footprint & Cost Summaries)
+
+- **Date:** 2027-01-01
+- **Status:** Queued (Follows `FlatSlabArrayBuf`; builds on `ErasedIr` + `EffectsAndLinearState`)
+- **Target Crates:** `glam-obj` (`ir.rs` — interprocedural footprint/cost analysis & DAG rewriting), `glam-eval` (placeholder-projected parallel join execution), `glam-cli` (`query`/diagnostics)
+- **Kernel Impact:** **`0` new kernel LOC** (purely post-check `ErasedIr` compiler analysis & scheduling; semantics remain bit-identical to sequential evaluation).
+
+---
+
+## 1. Motivation & Scope
+
+Explicit parallel combinators (`:par_pair`, `:par_pair_lin`, `:split-state`, `:array_*`) work well when a caller locally knows the concrete state layout and disjointness of sub-tasks. However, with late-bound OOP effect APIs and mixins (`emit_api` → `audited_emit_api`), a caller writing sequential `:state` steps often does *not* locally know which abstract state cells each effect (or a downstream mixin override) touches.
+
+This plan adds **static opportunistic parallelism** over `ErasedIr` that:
+1. Preserves exact sequential logical semantics (bit-identical `1T == NT`),
+2. Uses compositional work-size heuristics so trivial steps stay sequential and coarse steps parallelize automatically, and
+3. Is **robust to refactoring** (helper extraction/inlining, OOP `prior` layering, struct flattening/nesting, `:state` ↔ `:seq` ↔ `:let` ↔ `:focus`/`:zoom` rewrites, and `ConfluentAccum` operand reordering never silently degrade inferred parallelism).
+
+Out of scope here: dynamic/speculative runtime conflict tracking for data-dependent array indices (deferred to Phase 7 transaction-loop experiments).
+
+---
+
+## 2. Five Pillars for Refactoring Robustness
+
+1. **Core `ErasedIr` Operation (Surface-Agnostic):**
+   - Run strictly after Phase 5/6 lowering on `IrArena` (`Let` / `Match` / `Borrow` / `Ctor` / `If` / `App`), where `:state`, `:seq`, `:let`, `:focus`, and `:zoom` are already normalized to the same IR.
+   - Join branch summaries across `If` and `Match` (`L ⊔ R`).
+   - Run *after* Phase T4 `specialize_ir` when available so static GADT/config branches are already folded away before footprint inference.
+
+2. **Bottom-Up Interprocedural Footprint & Cost Summaries (Closed Call Graph):**
+   - Because `glam` has no first-class functions and C3 OOP mixins linearize statically before `ErasedIr`, the call graph is statically closed.
+   - **Footprint lattice (height 4):**
+     `Untouched < ReadOnly < ConfluentWrite(op, empty) < ExclusiveWrite`
+   - **Compositional cost lattice:**
+     `Tiny(nodes) < Loop(bound_or_dynamic) < Par`
+   - Compute both summaries bottom-up across slots and `prior` layers (bounded fixed-point iteration over `Rec`, converging rapidly due to finite height 4). Extracting a helper, inlining it, or wrapping it in `prior` mixins preserves both summaries identically.
+
+3. **Bounded-Depth Path-Tree (Trie) Footprints:**
+   - Represent per-parameter state access as a field-index trie (depth cap 4–6, widening deeper paths to `ExclusiveWrite`) rather than flat top-level field indices.
+   - Restructuring `{ a, b, c }` ↔ `{ io: { a, b }, c }` yields the exact same disjointness graph (`io.a` and `io.b` stay disjoint).
+
+4. **Proven `ConfluentAccum` Metadata (No Ad-Hoc Syntax Guessing):**
+   - Carry lightweight `ConfluentOpInfo { op_slot, empty_slot }` metadata into `ErasedIr` for operations backed by a kernel-checked `effects.ConfluentAccum` trait instance (proven `assoc`, `comm`, `id_left`, `id_right`).
+   - Any step whose only update to path `p` combines `p` with `p`-independent delta expressions via `op` (in either operand order, including nested chains or helper calls) summarizes to `ConfluentWrite(p, op, empty)`.
+   - Consecutive `ConfluentWrite(p, op, empty)` steps commute and parallelize; any subsequent `ReadOnly(p)` or `ExclusiveWrite(p)` acts as a natural join barrier.
+
+5. **Placeholder-Projected Execution & Field-Wise Join (No Mandatory Cloning/Inlining):**
+   - Two independent steps `f(!st)` and `g(!st)` taking the full state record `S` do not need to be inlined or rewritten into custom sub-row signatures:
+     - Because `Untouched(p)` statically proves `f` only forwards path `p` verbatim into its output `Ctor`, `f` executes on a projected `S` with `Value::Erased` in its `Untouched` slots (zero `Arc` sharing of `g`'s linear/unique fields!) and `empty` in `ConfluentWrite` slots (for non-first parallel branches).
+     - On join, a deterministic field-wise stitch constructs the merged `S`: taking each worker's `ExclusiveWrite` paths, combining `ConfluentWrite` paths via deterministic left-to-right `op(...)`, and preserving original outer values for `ReadOnly`/`Untouched` paths.
+   - Steps containing `SeqReversible`, `:try-alt` fallibles, or potentially trapping `IntExact` ops act as conservative serialization barriers unless confined to parallel-safe cells.
+
+---
+
+## 3. Heuristics & Regression Observability
+
+- **Fork Threshold:** Only emit a parallel DAG node when at least two independent ready subgraphs meet the compositional cost threshold (e.g., `Cost::Loop` or `Cost::Tiny(nodes >= threshold)` — configurable alongside `EvalConfig::par_threshold`).
+- **Diagnostics (`AutoParStats`):** Record `inferred_forks`, `skipped_below_cost_threshold`, and per-barrier conflict reasons (e.g. `serialized on ExclusiveWrite(left_buf)` vs. `parallelized via ConfluentWrite(stats)`), inspectable from tests and CLI so refactoring never silently destroys expected parallelism.
+
+---
+
+## 4. Implementation Phases
+
+### Phase P1 — Interprocedural Footprint Trie & Cost Summary Pass (`glam-obj::ir`)
+- Implement bottom-up `analyze_ir_footprints_and_costs` over `IrArena` (supporting `Match`/`Ctor`/`Borrow`/`If`/`Rec`/`Slot`/`Layer` + `ConfluentAccum` op metadata) and unit tests proving invariance under:
+  - helper extraction / inlining,
+  - multi-layer OOP `prior` mixin overrides,
+  - flat ↔ nested struct refactoring, and
+  - `:state` ↔ `:seq` ↔ `:let` rewrites.
+
+### Phase P2 — Confluent-Aware DAG Builder & Placeholder-Projected Parallel Join (`glam-obj::ir`, `glam-eval`)
+- Emit opportunistic parallel DAG nodes in `ErasedIr` when Bernstein + confluence conditions hold and compositional cost exceeds threshold; execute via `std::thread::scope` with deterministic left-to-right confluent join and `Value::Erased` placeholder projection.
+
+### Phase P3 — Refactoring-Invariance Stress Test
+- Verify bit-exact `1T == 4T` determinism and identical `AutoParStats::inferred_forks` across refactored variants (flat vs. nested state, inline vs. extracted helpers, base vs. `audited_emit_api` confluent mixin), plus a negative-control mixin introducing a genuine `ExclusiveWrite` conflict that automatically serializes safely.
+
+---
+
+## 5. Exit Criteria & Revisit Triggers
+- `0` new `glam-kernel` LOC; `100%` `#![forbid(unsafe_code)]`; bit-identical `1T == 4T` results across all tests.
+- Every refactoring-invariance test preserves exact `inferred_forks` count without manual `:split-state` annotations.
+- **Revisit trigger:** Only consider dynamic runtime conflict tracking if real workloads frequently bottleneck on data-dependent array/map indexing that cannot be expressed via bulk `array_*` or struct partitioning.
