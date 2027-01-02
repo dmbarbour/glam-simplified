@@ -2447,6 +2447,7 @@ impl ElabCtx {
             }
         };
         let saved_locals = self.locals.len();
+        let saved_ast_depth = self.ast_depth;
         let res = (|| -> Result<ObjTerm, SexprError> {
             let mut frames: Vec<StateFrame> = Vec::with_capacity(step_count);
             let mut locals_added: usize = 0;
@@ -2476,6 +2477,12 @@ impl ElabCtx {
                                 "S-expression exceeds maximum nesting depth ({MAX_ELAB_DEPTH})"
                             )));
                         }
+                        if self.ast_depth >= MAX_NON_LET_DEPTH {
+                            return Err(SexprError::elab(format!(
+                                "`:state` `:peek` chain exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})"
+                            )));
+                        }
+                        self.ast_depth += 1;
                         let alias_sexpr = match &p[2] {
                             Sexpr::Atom(_) => &p[2],
                             Sexpr::List(al) if al.len() == 1 => &al[0],
@@ -2684,6 +2691,12 @@ impl ElabCtx {
                                 "S-expression exceeds maximum nesting depth ({MAX_ELAB_DEPTH})"
                             )));
                         }
+                        if self.ast_depth >= MAX_NON_LET_DEPTH {
+                            return Err(SexprError::elab(format!(
+                                "`:state` `<-` chain exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})"
+                            )));
+                        }
+                        self.ast_depth += 1;
                         let rhs = match &p[2] {
                             Sexpr::List(zp)
                                 if zp.len() == 5
@@ -2801,6 +2814,7 @@ impl ElabCtx {
             Ok(acc)
         })();
         self.locals.truncate(saved_locals);
+        self.ast_depth = saved_ast_depth;
         res
     }
 
@@ -5714,14 +5728,31 @@ fn print_resolved_slot_with_data(
                                 }
                             }
                         }
-                        let prev_body = crate::resolve::elaborate_layers(path, &layers[..i]);
-                        crate::abelian::insert_used_proof_builtins(&mut env, &prev.contract);
-                        crate::abelian::insert_used_proof_builtins(&mut env, &prev_body);
-                        env.insert_transparent(
-                            GlobalKey::Prior(path.env_symbol()),
-                            prev.contract.clone(),
-                            prev_body,
-                        );
+                        let prev_cost: usize = layers[..i]
+                            .iter()
+                            .map(|l| {
+                                crate::resolve::count_term_nodes_capped(
+                                    &l.term,
+                                    crate::resolve::MAX_PRIOR_ELAB_NODES,
+                                )
+                            })
+                            .fold(0usize, usize::saturating_add);
+                        if prev_cost <= crate::resolve::MAX_PRIOR_ELAB_NODES / 4 {
+                            let prev_body = crate::resolve::elaborate_layers(path, &layers[..i]);
+                            crate::abelian::insert_used_proof_builtins(&mut env, &prev.contract);
+                            crate::abelian::insert_used_proof_builtins(&mut env, &prev_body);
+                            env.insert_transparent(
+                                GlobalKey::Prior(path.env_symbol()),
+                                prev.contract.clone(),
+                                prev_body,
+                            );
+                        } else {
+                            crate::abelian::insert_used_proof_builtins(&mut env, &prev.contract);
+                            env.insert_opaque(
+                                GlobalKey::Prior(path.env_symbol()),
+                                prev.contract.clone(),
+                            );
+                        }
                     } else {
                         crate::abelian::insert_used_proof_builtins(&mut env, &prev.contract);
                         env.insert_opaque(

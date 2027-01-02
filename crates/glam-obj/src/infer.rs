@@ -2467,8 +2467,18 @@ pub(crate) fn synthesize_object_implicits(
     for path in ordered_paths {
         let layer_count = lowered_obj_terms[&path].layers.len();
         let mut updated_alias = false;
+        let mut prior_elab_nodes = 0usize;
+        let mut layer_prefix_nodes: Vec<usize> = vec![0usize];
         for idx in 0..layer_count {
             if done_terms[&path].layer_terms[idx].is_some() {
+                if let Some(ref t) = done_terms[&path].layer_terms[idx] {
+                    let prev_sum = *layer_prefix_nodes.last().unwrap_or(&0);
+                    let lc = crate::resolve::count_term_nodes_capped(
+                        t,
+                        crate::resolve::MAX_PRIOR_ELAB_NODES,
+                    );
+                    layer_prefix_nodes.push(prev_sum.saturating_add(lc));
+                }
                 continue;
             }
             let (uses_prior, prev_contract, prev_body, resolved_contract, raw_term, impl_deps) = {
@@ -2478,13 +2488,28 @@ pub(crate) fn synthesize_object_implicits(
                 let pc = (l.uses_prior && idx > 0)
                     .then(|| dt.layer_contracts[idx - 1].clone())
                     .flatten();
-                let pb = (l.uses_prior
+                let need_prior_impl = l.uses_prior
                     && idx > 0
                     && l.deps
                         .iter()
-                        .any(|d| matches!(d, ReadDep::PriorImpl { path: dp, .. } if dp == &path)))
-                .then(|| elaborate_partial_layers(&path, pt, dt, idx))
-                .flatten();
+                        .any(|d| matches!(d, ReadDep::PriorImpl { path: dp, .. } if dp == &path));
+                if need_prior_impl {
+                    let cost = layer_prefix_nodes
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(crate::resolve::MAX_PRIOR_ELAB_NODES);
+                    prior_elab_nodes = prior_elab_nodes.saturating_add(cost);
+                    if prior_elab_nodes > crate::resolve::MAX_PRIOR_ELAB_NODES {
+                        return Err(ObjError::ResourceLimitExceeded(format!(
+                            "cumulative PriorImpl synthesis elaboration exceeded limit ({}) at '{}'",
+                            crate::resolve::MAX_PRIOR_ELAB_NODES,
+                            path
+                        )));
+                    }
+                }
+                let pb = need_prior_impl
+                    .then(|| elaborate_partial_layers(&path, pt, dt, idx))
+                    .flatten();
                 let mut ideps: BTreeSet<SlotPath> = l
                     .deps
                     .iter()
@@ -2583,6 +2608,12 @@ pub(crate) fn synthesize_object_implicits(
             }
             layer.deps.sort();
             layer.deps.dedup();
+            let prev_sum = *layer_prefix_nodes.last().unwrap_or(&0);
+            let lc = crate::resolve::count_term_nodes_capped(
+                &resolved_term,
+                crate::resolve::MAX_PRIOR_ELAB_NODES,
+            );
+            layer_prefix_nodes.push(prev_sum.saturating_add(lc));
             let dt = done_terms.get_mut(&path).unwrap();
             dt.layer_terms[idx] = Some(resolved_term);
             if idx + 1 == layer_count {

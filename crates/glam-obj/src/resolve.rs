@@ -123,6 +123,26 @@ impl ResolvedSlot {
     }
 }
 
+/// Cumulative node budget for repeated `PriorImpl` layer elaborations (`R2H-HC-04`).
+pub(crate) const MAX_PRIOR_ELAB_NODES: usize = 1_000_000;
+
+/// Count AST nodes in `term`, stopping early at `cap` (`O(min(|term|, cap))`, `R2H-HC-04`).
+pub(crate) fn count_term_nodes_capped(term: &Term, cap: usize) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        count += 1;
+        if count >= cap {
+            return cap;
+        }
+        let _ = cur.try_visit_children(&mut |_, c| {
+            stack.push(c);
+            Ok::<(), ()>(())
+        });
+    }
+    count
+}
+
 /// Fold a non-empty layer prefix `layers[0..=end]` into a QTT `Let`-telescope wiring
 /// every `GlobalKey::Prior(<path>)` reference in layer `k` to the value of layer `k - 1`.
 pub(crate) fn elaborate_layers(path: &SlotPath, layers: &[SlotLayer]) -> Term {
@@ -9035,10 +9055,13 @@ fn compute_layer_and_impl_hashes(
     data_schemas: &BTreeMap<SlotPath, ResolvedDataInfo>,
     struct_schemas: &BTreeMap<SlotPath, ResolvedStructInfo>,
 ) -> Result<(LayerMap, BTreeMap<SlotPath, ImplHash>), ObjError> {
-    // Only build the kernel `mode_env` when at least one slot has `layers.len() > 1` (`H2-3.1`),
+    // Only build the kernel schema `Env` when at least one slot has `layers.len() > 1` (`H2-3.1`),
     // because `SlotLayer.prior_mult` is only used when elaborating multi-layer `prior` telescopes!
-    let mode_env = terms.values().any(|pt| pt.layers.len() > 1).then(|| {
-        build_mode_env(
+    // `R2H-HA-03`: strip all slot decls after registering inductives so each layer `k` computes
+    // `prior_mult` under layer `k + 1`'s EXACT `ReadDep::Interface` / `ReadDep::Impl` footprint
+    // (1-for-1 parity with `cache.rs::check_resolved`)!
+    let base_schema_env = terms.values().any(|pt| pt.layers.len() > 1).then(|| {
+        let mut env = build_mode_env(
             data_schemas,
             struct_schemas,
             abstracts.iter(),
@@ -9052,7 +9075,11 @@ fn compute_layer_and_impl_hashes(
                 };
                 (p, &pt.contract, alias_body)
             }),
-        )
+        );
+        for p in abstracts.keys().chain(terms.keys()) {
+            env.remove(&GlobalKey::slot(p.env_symbol()));
+        }
+        env
     });
     enum HashFrame<'a> {
         Enter(&'a SlotPath),
@@ -9136,7 +9163,8 @@ fn compute_layer_and_impl_hashes(
                     let mut prev_iface: Option<InterfaceHash> = None;
                     let mut prev_impl: Option<ImplHash> = None;
 
-                    for layer in &slot.layers {
+                    let mut prior_decl_cache: HashMap<SlotPath, Term> = HashMap::new();
+                    for (layer_idx, layer) in slot.layers.iter().enumerate() {
                         let layer_iface = hash_interface(&layer.contract);
                         let mut h = ImplHash::hasher();
                         h.write_digest(layer_iface.digest());
@@ -9220,6 +9248,147 @@ fn compute_layer_and_impl_hashes(
                             }
                         }
 
+                        // `R2H-HA-03`: compute `layers[layer_idx].prior_mult` in the exact
+                        // dependency footprint seen by its consumer (`layers[layer_idx + 1]` when
+                        // a cooperative wrapper sits above it, or `layers[layer_idx]` for the top
+                        // layer), matching `cache.rs::check_resolved`, and hash `prior_mult.tag()`
+                        // into `layer_impl`!
+                        let prior_mult = if let Some(ref base_env) = base_schema_env
+                            && slot.layers.len() > 1
+                        {
+                            let mut layer_env = base_env.clone();
+                            let scope_idx = if layer_idx + 1 < slot.layers.len()
+                                && slot.layers[layer_idx + 1].uses_prior
+                            {
+                                layer_idx + 1
+                            } else {
+                                layer_idx
+                            };
+                            let scope_layer = &slot.layers[scope_idx];
+                            let transparent_prior = scope_layer.deps.iter().any(
+                                |d| matches!(d, ReadDep::PriorImpl { path: bp, .. } if bp == path),
+                            );
+                            let mut impl_work: Vec<SlotPath> = Vec::new();
+                            let mut visited_impls: HashSet<SlotPath> = HashSet::new();
+                            let mut seed_dep = |d: &ReadDep, env: &mut glam_kernel::Env| match d {
+                                ReadDep::Interface { path: dp, .. } => {
+                                    if !visited_impls.contains(dp) {
+                                        if let Some(ct) = abstracts.get(dp) {
+                                            crate::abelian::insert_used_proof_builtins(env, ct);
+                                            env.insert_opaque(
+                                                GlobalKey::slot(dp.env_symbol()),
+                                                ct.clone(),
+                                            );
+                                        } else if let Some(pt) = terms.get(dp) {
+                                            crate::abelian::insert_used_proof_builtins(
+                                                env,
+                                                &pt.contract,
+                                            );
+                                            env.insert_opaque(
+                                                GlobalKey::slot(dp.env_symbol()),
+                                                pt.contract.clone(),
+                                            );
+                                        }
+                                    }
+                                }
+                                ReadDep::Impl { path: dp, .. } => {
+                                    impl_work.push(dp.clone());
+                                }
+                                _ => {}
+                            };
+                            if transparent_prior {
+                                for lower in &slot.layers[..scope_idx] {
+                                    for ld in &lower.deps {
+                                        seed_dep(ld, &mut layer_env);
+                                    }
+                                }
+                            }
+                            for nd in &scope_layer.deps {
+                                seed_dep(nd, &mut layer_env);
+                            }
+                            while let Some(dp) = impl_work.pop() {
+                                if !visited_impls.insert(dp.clone()) {
+                                    continue;
+                                }
+                                if let Some(dlayers) = layer_out.get(&dp)
+                                    && let Some(pt) = terms.get(&dp)
+                                {
+                                    for dl in dlayers {
+                                        for sub in &dl.deps {
+                                            match sub {
+                                                ReadDep::Impl { path: sp, .. }
+                                                    if !visited_impls.contains(sp) =>
+                                                {
+                                                    impl_work.push(sp.clone());
+                                                }
+                                                ReadDep::Interface { path: sp, .. }
+                                                    if !visited_impls.contains(sp) =>
+                                                {
+                                                    if let Some(ct) = abstracts.get(sp) {
+                                                        crate::abelian::insert_used_proof_builtins(
+                                                            &mut layer_env,
+                                                            ct,
+                                                        );
+                                                        layer_env.insert_opaque(
+                                                            GlobalKey::slot(sp.env_symbol()),
+                                                            ct.clone(),
+                                                        );
+                                                    } else if let Some(spt) = terms.get(sp) {
+                                                        crate::abelian::insert_used_proof_builtins(
+                                                            &mut layer_env,
+                                                            &spt.contract,
+                                                        );
+                                                        layer_env.insert_opaque(
+                                                            GlobalKey::slot(sp.env_symbol()),
+                                                            spt.contract.clone(),
+                                                        );
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    let body = prior_decl_cache
+                                        .entry(dp.clone())
+                                        .or_insert_with(|| elaborate_layers(&dp, dlayers))
+                                        .clone();
+                                    crate::abelian::insert_used_proof_builtins(
+                                        &mut layer_env,
+                                        &pt.contract,
+                                    );
+                                    crate::abelian::insert_used_proof_builtins(
+                                        &mut layer_env,
+                                        &body,
+                                    );
+                                    layer_env.insert_transparent(
+                                        GlobalKey::slot(dp.env_symbol()),
+                                        pt.contract.clone(),
+                                        body,
+                                    );
+                                } else if let Some(ct) = abstracts.get(&dp) {
+                                    crate::abelian::insert_used_proof_builtins(&mut layer_env, ct);
+                                    layer_env.insert_opaque(
+                                        GlobalKey::slot(dp.env_symbol()),
+                                        ct.clone(),
+                                    );
+                                }
+                            }
+                            crate::abelian::insert_used_proof_builtins(
+                                &mut layer_env,
+                                &layer.contract,
+                            );
+                            if glam_kernel::type_resource_mode(&layer_env, &layer.contract)
+                                .is_substructural()
+                            {
+                                Usage::One
+                            } else {
+                                Usage::Many
+                            }
+                        } else {
+                            Usage::Many
+                        };
+                        h.write_u8(prior_mult.tag());
+
                         let layer_impl = ImplHash::from_digest(h.finish());
                         let cum_impl = match prev_impl {
                             None => layer_impl,
@@ -9230,15 +9399,6 @@ fn compute_layer_and_impl_hashes(
                                 ch.write_digest(layer_impl.digest());
                                 ImplHash::from_digest(ch.finish())
                             }
-                        };
-                        let prior_mult = if let Some(ref env) = mode_env
-                            && slot.layers.len() > 1
-                            && glam_kernel::type_resource_mode(env, &layer.contract)
-                                .is_substructural()
-                        {
-                            Usage::One
-                        } else {
-                            Usage::Many
                         };
                         built_layers.push(SlotLayer {
                             source_spec: layer.source_spec.clone(),
