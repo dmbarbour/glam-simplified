@@ -1099,7 +1099,7 @@ pub fn compile_cone_layers_to_ir(
         else {
             continue;
         };
-        ind_cache.copy_inductives_from(&new_inds);
+        ind_cache.merge_inductives_from(&new_inds);
         compiled.insert((sp.clone(), lidx), root);
 
         // Discover transitive `Slot` and `Layer` references inside `root`.

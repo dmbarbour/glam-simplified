@@ -127,45 +127,38 @@ pub struct InductiveDecl {
     pub level: u32,
     /// For each uniform parameter `i`, `true` iff every constructor uses param `i` strictly positively.
     pub param_strictly_positive: Vec<bool>,
+    /// Precomputed CIC subsingleton large-elimination permission frozen at registration (`R1H-HC-01`).
+    pub allows_large_elim: bool,
 }
 
-impl InductiveDecl {
-    /// `true` iff a `Prop`-sorted inductive may eliminate into a non-`Prop` motive
-    /// (CIC / Lean 4 subsingleton elimination: 0 constructors like `Empty`, OR 1 constructor
-    /// where every field is either `Prop`-sorted or uniquely pinned as a bare `ret_indices` var,
-    /// like `Acc` / `EqF`).
-    pub fn allows_large_elim(&self, env: &Env) -> bool {
-        if !self.is_prop || self.ctors.is_empty() {
-            return true;
-        }
-        if self.ctors.len() != 1 {
+fn large_elim_ok(env: &Env, d: &InductiveDecl) -> bool {
+    let [ctor] = d.ctors.as_slice() else {
+        return !d.is_prop || d.ctors.is_empty();
+    };
+    if !d.is_prop {
+        return true;
+    }
+    let k = ctor.fields.len();
+    let mut ctx: Vec<_> = d
+        .params
+        .iter()
+        .map(|(mult, ty)| LocalEntry {
+            mult: *mult,
+            ty: ty.clone(),
+        })
+        .collect();
+    for (fi, (fm, fty)) in ctor.fields.iter().enumerate() {
+        if !ctor.ret_indices.iter().any(|r| *r == Term::Var(k - 1 - fi))
+            && !is_prop(env, &mut ctx, fty).unwrap_or(false)
+        {
             return false;
         }
-        let ctor = &self.ctors[0];
-        let k = ctor.fields.len();
-        let mut ctx: Vec<LocalEntry> = self
-            .params
-            .iter()
-            .map(|(m, ty)| LocalEntry {
-                mult: *m,
-                ty: ty.clone(),
-            })
-            .collect();
-        for (fi, (fm, fty)) in ctor.fields.iter().enumerate() {
-            let pinned_by_index = ctor
-                .ret_indices
-                .iter()
-                .any(|r| matches!(r, Term::Var(v) if *v == k - 1 - fi));
-            if !pinned_by_index && !is_prop(env, &mut ctx, fty).unwrap_or(false) {
-                return false;
-            }
-            ctx.push(LocalEntry {
-                mult: *fm,
-                ty: fty.clone(),
-            });
-        }
-        true
+        ctx.push(LocalEntry {
+            mult: *fm,
+            ty: fty.clone(),
+        });
     }
+    true
 }
 
 /// Global typing environment (declarations + registered inductive datatypes).
@@ -194,6 +187,9 @@ impl Env {
     pub fn get(&self, key: &GlobalKey) -> Option<&Decl> {
         self.decls.get(key)
     }
+    pub fn remove(&mut self, key: &GlobalKey) -> Option<Decl> {
+        self.decls.remove(key)
+    }
     pub fn get_inductive(&self, name: &str) -> Option<&InductiveDecl> {
         self.inductives.get(name)
     }
@@ -211,8 +207,9 @@ impl Env {
     ) -> Result<(), KernelError> {
         self.register_inductive_with_mode(name, params, ctors, ResourceMode::UNRESTRICTED)
     }
-    pub fn copy_inductives_from(&mut self, other: &Env) {
-        self.inductives = other.inductives.clone();
+    pub fn merge_inductives_from(&mut self, other: &Env) {
+        self.inductives
+            .extend(other.inductives.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 
     /// Atomically replace an already-registered inductive SCC (`R16-HC-05`); rejects if any
@@ -349,6 +346,7 @@ impl Env {
                     mode: s.mode,
                     level: 0,
                     param_strictly_positive: vec![true; s.params.len()],
+                    allows_large_elim: !s.is_prop,
                 },
             );
         }
@@ -611,6 +609,10 @@ impl Env {
                         }
                     }
                 }
+            }
+            for s in &group {
+                let ok = large_elim_ok(self, &self.inductives[&s.name]);
+                self.inductives.get_mut(&s.name).unwrap().allows_large_elim = ok;
             }
             Ok(())
         })();
@@ -2884,6 +2886,16 @@ fn infer_data_and_effects(
             let q = decl.indices.len();
             check_arity(format!("DataTy::{data_name}"), p + q, all_args.len())?;
             if decl.is_prop {
+                // `R1H-HB-09`: reject runtime capture/duplication in erased `Prop` scrutinees.
+                forbid_prop_runtime_capture(
+                    env,
+                    ctx,
+                    mode,
+                    &scrut_ty,
+                    Sort::Prop,
+                    &scrut_u,
+                    "Match.Prop",
+                )?;
                 // `Prop`-sorted scrutinees are completely erased at runtime (`Usage::Zero`).
                 scrut_u = z();
             }
@@ -2916,7 +2928,7 @@ fn infer_data_and_effects(
                 let _ = ensure_sort(env, ctx, &res)?;
                 (ms, res)
             };
-            if decl.is_prop && !motive_s.is_prop() && !decl.allows_large_elim(env) {
+            if decl.is_prop && !motive_s.is_prop() && !decl.allows_large_elim {
                 return Err(KernelError::TypeMismatch {
                     expected: Box::new(Term::prop()),
                     found: Box::new(result_ty),

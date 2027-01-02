@@ -12214,4 +12214,60 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r1h_1_shadowed_base_env_and_frozen_large_elim() {
+        // R1H-HC-01(1): Shadowed `base_env` slot `T = U64` MUST NOT leak through `env_with_data`
+        // into a slot `bad_cast` that does not depend on `T`!
+        let mut base = Env::new();
+        base.insert_transparent(
+            glam_kernel::GlobalKey::slot("T"),
+            Term::type_u(0),
+            Term::u64_ty(),
+        );
+        let src = r#"(:tx
+          (:introduce T : (:Type 0) = :Bool)
+          (:data Wrap () (Mk ($x : ^T)))
+          (:introduce mk : Wrap = (:ctor Wrap.Mk :true))
+          (:introduce bad_cast : (:-> ($ Wrap) :U64) =
+            (:lam (($w : Wrap))
+              (:match $w Wrap :U64
+                (:arm Mk ($x) $x)))))"#;
+        let doc = parse_tx_sexpr(src).expect("parse R1H-HC-01 shadow test");
+        let mut store = SpecStore::new();
+        let h = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let mut cache = CheckCache::new();
+        let res = check_object(&mut store, &mut cache, &base, h);
+        assert!(
+            res.is_err(),
+            "R1H-HC-01: shadowed base_env T=U64 MUST NOT allow casting Bool Wrap to U64: {res:?}"
+        );
+
+        // R1H-HC-01(2): Shadowed `base_env` `S : Prop` MUST NOT enable illegal `:prop` large
+        // elimination when object declares `(:abstract S : (:Type 0))`!
+        let mut base2 = Env::new();
+        base2.insert_opaque(glam_kernel::GlobalKey::slot("S"), Term::prop());
+        let src2 = r#"(:tx
+          (:abstract S : (:Type 0))
+          (:data :prop BoxS () (Mk (~x : ^S)))
+          (:introduce bad_elim : (:-> (~ BoxS) :U64) =
+            (:lam ((~b : BoxS))
+              (:match ~b BoxS :U64
+                (:arm Mk (~x) 0)))))"#;
+        let doc2 = parse_tx_sexpr(src2).expect("parse R1H-HC-01 prop large elim test");
+        let mut store2 = SpecStore::new();
+        let h2 = store2.insert(SpecNode {
+            parents: doc2.delta.add_parents,
+            clauses: doc2.delta.clauses,
+        });
+        let mut cache2 = CheckCache::new();
+        let res2 = check_object(&mut store2, &mut cache2, &base2, h2);
+        assert!(
+            res2.is_err(),
+            "R1H-HC-01: shadowed base_env S:Prop MUST NOT permit illegal large elim on BoxS: {res2:?}"
+        );
+    }
 }

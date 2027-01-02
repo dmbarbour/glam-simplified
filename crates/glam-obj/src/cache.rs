@@ -44,7 +44,8 @@ fn hash_base_env(env: &Env) -> Digest {
             .write_u8(ind.mode.tag())
             .write_u32(ind.level)
             .write_bool(ind.is_recursive)
-            .write_bool(ind.is_prop);
+            .write_bool(ind.is_prop)
+            .write_bool(ind.allows_large_elim);
         h.write_usize(ind.param_strictly_positive.len());
         for &sp in &ind.param_strictly_positive {
             h.write_bool(sp);
@@ -158,6 +159,13 @@ fn check_resolved(
     // `(:struct ...)` types into a derived `Env`, hashing their interfaces into `data_digest`.
     let mut env_with_data = base_env.clone();
     let mut schema_env = base_env.clone();
+    // `R1H-HC-01`: strip any `base_env` slot decls shadowed by `obj.slots` so `env_with_data`
+    // and `schema_env` never leak stale `base_env` declarations into non-dependent slots!
+    for path in obj.slots.keys() {
+        let key = GlobalKey::slot(path.env_symbol());
+        env_with_data.remove(&key);
+        schema_env.remove(&key);
+    }
     let mut data_digest_h = FactHash::hasher();
     let mut has_data = false;
 
@@ -478,6 +486,7 @@ fn check_resolved(
                 .write_u8(ind.mode.tag())
                 .write_bool(ind.is_recursive)
                 .write_bool(ind.is_prop)
+                .write_bool(ind.allows_large_elim)
                 .write_usize(ind.indices.len())
                 .write_usize(ind.param_strictly_positive.len());
             for &sp in &ind.param_strictly_positive {
@@ -494,10 +503,10 @@ fn check_resolved(
             }
         }
     }
-    env_with_data.copy_inductives_from(reg_env);
+    env_with_data.merge_inductives_from(reg_env);
     if has_data && !schema_explicit_impls.is_empty() {
         let reg_snapshot = reg_env.clone();
-        schema_env.copy_inductives_from(&reg_snapshot);
+        schema_env.merge_inductives_from(&reg_snapshot);
     }
     let data_digest = has_data.then(|| data_digest_h.finish());
     let base_env_digest = hash_base_env(base_env);

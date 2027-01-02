@@ -2184,7 +2184,7 @@ pub fn compile_layer_to_ir_with_ind_cache(
     }
     let (env, term, contract, layer_u32) = build_layer_kernel_env(obj, base_env, path, Some(idx))?;
     if let Some(out) = ind_cache_out {
-        out.copy_inductives_from(&env);
+        out.merge_inductives_from(&env);
     }
     if let Ok(Term::Sort(s)) = glam_kernel::infer_closed(&env, &contract)
         .and_then(|st| whnf(&env, &st, glam_kernel::DEFAULT_WHNF_FUEL))
@@ -2255,7 +2255,7 @@ pub fn compile_object_to_ir(
             &mut arena,
             Some(&mut new_inds),
         )? {
-            ind_cache.copy_inductives_from(&new_inds);
+            ind_cache.merge_inductives_from(&new_inds);
             roots.insert(path.clone(), root);
         }
     }
