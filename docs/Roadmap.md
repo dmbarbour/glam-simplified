@@ -12,7 +12,7 @@ This file is a concise living index of **active reviews**, **active/queued plans
 
 ## Active Reviews
 
-- **[Pre-Phase-5 Comprehensive Audit](reviews/PrePhase5Audit-2026-12-30.md)** *(R1–R20 `569/569` C/H/M closed across 20 alternating vertical/horizontal rounds; **3 consecutive rounds R18–R20 at `0 Critical`**; `glam-kernel`, `formal/lean/`, `glam-hash`, `glam-solver`, `glam-cli`, and 7/8 `glam-verify` modules at `0 C/H/M` in R20; verified at `5f5955f` with `213/213` fast [`23.67s`], `11/11` stress, `9/9` guardrails, and Lean 4.37.1 `20/20` live exports)* — Paused at R20 to address the architectural root cause of residual `glam-eval`/`lean_export` findings (`ErasedIr` + `SortTable`) and advance expressiveness before further convergence passes.
+- **[Pre-Phase-5 Post-Overhaul Audit (Paired V+H)](reviews/PrePhase5Audit-2027-01-02.md)** *(Active — `R1-V` in progress; quota: 3 paired rounds = 6 alternating V/H passes; baseline `45f285d`)* — Post-overhaul convergence audit covering `ErasedIr`/`KernelSortTable`, GADTs + `Prop` Quotients, linear state lenses, `FlatSlab`/`BytesCodec`, `AutoPar`, and Deterministic Concurrency C1–C5, plus 6 migrated deferred Low items. *(Supersedes archived [PrePhase5Audit-2026-12-30.md](reviews/PrePhase5Audit-2026-12-30.md), R1–R20 `569/569` C/H/M closed at `5f5955f`.)*
 
 ---
 

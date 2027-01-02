@@ -1,7 +1,9 @@
-# Pre-Phase-5 Comprehensive Audit Plan
+# Pre-Phase-5 Comprehensive Audit Plan *(Archived — Superseded by `PrePhase5Audit-2027-01-02.md`)*
+
+> **Archival Notice (2027-01-02):** Rounds 1–20 (`569/569` C/H/M closed at `5f5955f`) are retained here as historical record. Post-`ErasedIr` / GADT+Quotient / Linear-State-Lenses / `FlatSlab` / `AutoPar` / Deterministic-Concurrency auditing continues in [`PrePhase5Audit-2027-01-02.md`](PrePhase5Audit-2027-01-02.md), with all 6 still-live deferred Low items migrated there (`R12-S3-L3` and `R12-S3-L4` were superseded by `ErasedIr`).
 
 - **Date:** 2026-12-30
-- **Status:** Rounds 1–20 (`569/569` C/H/M closed: R1–R14 `452/452`, H1–H4 `27/27`, R15 `29/29`, R16 `22/22`, R17 `22/22`, R18 `11/11`, R19 `20/20`, R20 `13/13`; **3 consecutive rounds at `0 Critical`** across R18–R20) and Core Simplification + Lean 4 B1–B2 (`e7a43ae`..`75b853a`) DONE at `5f5955f` — `213/213` fast (`23.67s <= 30.0s`), `11/11` stress, `9/9` guardrails (`kernel_loc = 4,949 <= 4,990`), and Lean 4.37.1 (`17/17` Lake jobs / `22/22` flagship theorems + `20/20` live exported `.lean` files including `audit_r20_d.lean`) GREEN. **PAUSED AT R20 FOR USER REVIEW & DISCUSSION.**
+- **Status:** Archived / Superseded by [`PrePhase5Audit-2027-01-02.md`](PrePhase5Audit-2027-01-02.md) (Rounds 1–20 `569/569` C/H/M closed at `5f5955f`).
 - **Baseline Commit:** `f1063a6` (`main`, post-Phase 4.5e + `rustc 1.101.0` clippy cleanup; `glam-kernel` at `2,496 / 2,500` non-test LOC; warm gate `4.72 s`, 67/67 fast + 11/11 stress green)
 - **Scope:** All 8 workspace crates (`glam-hash`, `glam-kernel`, `glam-obj`, `glam-eval`, `glam-verify`, `glam-solver`, `glam-db`, `glam-cli`), all **15** `stdlib/*.glam` modules, build/test scripts (`scripts/check.sh`, `scripts/run_tests.py`, `scripts/metrics.py`), and `docs/*.md`.
 - **Methodology Source:** Adapted for `glam` from [`ZedPL/language-debugging-checklist/SKILL.md`](https://github.com/ZedPL/language-debugging-checklist/blob/main/SKILL.md) (two-track top-down + bottom-up verification).
