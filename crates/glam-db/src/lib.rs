@@ -9314,4 +9314,210 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
     }
+
+    #[test]
+    fn audit_r3v_s5_01_02_sidecar_escape_and_shallow_base_merge_land() {
+        use glam_hash::{ContentHash, SpecHash};
+        use glam_obj::{ParentEdge, SlotPath, SpecNode, parse_tx_sexpr};
+
+        // 1. `R3V-S5-01`: `extract_spec_artifacts_entry` must escape `\`, `\n`, `\r`, and whitespace
+        //    in `backend` & `witness_trace` so `proofs/obligations.cert` maintains strict single-line
+        //    record framing (no raw newlines from multi-line LRAT traces!).
+        {
+            let home = std::env::temp_dir().join(format!(
+                "glam_r3v_s5_01_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&home);
+            let cert_dir = home.join("extract_out");
+            let db = GlamDb::open(&home).unwrap();
+            // Non-trivial 16-byte alignment sum VC (`aligned(x, 16) /\ aligned(y, 16) ==> aligned(x+y, 16)`):
+            // CaDiCaL produces a real multi-line `lrat-v1:\n...` witness trace!
+            let bv_src = r#"(:tx
+                  (:introduce asm.result : :Bytes = #x"cafebabe")
+                  (:introduce META.proof.bv : :Str =
+                    "(vc \"aligned_sum\" (assume (aligned (param \"x\") 16) (aligned (param \"y\") 16)) (goal (aligned (+ (param \"x\") (param \"y\")) 16)))"))"#;
+            let bv_doc = parse_tx_sexpr(bv_src).unwrap();
+            let bv_h = db
+                .put_single_spec(&SpecNode {
+                    parents: vec![],
+                    clauses: bv_doc.delta.clauses,
+                })
+                .unwrap();
+            let (rep_bv, _, _) = db.verify_spec_hoare(&bv_h, "p_bv").unwrap();
+            assert!(
+                rep_bv
+                    .certificates
+                    .iter()
+                    .any(|c| c.witness_trace.contains('\n')),
+                "expected multi-line LRAT witness trace for xor_cancel"
+            );
+            db.extract_spec_artifacts_entry(&bv_h, "p_bv", &cert_dir, None, None)
+                .unwrap();
+            let cert_file =
+                std::fs::read_to_string(cert_dir.join("proofs/obligations.cert")).unwrap();
+            let lines: Vec<&str> = cert_file.lines().collect();
+            assert_eq!(
+                lines.len(),
+                1 + rep_bv.certificates.len(),
+                "R3V-S5-01: obligations.cert must have exactly 1 header + 1 escaped line per cert; got:\n{cert_file}"
+            );
+            assert!(
+                lines[1].starts_with("cert goal=") && lines[1].contains("\\n"),
+                "R3V-S5-01: multi-line LRAT trace must be single-line escaped with \\n: {}",
+                lines[1]
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 2. `R3V-S5-02`: `land_draft` on a shallow base commit `B` (whose parent `P_missing` is
+        //    absent from `durable.sqlite`) with a merge commit `M = merge(D1, D2)` above `B`
+        //    must succeed instead of aborting with `UnknownCasNode(P_missing)`!
+        {
+            let home = std::env::temp_dir().join(format!(
+                "glam_r3v_s5_02_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&home);
+            let db = GlamDb::open(&home).unwrap();
+            let missing_parent = ContentHash::blake3(
+                glam_hash::CanonicalHasher::new(b"shallow_missing_ancestor_commit").finish(),
+            );
+            let spec_b = db
+                .put_single_spec(&SpecNode {
+                    parents: vec![],
+                    clauses: parse_tx_sexpr("(:tx (:introduce a : :U64 = 1))")
+                        .unwrap()
+                        .delta
+                        .clauses,
+                })
+                .unwrap();
+            let spec_b_sh = SpecHash::from_content_hash(spec_b.clone());
+            let commit_b = db
+                .put_commit(&CommitNode {
+                    parents: vec![missing_parent],
+                    root_spec: spec_b,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("a")],
+                    witnesses: vec![],
+                    change_id: Some("shallow-base".into()),
+                    author: "test".into(),
+                    message: "shallow base".into(),
+                    timestamp_s: 1,
+                })
+                .unwrap();
+            db.upsert_ref(&RefEntry {
+                project: "shallow".into(),
+                ref_name: "head".into(),
+                kind: RefKind::Head,
+                commit_hash: commit_b.clone(),
+                base_commit: None,
+                change_id: Some("shallow-base".into()),
+                updated_at: 1,
+            })
+            .unwrap();
+            let d1_delta = parse_tx_sexpr("(:tx (:introduce b : :U64 = 2))")
+                .unwrap()
+                .delta;
+            let spec_d1 = db
+                .put_single_spec(&SpecNode {
+                    parents: vec![ParentEdge::static_parent(spec_b_sh.clone())],
+                    clauses: d1_delta.clauses.clone(),
+                })
+                .unwrap();
+            let spec_d1_sh = SpecHash::from_content_hash(spec_d1.clone());
+            let commit_d1 = db
+                .put_commit(&CommitNode {
+                    parents: vec![commit_b.clone()],
+                    root_spec: spec_d1,
+                    delta: Some(d1_delta),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("b")],
+                    witnesses: vec![],
+                    change_id: Some("d1".into()),
+                    author: "test".into(),
+                    message: "d1".into(),
+                    timestamp_s: 2,
+                })
+                .unwrap();
+            let d2_delta = parse_tx_sexpr("(:tx (:introduce c : :U64 = 3))")
+                .unwrap()
+                .delta;
+            let spec_d2 = db
+                .put_single_spec(&SpecNode {
+                    parents: vec![ParentEdge::static_parent(spec_b_sh)],
+                    clauses: d2_delta.clauses.clone(),
+                })
+                .unwrap();
+            let spec_d2_sh = SpecHash::from_content_hash(spec_d2.clone());
+            let commit_d2 = db
+                .put_commit(&CommitNode {
+                    parents: vec![commit_b.clone()],
+                    root_spec: spec_d2,
+                    delta: Some(d2_delta),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("c")],
+                    witnesses: vec![],
+                    change_id: Some("d2".into()),
+                    author: "test".into(),
+                    message: "d2".into(),
+                    timestamp_s: 3,
+                })
+                .unwrap();
+            let spec_m = db
+                .put_single_spec(&SpecNode {
+                    parents: vec![
+                        ParentEdge::static_parent(spec_d1_sh),
+                        ParentEdge::static_parent(spec_d2_sh),
+                    ],
+                    clauses: vec![],
+                })
+                .unwrap();
+            let commit_m = db
+                .put_commit(&CommitNode {
+                    parents: vec![commit_d1, commit_d2],
+                    root_spec: spec_m,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: Some("merge".into()),
+                    author: "test".into(),
+                    message: "merge".into(),
+                    timestamp_s: 4,
+                })
+                .unwrap();
+            db.upsert_ref(&RefEntry {
+                project: "shallow".into(),
+                ref_name: "wip/d_merge".into(),
+                kind: RefKind::Draft,
+                commit_hash: commit_m.clone(),
+                base_commit: Some(commit_b),
+                change_id: Some("merge".into()),
+                updated_at: 4,
+            })
+            .unwrap();
+            let outcome = db
+                .land_draft("shallow", "wip/d_merge", "head", LandPolicy::AutoRebase)
+                .expect("R3V-S5-02: landing merge commit above shallow base MUST succeed");
+            assert!(
+                matches!(outcome, LandOutcome::FastForward { ref new_commit } if *new_commit == commit_m),
+                "R3V-S5-02: expected FastForward to merge commit, got {outcome:?}"
+            );
+            assert_eq!(
+                db.get_ref("shallow", "head").unwrap().unwrap().commit_hash,
+                commit_m
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
 }

@@ -2190,9 +2190,23 @@ impl GlamDb {
         {
             let mut cert_txt = format!("artifact_blake3={art_hash}\n");
             for c in &rep.certificates {
+                // `R3V-S5-01`: match `hoare.rs::package_pcc_dir` escaping so multi-line traces and
+                // whitespace in backend identifiers never break single-line sidecar framing!
+                let escaped_trace = c
+                    .witness_trace
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
+                let escaped_backend = c
+                    .backend
+                    .replace('\\', "\\\\")
+                    .replace(' ', "\\s")
+                    .replace('\t', "\\t")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
                 cert_txt.push_str(&format!(
                     "cert goal={} backend={} trace={}\n",
-                    c.goal_hash, c.backend, c.witness_trace
+                    c.goal_hash, escaped_backend, escaped_trace
                 ));
             }
             let mut smt_txt = String::new();
@@ -3305,7 +3319,13 @@ impl GlamDb {
             if ancestors.len() >= limit {
                 break;
             }
-            let c = self.get_commit(&cur)?;
+            let c = match self.get_commit(&cur) {
+                Ok(c) => c,
+                // `R3V-S5-02`: shallow bundles may omit commits strictly below `base`; keep `cur`
+                // recorded in `ancestors` as a stop marker instead of aborting `land_draft`!
+                Err(DbError::UnknownCasNode(_)) if &cur != base => continue,
+                Err(e) => return Err(e),
+            };
             for p in &c.parents {
                 if ancestors.len() >= limit {
                     break;

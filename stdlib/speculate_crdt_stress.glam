@@ -350,22 +350,28 @@
               (:arm PConflict ($lo $hi)
                 (:if (:u64.lt $va $lo)
                   (:ctor .PConflict $va $lo)
-                  (:if (:u64.lt $va $hi)
-                    (:ctor .PConflict $lo $va)
-                    (:ctor .PConflict $lo $hi))))))
+                  (:if (:u64.eq $va $lo)
+                    (:ctor .PConflict $lo $hi)
+                    (:if (:u64.lt $va $hi)
+                      (:ctor .PConflict $lo $va)
+                      (:ctor .PConflict $lo $hi)))))))
           (:arm PConflict ($la $ha)
             (:match $b . .
               (:arm PEmpty () (:ctor .PConflict $la $ha))
               (:arm PBound ($vb)
                 (:if (:u64.lt $vb $la)
                   (:ctor .PConflict $vb $la)
-                  (:if (:u64.lt $vb $ha)
-                    (:ctor .PConflict $la $vb)
-                    (:ctor .PConflict $la $ha))))
+                  (:if (:u64.eq $vb $la)
+                    (:ctor .PConflict $la $ha)
+                    (:if (:u64.lt $vb $ha)
+                      (:ctor .PConflict $la $vb)
+                      (:ctor .PConflict $la $ha)))))
               (:arm PConflict ($lb $hb)
-                (:if (:u64.lt $la $lb)
-                  (:ctor .PConflict $la (:if (:u64.lt $ha $lb) $ha $lb))
-                  (:ctor .PConflict $lb (:if (:u64.lt $hb $la) $hb $la)))))))))
+                (:if (:u64.eq $la $lb)
+                  (:ctor .PConflict $la (:if (:u64.lt $ha $hb) $ha $hb))
+                  (:if (:u64.lt $la $lb)
+                    (:ctor .PConflict $la (:if (:u64.lt $ha $lb) $ha $lb))
+                    (:ctor .PConflict $lb (:if (:u64.lt $hb $la) $hb $la))))))))))
 
     (:introduce score : (:-> ($ .) :U64) =
       (:lam (($s : .))
@@ -483,6 +489,22 @@
       ((:unfold PoolSlot.join) (:ctor PoolSlot.PBound 77) (:ctor PoolSlot.PBound 12))
       ((:unfold PoolSlot.join) (:ctor PoolSlot.PBound 12) (:ctor PoolSlot.PBound 77))) =
     (:refl PoolSlot (:ctor PoolSlot.PConflict 12 77)))
+
+  (:introduce law_pool_conflict_idem :
+    (:Eq PoolSlot
+      ((:unfold PoolSlot.join) (:ctor PoolSlot.PConflict 1 5) (:ctor PoolSlot.PConflict 1 5))
+      (:ctor PoolSlot.PConflict 1 5)) =
+    (:refl PoolSlot (:ctor PoolSlot.PConflict 1 5)))
+
+  (:introduce law_pool_conflict_assoc :
+    (:Eq PoolSlot
+      ((:unfold PoolSlot.join)
+        ((:unfold PoolSlot.join) (:ctor PoolSlot.PBound 1) (:ctor PoolSlot.PBound 1))
+        (:ctor PoolSlot.PBound 5))
+      ((:unfold PoolSlot.join)
+        (:ctor PoolSlot.PBound 1)
+        ((:unfold PoolSlot.join) (:ctor PoolSlot.PBound 1) (:ctor PoolSlot.PBound 5)))) =
+    (:refl PoolSlot (:ctor PoolSlot.PConflict 1 5)))
 
   ; =========================================================================
   ; 6. Pure-`glam` `Cursor.split` (Body-Before-Prologue) + Propositional Hoare Splicing

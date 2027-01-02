@@ -549,4 +549,127 @@ mod tests {
             "R2H-HC-05b: expected shared node limit error, got: {err}"
         );
     }
+
+    #[test]
+    fn audit_r3v_s4_03_04_mul_linear_form_and_hoare_ld_no_clone() {
+        // 1. `R3V-S4-03`: nested `Mul(Const(3), ...)`, `Mul(Add(1, 2), ...)`, and left-nested
+        //    `Mul(..., Add(1, 2))` wrapping large `Xor` and `Add` trees must simplify in O(N)
+        //    without O(D * N) subtree cloning, while preserving exact Z / 2^64 Z semantics!
+        let sym = |s: &str| SymExpr::Sym(s.to_string());
+        fn build_xor(depth: usize, seed: usize) -> SymExpr {
+            if depth == 0 {
+                return SymExpr::Sym(format!("x{seed}"));
+            }
+            SymExpr::Xor(
+                Box::new(build_xor(depth - 1, seed * 2)),
+                Box::new(build_xor(depth - 1, seed * 2 + 1)),
+            )
+        }
+        fn build_add(depth: usize, seed: usize) -> SymExpr {
+            if depth == 0 {
+                return SymExpr::Sym(format!("a{seed}"));
+            }
+            SymExpr::Add(
+                Box::new(build_add(depth - 1, seed * 2)),
+                Box::new(build_add(depth - 1, seed * 2 + 1)),
+            )
+        }
+        let mut mul_const_xor = build_xor(13, 0); // 16,383 nodes
+        let mut mul_add_left = build_add(11, 0); // 2,048 distinct Syms
+        let mut mul_add_right = build_add(11, 0);
+        for _ in 0..238 {
+            mul_const_xor = SymExpr::Mul(Box::new(SymExpr::Const(3)), Box::new(mul_const_xor));
+            mul_add_left = SymExpr::Mul(
+                Box::new(mul_add_left),
+                Box::new(SymExpr::Add(
+                    Box::new(SymExpr::Const(1)),
+                    Box::new(SymExpr::Const(2)),
+                )),
+            );
+            mul_add_right = SymExpr::Mul(
+                Box::new(SymExpr::Add(
+                    Box::new(SymExpr::Const(1)),
+                    Box::new(SymExpr::Const(2)),
+                )),
+                Box::new(mul_add_right),
+            );
+        }
+        let t0 = std::time::Instant::now();
+        let s_xor = mul_const_xor.simplify();
+        let s_left = mul_add_left.simplify();
+        let s_right = mul_add_right.simplify();
+        assert!(
+            t0.elapsed().as_secs_f64() < 1.5,
+            "R3V-S4-03: 238-deep Mul simplification must stay fast, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            s_left, s_right,
+            "R3V-S4-03: left/right Mul(3, Add) canonical parity"
+        );
+        let expected_k = 3u64.wrapping_pow(238);
+        assert!(
+            matches!(s_xor, SymExpr::Mul(ref k, _) if **k == SymExpr::Const(expected_k)),
+            "R3V-S4-03: 3^238 * xor must fold to Mul(Const(3^238), xor)"
+        );
+        // Check even-scale 2-adic cancellation: `2^64 * (x + y) + z == z`!
+        let mut even_cancel = SymExpr::Add(Box::new(sym("x")), Box::new(sym("y")));
+        for _ in 0..64 {
+            even_cancel = SymExpr::Mul(
+                Box::new(SymExpr::Add(
+                    Box::new(SymExpr::Const(1)),
+                    Box::new(SymExpr::Const(1)),
+                )),
+                Box::new(even_cancel),
+            );
+        }
+        let with_z = SymExpr::Add(Box::new(even_cancel), Box::new(sym("z"))).simplify();
+        assert_eq!(
+            with_z,
+            sym("z"),
+            "R3V-S4-03: 2^64 * (x + y) + z must cancel identically to z mod 2^64"
+        );
+
+        // 2. `R3V-S4-04`: `eval_hoare_prog` `"ld"` must NOT deep-clone `st.mem` on hits,
+        //    AND must meter `Store` walk work against `MAX_HOARE_PROG_NODES`!
+        let mut prog = String::from("(hoare-prog \"ld_fast\" (ops\n");
+        // Build a 64-term `t1` and store it 6 times, then store 0 at sp+48, then load sp+48 1500 times.
+        prog.push_str("  (pool t1 1)\n");
+        for i in 2..=64 {
+            prog.push_str(&format!("  (pool t0 {i})\n  (add t1 t1 t0)\n"));
+        }
+        for i in 0..6 {
+            prog.push_str(&format!("  (sd t1 sp {})\n", i * 8));
+        }
+        prog.push_str("  (sd x0 sp 48)\n");
+        for _ in 0..1_500 {
+            prog.push_str("  (ld t0 sp 48)\n");
+        }
+        prog.push_str("))");
+        let t1 = std::time::Instant::now();
+        let vcs = crate::vc_sexpr::parse_vc_spec(&prog)
+            .expect("R3V-S4-04a: top-store ld hits must fit comfortably within node budget");
+        assert!(vcs.len() >= 7);
+        assert!(
+            t1.elapsed().as_secs_f64() < 1.0,
+            "R3V-S4-04a: 1500 top-store ld hits must avoid st.mem.clone() and stay fast, took {:?}",
+            t1.elapsed()
+        );
+
+        // Disjoint `ld` walking through 200 stores on every load MUST hit `MAX_HOARE_PROG_NODES`!
+        let mut prog_scan = String::from("(hoare-prog \"ld_scan\" (ops\n");
+        for i in 0..200 {
+            prog_scan.push_str(&format!("  (sd x0 sp {})\n", i * 8));
+        }
+        for _ in 0..400 {
+            prog_scan.push_str("  (ld t0 sp 0)\n");
+        }
+        prog_scan.push_str("))");
+        let err = crate::vc_sexpr::parse_vc_spec(&prog_scan)
+            .expect_err("R3V-S4-04b: deep Store-walk ld loop must be metered and capped");
+        assert!(
+            err.contains("node limit"),
+            "R3V-S4-04b: expected node limit error, got: {err}"
+        );
+    }
 }

@@ -2901,6 +2901,7 @@ impl<'a> TermExporter<'a> {
                 }
                 let mut cur = term;
                 let mut total_applied = applied;
+                let mut spine_args: Vec<&Term> = Vec::new();
                 while let Term::App { fun, arg } = cur {
                     self.charge_work(1)?;
                     if self.term_may_supply_promoted_type(arg) {
@@ -2914,8 +2915,21 @@ impl<'a> TermExporter<'a> {
                             );
                         }
                     }
+                    spine_args.push(arg);
                     total_applied += 1;
                     cur = fun;
+                }
+                // `R3V-S4-02`: partial application `(:Quot <PromotedType>)` with `applied = 1`
+                // (or saturated `(:Quot <PromotedType> r)` with `applied = 0`) retains the
+                // promoted Lean 4 universe of `<PromotedType>`!
+                if matches!(cur, Term::Global(GlobalKey::Builtin(BuiltinId::Quot)))
+                    && !spine_args.is_empty()
+                    && total_applied == 2
+                {
+                    return self.effective_lean_universe_of_type(
+                        spine_args[spine_args.len() - 1],
+                        depth + 1,
+                    );
                 }
                 self.effective_lean_universe_after_apps(cur, total_applied, depth + 1)
             }
@@ -5883,8 +5897,33 @@ fn emit_data_decl_lean(
         }
         let mut ret_parts = Vec::with_capacity(1 + c.ret_indices.len());
         ret_parts.push(app_head.clone());
-        for ridx in &c.ret_indices {
-            ret_parts.push(exp.emit_term(ridx, 0)?);
+        let mut idx_sb = MAX_SUBST_NODES;
+        for (j, ridx) in c.ret_indices.iter().enumerate() {
+            // `R3V-S4-01`: validate constructor `ret_indices` against instantiated index types
+            // for BOTH `Comp`/`Borrow`->`Prop` clashes AND promoted-universe clashes!
+            if let Some((_, ity)) = indices.get(j) {
+                let shifted_ity = ity.shift(c.fields.len() as isize, j);
+                let exp_ity = try_subst_params(&shifted_ity, &c.ret_indices[..j], &mut idx_sb)?;
+                if let Some(p_arity) = comp_borrow_codomain_arity(env, &exp_ity)
+                    && exp.term_emitted_prop_arity(ridx, 0)? == Some(p_arity)
+                {
+                    exp.pop_locals(c.fields.len());
+                    return Err(format!(
+                        "erased Borrow/Prop constructor return index clashes with Type-sorted index of '{name}' in Lean 4"
+                    ));
+                }
+                if let Err(e) = exp.check_no_promoted_universe_clash(&exp_ity, ridx, 0) {
+                    exp.pop_locals(c.fields.len());
+                    return Err(e);
+                }
+            }
+            match exp.emit_term(ridx, 0) {
+                Ok(s) => ret_parts.push(s),
+                Err(e) => {
+                    exp.pop_locals(c.fields.len());
+                    return Err(e);
+                }
+            }
         }
         exp.pop_locals(c.fields.len());
         let ret_ty_s = ret_parts.join(" ");
@@ -7977,5 +8016,71 @@ mod tests {
             "audit_r2h_3_native_idx_failclosed.lean",
             &exp_ni.lean_source,
         );
+    }
+
+    #[test]
+    fn audit_r3v_s4_01_02_ret_indices_and_partial_quot_universe() {
+        use glam_eval::std_eval_env;
+        use glam_obj::{CheckCache, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        // 1. `R3V-S4-01a` (promoted higher-universe clash in ctor `ret_indices`)
+        //  + `R3V-S4-01b` (`Comp`/`Borrow` -> `Prop` clash in ctor `ret_indices`)
+        //  + `R3V-S4-02`  (partially applied `(:Quot <PromotedType>)` losing promoted universe)
+        //  + negative controls (`GoodIdx` with `:U64` index and `q_u64 = (:Quot :U64)`).
+        let src = r#"(:tx
+          (:data NonUnif ((~A : (:Type 0)))
+            (Leaf ($x : ~A))
+            (Nest ($sub : (. (:sigma ($x : ~A) ~A)))))
+          (:data BadIdx () : ((~T : (:Type 0)))
+            (Mk : ((:Data ^NonUnif :U64))))
+          (:data BadPropIdx () : ((~T : (:Comp 0)))
+            (Mk : ((:pi (($u : (:& :U64))) (:Eq :U64 0 0)))))
+          (:data GoodIdx () : ((~n : :U64))
+            (MkGood : (42)))
+          (:introduce q_ctor :
+            (:pi ((~r : (:pi ((~a : (:Data NonUnif :U64)) (~b : (:Data NonUnif :U64))) :Prop)))
+              (:Type 0)) =
+            (:Quot (:Data NonUnif :U64)))
+          (:introduce q_u64 :
+            (:pi ((~r : (:pi ((~a : :U64) (~b : :U64)) :Prop))) (:Type 0)) =
+            (:Quot :U64))
+        )"#;
+        let doc = parse_tx_sexpr(src).expect("parse R3V-S4-01/02");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check R3V-S4-01/02");
+        let exp = export_resolved_object_to_lean(&rep.resolved, "audit_r3v_3/ret_idx_and_quot");
+
+        for bad in ["BadIdx", "BadPropIdx", "q_ctor"] {
+            assert!(
+                exp.skipped_slots.iter().any(|(k, _)| k == bad),
+                "R3V-S4-01/02: `{bad}` MUST fail closed into skipped_slots; skipped={:?}",
+                exp.skipped_slots
+            );
+            assert!(
+                !exp.lean_source
+                    .contains(&format!("inductive {}", slot_lean_name(bad)))
+                    && !exp
+                        .lean_source
+                        .contains(&format!("def {}", slot_lean_name(bad))),
+                "R3V-S4-01/02: skipped `{bad}` must not be emitted:\n{}",
+                exp.lean_source
+            );
+        }
+        assert!(
+            exp.lean_source
+                .contains(&format!("inductive {}", slot_lean_name("GoodIdx"))),
+            "R3V-S4-01 negative control: `GoodIdx` must still be emitted"
+        );
+        assert!(
+            exp.lean_source
+                .contains(&format!("def {}", slot_lean_name("q_u64"))),
+            "R3V-S4-02 negative control: `q_u64` must still be emitted"
+        );
+        maybe_dump_lean("audit_r3v_3_ret_idx_and_quot.lean", &exp.lean_source);
     }
 }

@@ -80,7 +80,7 @@ impl SymState {
     }
 
     pub fn load_stack(&self, addr: &SymExpr) -> SymExpr {
-        SymExpr::select(self.stack_mem.clone(), addr.simplify())
+        SymExpr::select_ref(&self.stack_mem, addr)
     }
 
     /// Instantiate symbolic parameters (e.g. `frame_sz := 16`) across the entire symbolic state.
