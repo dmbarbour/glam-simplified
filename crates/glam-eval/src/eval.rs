@@ -1080,11 +1080,13 @@ impl ObjectEvaluator {
                         task_live,
                     )?;
                     if let EnvSlot::Val { ref val, .. } = res {
-                        let (has_dir, work) = value_contains_dir_with_work(val);
+                        // `R1H-HC-07`: skip caching BOTH `Value::Dir` AND `Value::Lazy(ir: Some(..))`
+                        // in `unit.local_cache` so `CompiledIr` never pins itself in an `Arc` cycle!
+                        let (has_pinned, work) = value_contains_pinned_with_work(val, true);
                         if work >= 16 {
                             self.charge_steps(work / 16)?;
                         }
-                        if !has_dir {
+                        if !has_pinned {
                             unit.local_cache
                                 .write()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -1951,7 +1953,7 @@ impl ObjectEvaluator {
             {
                 cached
             } else {
-                let (d, work) = hash_ir_subgraph(unit, body)?;
+                let (d, work) = hash_ir_subgraph(unit, &self.object, body)?;
                 if work >= 16 {
                     self.charge_steps(work / 16)?;
                 }
@@ -2000,14 +2002,16 @@ impl ObjectEvaluator {
         self.force_builtin_arg(arg, depth, task_live)?.into_value()
     }
 
-    /// Invoke a second-class callable `sc` with concrete `EnvSlot` arguments.
-    fn invoke_sc_slots(
+    /// Apply concrete `EnvSlot` arguments to a second-class callable `sc`, returning the
+    /// resulting `EnvSlot` directly (preserving partial applications / curried closures for
+    /// `BuiltinId::QuotLift`, `R1H-HA-01` / `R1H-HB-03`).
+    fn apply_sc_to_slot(
         self: &Arc<Self>,
         sc: &EnvSlot,
         args: Vec<EnvSlot>,
         depth: usize,
         task_live: &mut usize,
-    ) -> Result<Value, EvalError> {
+    ) -> Result<EnvSlot, EvalError> {
         let mut cur_fun = sc.clone();
         let mut pending: VecDeque<EnvSlot> = args.into();
         while !pending.is_empty() {
@@ -2016,7 +2020,7 @@ impl ObjectEvaluator {
                     val: Value::Erased, ..
                 } => {
                     self.charge_steps(1)?;
-                    return Ok(Value::Erased);
+                    return Ok(EnvSlot::val(Value::Erased));
                 }
                 EnvSlot::Val { val, .. } => {
                     return Err(EvalError::TypeError(format!(
@@ -2032,7 +2036,10 @@ impl ObjectEvaluator {
                     };
                     while prev.len() < arity {
                         let Some(a) = pending.pop_front() else {
-                            return Err(EvalError::FirstClassFunctionEscaped);
+                            return Ok(EnvSlot::PartialBuiltin {
+                                builtin,
+                                args: prev,
+                            });
                         };
                         prev.push(BuiltinArg::Slot(a));
                     }
@@ -2056,7 +2063,12 @@ impl ObjectEvaluator {
                     let params = c_unit.arena.own_slice(params_range);
                     while applied.len() < params.len() {
                         let Some(a) = pending.pop_front() else {
-                            return Err(EvalError::FirstClassFunctionEscaped);
+                            return Ok(EnvSlot::Closure {
+                                unit: c_unit,
+                                node: c_node,
+                                env: c_env,
+                                applied,
+                            });
                         };
                         applied.push(a);
                     }
@@ -2090,7 +2102,19 @@ impl ObjectEvaluator {
                 }
             }
         }
-        cur_fun.into_value()
+        Ok(cur_fun)
+    }
+
+    /// Invoke a second-class callable `sc` with concrete `EnvSlot` arguments, expecting a value.
+    fn invoke_sc_slots(
+        self: &Arc<Self>,
+        sc: &EnvSlot,
+        args: Vec<EnvSlot>,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<Value, EvalError> {
+        self.apply_sc_to_slot(sc, args, depth, task_live)?
+            .into_value()
     }
 
     fn invoke_sc(
@@ -2519,8 +2543,7 @@ impl ObjectEvaluator {
                 let f_slot = self.force_builtin_arg(it.next().unwrap(), depth, task_live)?;
                 let _ = it.next().unwrap();
                 let q_slot = self.force_builtin_arg(it.next().unwrap(), depth, task_live)?;
-                let v = self.invoke_sc_slots(&f_slot, vec![q_slot], depth + 1, task_live)?;
-                return Ok(EnvSlot::val(v));
+                return self.apply_sc_to_slot(&f_slot, vec![q_slot], depth + 1, task_live);
             }
             b if is_erased_proof_builtin(b) => return Ok(EnvSlot::val(Value::Erased)),
             _ => return Err(EvalError::UnknownSlot(format!("{builtin:?}"))),
@@ -3768,7 +3791,13 @@ fn encode_proj_plan(arena: &IrArena, h: &mut CanonicalHasher, plan: &ProjPlan) {
     }
 }
 
-fn encode_join_plan(arena: &IrArena, h: &mut CanonicalHasher, plan: &JoinPlan) {
+fn encode_join_plan(
+    arena: &IrArena,
+    obj: &ResolvedObject,
+    cone_cache: &mut HashMap<SlotPath, Digest>,
+    h: &mut CanonicalHasher,
+    plan: &JoinPlan,
+) {
     match plan {
         JoinPlan::KeepInput => {
             h.write_u8(0);
@@ -3777,8 +3806,14 @@ fn encode_join_plan(arena: &IrArena, h: &mut CanonicalHasher, plan: &JoinPlan) {
             h.write_u8(1).write_usize(*bi);
         }
         JoinPlan::ConfluentFold { op_slot, branches } => {
+            let name = arena.string(*op_slot);
+            let sp = SlotPath::from_dotted(name);
+            let cone_h = *cone_cache
+                .entry(sp.clone())
+                .or_insert_with(|| glam_obj::eval_cone_hash(obj, &sp));
             h.write_u8(2)
-                .write_str(arena.string(*op_slot))
+                .write_str(name)
+                .write_digest(cone_h)
                 .write_usize(branches.len());
             for &b in branches {
                 h.write_usize(b);
@@ -3806,7 +3841,7 @@ fn encode_join_plan(arena: &IrArena, h: &mut CanonicalHasher, plan: &JoinPlan) {
                 .write_u32(*ctor_idx as u32)
                 .write_usize(fields.len());
             for f in fields {
-                encode_join_plan(arena, h, f);
+                encode_join_plan(arena, obj, cone_cache, h, f);
             }
         }
     }
@@ -3816,7 +3851,11 @@ fn encode_join_plan(arena: &IrArena, h: &mut CanonicalHasher, plan: &JoinPlan) {
 /// (`R1V-S3-01` complete encoding of `PrimOp`, `Match` arity, `ParState` `join`/`proj`/`free_outer_vars`;
 /// `R1V-S3-02` `O(|DAG|)` post-order memoization + cached `CompiledIr::static_hash` + work count).
 #[inline(never)]
-fn hash_ir_subgraph(unit: &CompiledIr, root: IrId) -> Result<(Digest, usize), EvalError> {
+fn hash_ir_subgraph(
+    unit: &CompiledIr,
+    obj: &ResolvedObject,
+    root: IrId,
+) -> Result<(Digest, usize), EvalError> {
     let arena = &unit.arena;
     let encode_own = |h: &mut CanonicalHasher, o: IrOwn| {
         h.write_u8(match o {
@@ -3827,6 +3866,12 @@ fn hash_ir_subgraph(unit: &CompiledIr, root: IrId) -> Result<(Digest, usize), Ev
         });
     };
     let mut memo: HashMap<IrId, Digest> = HashMap::new();
+    let mut cone_cache: HashMap<SlotPath, Digest> = HashMap::new();
+    let slot_cone = |name: &str, cc: &mut HashMap<SlotPath, Digest>| -> Digest {
+        let sp = SlotPath::from_dotted(name);
+        *cc.entry(sp.clone())
+            .or_insert_with(|| glam_obj::eval_cone_hash(obj, &sp))
+    };
     let mut stack: Vec<(IrId, bool)> = vec![(root, false)];
     let mut work = 0usize;
     while let Some((id, ready)) = stack.pop() {
@@ -3959,10 +4004,23 @@ fn hash_ir_subgraph(unit: &CompiledIr, root: IrId) -> Result<(Digest, usize), Ev
                 h.write_u8(3).write_digest(sd);
             }
             IrNode::Slot(sid) => {
-                h.write_u8(4).write_str(arena.string(sid));
+                let name = arena.string(sid);
+                let cone_h = slot_cone(name, &mut cone_cache);
+                h.write_u8(4).write_str(name).write_digest(cone_h);
+                // Bind synthetic `local_slots` overrides absent from `obj.slots` (`R1H-HC-02`).
+                if !obj.slots.contains_key(&SlotPath::from_dotted(name))
+                    && let Some(&lid) = unit.local_slots.get(name.as_ref())
+                {
+                    h.write_u8(1).write_u32(lid.0);
+                }
             }
             IrNode::Layer { slot, layer } => {
-                h.write_u8(5).write_str(arena.string(slot)).write_u32(layer);
+                let name = arena.string(slot);
+                let cone_h = slot_cone(name, &mut cone_cache);
+                h.write_u8(5)
+                    .write_str(name)
+                    .write_u32(layer)
+                    .write_digest(cone_h);
             }
             IrNode::Builtin(b) => {
                 h.write_u8(6);
@@ -4112,9 +4170,11 @@ fn hash_ir_subgraph(unit: &CompiledIr, root: IrId) -> Result<(Digest, usize), Ev
                 }
                 h.write_usize(p.empty_slots.len());
                 for &es in &p.empty_slots {
-                    h.write_str(arena.string(es));
+                    let ename = arena.string(es);
+                    let econe = slot_cone(ename, &mut cone_cache);
+                    h.write_str(ename).write_digest(econe);
                 }
-                encode_join_plan(arena, &mut h, &p.join);
+                encode_join_plan(arena, obj, &mut cone_cache, &mut h, &p.join);
                 h.write_usize(p.branches.len());
                 for br in &p.branches {
                     h.write_u8(match br.ret_shape {
@@ -4136,9 +4196,14 @@ fn hash_ir_subgraph(unit: &CompiledIr, root: IrId) -> Result<(Digest, usize), Ev
     Ok((memo[&root], work))
 }
 
-/// Iteratively check if `val` transitively holds a `Value::Dir`, memoizing `Arc`-shared DAG nodes
-/// and returning `(has_dir, scanned_nodes)` for step metering (`R2-S3-07`, `R3-S3-05`, `R6-S3-04`).
 fn value_contains_dir_with_work(val: &Value) -> (bool, usize) {
+    value_contains_pinned_with_work(val, false)
+}
+
+/// Iteratively check if `val` transitively holds a `Value::Dir` (or, when `include_lazy_ir`,
+/// a `Value::Lazy` carrying a `CompiledIr` `Arc`, `R1H-HC-07`), memoizing `Arc`-shared DAG nodes
+/// and returning `(found, scanned_nodes)` for step metering (`R2-S3-07`, `R3-S3-05`, `R6-S3-04`).
+fn value_contains_pinned_with_work(val: &Value, include_lazy_ir: bool) -> (bool, usize) {
     let mut visited: HashSet<(u8, usize)> = HashSet::new();
     let mut stack: Vec<&Value> = vec![val];
     let mut scanned = 0usize;
@@ -4169,6 +4234,9 @@ fn value_contains_dir_with_work(val: &Value) -> (bool, usize) {
                 }
             }
             Value::Lazy(lh) => {
+                if include_lazy_ir && lh.ir.is_some() {
+                    return (true, scanned);
+                }
                 if visited.insert((10, Arc::as_ptr(lh) as usize)) {
                     for v in &lh.env_data {
                         stack.push(v);

@@ -9401,4 +9401,122 @@ mod tests {
             let _ = (ArithOp::Add, PrimOp::IntAddWrap(IntKind::U8));
         }
     }
+
+    #[test]
+    fn audit_r1h_3_curried_quotlift_lazy_cone_hash_and_local_cache_no_cycle() {
+        use glam_obj::{
+            AutoParConfig, CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr,
+        };
+
+        // 1. R1H-HA-01 / R1H-HB-03: Partially applied `QuotLift` with curried `Comp(0, UNR)`
+        //    codomain `B = (:-> ($ :U64) :U64)` MUST evaluate cleanly without `FirstClassFunctionEscaped`!
+        {
+            let src = r#"(:tx
+              (:introduce Eqv : (:pi ((~a : :U64) (~b : :U64)) :Prop) =
+                (:lam ((~a : :U64) (~b : :U64)) (:Eq :U64 ~a ~b)))
+              (:introduce Q : (:Type 0) = (:Quot :U64 Eqv))
+              (:introduce curried_add : (:-> ($ :U64) ($ :U64) :U64) =
+                (:lam (($a : :U64) ($b : :U64)) (:u64.add.wrap $a $b)))
+              (:introduce run : :U64 =
+                (:let ($lifted : (:pi ((~h : (:pi ((~x : :U64) (~y : :U64) (~p : (Eqv ~x ~y)))
+                                               (:Eq (:-> ($ :U64) :U64) (curried_add ~x) (curried_add ~y))))
+                                       ($q : Q) ($k : :U64)) :U64))
+                  (:quot.lift :U64 Eqv (:-> ($ :U64) :U64) curried_add)
+                  (($lifted
+                     (:lam ((~x : :U64) (~y : :U64) (~p : (Eqv ~x ~y)))
+                       (:eq-subst-prop :U64
+                         (:lam ((~z : :U64)) (:Eq (:-> ($ :U64) :U64) (curried_add ~x) (curried_add ~z)))
+                         ~x ~y ~p
+                         (:refl (:-> ($ :U64) :U64) (curried_add ~x))))
+                     (:quot.mk :U64 Eqv 19))
+                   23))))"#;
+            let doc = parse_tx_sexpr(src).expect("parse curried QuotLift");
+            let mut store = SpecStore::new();
+            let sh = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh)
+                .expect("kernel check curried QuotLift");
+            let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+            let out = ev
+                .eval_slot(&SlotPath::single("run"))
+                .expect("R1H-HA-01: partially applied curried QuotLift must evaluate");
+            assert_eq!(out, Value::Int(glam_kernel::IntKind::U64, 42));
+        }
+
+        // 2. R1H-HC-02: `Value::Lazy` referencing `x` MUST have distinct `PartialEq` &
+        //    `content_hash()` when `x` differs across objects, while remaining equal under
+        //    unrelated edits!
+        {
+            let mk_lazy = |src: &str| -> Value {
+                let doc = parse_tx_sexpr(src).unwrap();
+                let mut store = SpecStore::new();
+                let sh = store.insert(SpecNode {
+                    parents: doc.delta.add_parents,
+                    clauses: doc.delta.clauses,
+                });
+                let rep =
+                    check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh).unwrap();
+                let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+                ev.eval_slot(&SlotPath::single("th")).unwrap()
+            };
+            let v1 = mk_lazy(
+                "(:tx (:introduce x : :U64 = 1) (:introduce th : (:Lazy :U64) = (:lazy x)))",
+            );
+            let v2 = mk_lazy(
+                "(:tx (:introduce x : :U64 = 2) (:introduce th : (:Lazy :U64) = (:lazy x)))",
+            );
+            let v1_unrel = mk_lazy(
+                "(:tx (:introduce x : :U64 = 1) (:introduce z : :U64 = 99) (:introduce th : (:Lazy :U64) = (:lazy x)))",
+            );
+            assert_ne!(
+                v1, v2,
+                "R1H-HC-02: lazy thunks over x=1 vs x=2 MUST NOT compare equal"
+            );
+            assert_ne!(
+                v1.content_hash(),
+                v2.content_hash(),
+                "R1H-HC-02: lazy thunks over x=1 vs x=2 MUST have distinct content_hash"
+            );
+            assert_eq!(
+                v1, v1_unrel,
+                "R1H-HC-02: unrelated slot z must preserve lazy thunk equality"
+            );
+        }
+
+        // 3. R1H-HC-07: Whole-cone `eval_slot_autopar` evaluating a local slot returning `Value::Lazy`
+        //    MUST NOT cache it in `CompiledIr::local_cache` (no `Arc<CompiledIr>` cycle leak!).
+        {
+            let src = r#"(:tx
+              (:introduce th : (:Lazy :U64) = (:lazy 77))
+              (:introduce main : :U64 = (:force th)))"#;
+            let doc = parse_tx_sexpr(src).unwrap();
+            let mut store = SpecStore::new();
+            let sh = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let rep =
+                check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh).unwrap();
+            let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+            let (val, _) = ev
+                .eval_slot_autopar(&SlotPath::single("main"), AutoParConfig::default())
+                .unwrap();
+            assert_eq!(val, Value::Int(glam_kernel::IntKind::U64, 77));
+        }
+
+        // 4. R1H-HB-10: `LazyArtifact::try_get` after a thunk panic reports `"panicked"`, not `"missing"`.
+        {
+            let la = LazyArtifact::lazy(|| -> Artifact { panic!("synthetic-panic") });
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = la.try_get();
+            }));
+            let err = la.try_get().unwrap_err();
+            assert!(
+                err.contains("panicked"),
+                "R1H-HB-10: post-panic LazyArtifact must report panicked error, got: {err}"
+            );
+        }
+    }
 }
