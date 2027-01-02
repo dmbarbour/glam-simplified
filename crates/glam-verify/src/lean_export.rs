@@ -21,8 +21,9 @@ use glam_hash::{CanonicalHasher, Digest, GoalHash};
 #[cfg(test)]
 use glam_kernel::IntKind;
 use glam_kernel::{
-    BuiltinId, CtorDecl, DEFAULT_WHNF_FUEL, Env, GlobalKey, MAX_SUBST_NODES, PrimOp, Sort, Term,
-    Usage, WrapArithOp, infer_with_locals, is_copyable_type_with_locals, whnf,
+    BuiltinId, CtorDecl, DEFAULT_WHNF_FUEL, Env, GlobalKey, KernelSortTable, MAX_SUBST_NODES,
+    PrimOp, Sort, Term, Usage, WrapArithOp, check_with_sorts, infer_with_locals, infer_with_sorts,
+    is_copyable_type_with_locals, whnf,
 };
 use glam_obj::abelian::proof_builtin_decl;
 use glam_obj::infer::{
@@ -1155,6 +1156,8 @@ struct TermExporter<'a> {
     prop_valued_app_memo: HashMap<Digest, bool>,
     /// Inductives promoted to a higher Lean universe `u_lean > d.level` (`R15-S4-01`).
     promoted_levels: &'a BTreeMap<String, u32>,
+    /// Optional authoritative per-subterm `KernelSortTable` from `check_with_sorts`/`infer_with_sorts` (`ErasedIr` Phase I1).
+    sorts: Option<&'a KernelSortTable>,
     locals: Vec<(Usage, Term)>,
     local_prop_arity: Vec<Option<usize>>,
     /// Shared per-slot analysis + emission step budget preventing exponential DAG blowups (`R16-HC-03`).
@@ -1305,10 +1308,17 @@ impl<'a> TermExporter<'a> {
             after_apps_active: BTreeSet::new(),
             prop_valued_app_memo: HashMap::new(),
             promoted_levels,
+            sorts: None,
             locals: Vec::new(),
             local_prop_arity: Vec::new(),
             work_budget: MAX_SLOT_EXPORT_WORK,
         }
+    }
+
+    #[inline]
+    fn with_sorts(mut self, sorts: Option<&'a KernelSortTable>) -> Self {
+        self.sorts = sorts;
+        self
     }
 
     #[inline]
@@ -1483,6 +1493,9 @@ impl<'a> TermExporter<'a> {
     }
 
     fn is_prop_type(&self, ty: &Term) -> bool {
+        if let Some(info) = self.sorts.and_then(|s| s.get(ty)) {
+            return info.is_type && info.sort.is_prop();
+        }
         let Ok(sort_ty) = infer_with_locals(self.env, &self.locals, ty) else {
             return false;
         };
@@ -1497,6 +1510,12 @@ impl<'a> TermExporter<'a> {
     /// (`R18-HC-02`, `R19-S4-01`, `R20-HC-03`).
     fn term_may_supply_promoted_type(&self, term: &Term) -> bool {
         if self.promoted_levels.is_empty() {
+            return false;
+        }
+        if let Some(info) = self.sorts.and_then(|s| s.get(term))
+            && !info.is_type
+            && matches!(info.sort, Sort::Prop | Sort::Val(0, _))
+        {
             return false;
         }
         // Any first-order level-0 value or `Prop` proof (`ity` is not a `Sort`, and `ity`'s own
@@ -4701,6 +4720,9 @@ pub fn export_resolved_object_to_lean(
                 }
             }
             ResolvedSlot::Abstract { contract, .. } => {
+                let contract_sorts = infer_with_sorts(&env, &[], contract, Usage::Zero)
+                    .ok()
+                    .map(|(_, s)| s);
                 let mut exp = TermExporter::new(
                     &env,
                     Some(obj),
@@ -4711,7 +4733,8 @@ pub fn export_resolved_object_to_lean(
                     &slot_lean_prop_arity,
                     &slot_effective_universe,
                     &promoted_levels,
-                );
+                )
+                .with_sorts(contract_sorts.as_ref());
                 match exp.emit_term(contract, 0) {
                     Ok(ty_s) => {
                         let _ = writeln!(
@@ -4743,6 +4766,18 @@ pub fn export_resolved_object_to_lean(
                     skipped.insert(name.clone(), "missing elaborated term".into());
                     continue;
                 };
+                // Record authoritative per-subterm sorts once via `glam-kernel` (`ErasedIr` Phase I1)
+                // so `TermExporter` resolves sorts/Prop in `O(1)` without redundant re-inference.
+                let mut merged_sorts = check_with_sorts(&env, elab, contract).ok();
+                if let Ok((_, cs)) = infer_with_sorts(&env, &[], contract, Usage::Zero) {
+                    match &mut merged_sorts {
+                        Some(ms) => {
+                            ms.nodes.extend(cs.nodes);
+                            ms.match_data.extend(cs.match_data);
+                        }
+                        None => merged_sorts = Some(cs),
+                    }
+                }
                 let mut exp = TermExporter::new(
                     &env,
                     Some(obj),
@@ -4753,7 +4788,8 @@ pub fn export_resolved_object_to_lean(
                     &slot_lean_prop_arity,
                     &slot_effective_universe,
                     &promoted_levels,
-                );
+                )
+                .with_sorts(merged_sorts.as_ref());
                 let (ty_res, rewritten_prop_arity) = match exp
                     .rewrite_lean_prop_type_for_val(contract, elab, 0)
                 {

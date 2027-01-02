@@ -14,9 +14,11 @@ pub mod usage;
 
 pub use check::{
     CtorDecl, DEFAULT_WHNF_FUEL, Decl, Env, InductiveDecl, InductiveSpec, KernelError,
-    MAX_SUBST_NODES, MAX_WHNF_CONCAT_BYTES, check, def_eq_with_locals, infer_closed,
-    infer_with_locals, is_copyable_type, is_copyable_type_with_locals, is_flat_type,
-    type_resource_mode, whnf,
+    KernelSortTable, MAX_SUBST_NODES, MAX_WHNF_CONCAT_BYTES, NODE_FLAG_ARG_LINEAR,
+    NODE_FLAG_ARG_ZERO, NODE_FLAG_BORROW_OBS_LIN, NODE_FLAG_BORROW_TGT_LIN, NODE_FLAG_BORROWED,
+    NODE_FLAG_LP_FST_ZERO, NODE_FLAG_LP_SND_PROP, NODE_FLAG_MATCH_PROP, NodeSortInfo, check,
+    check_with_sorts, def_eq_with_locals, infer_closed, infer_with_locals, infer_with_sorts,
+    is_copyable_type, is_copyable_type_with_locals, is_flat_type, type_resource_mode, whnf,
 };
 pub use prim::{
     ArithOp, IntKind, PrimOp, PrimOpTag, WrapArithOp, eval_add_carry, eval_arith_checked,
@@ -9745,5 +9747,86 @@ mod tests {
         m0.encode(&mut e0);
         m2.encode(&mut e2);
         assert_ne!(e0.finish(), e2.finish());
+    }
+
+    #[test]
+    fn phase_i1_kernel_sort_table_recording() {
+        let mut env = Env::new();
+        env.register_indexed_inductive(InductiveSpec::new(
+            "BoxU",
+            vec![],
+            vec![CtorDecl::new("Mk", vec![(Usage::Many, Term::u64_ty())])],
+            ResourceMode::UNRESTRICTED,
+        ))
+        .unwrap();
+        env.register_indexed_inductive(
+            InductiveSpec::new(
+                "PWrap",
+                vec![],
+                vec![CtorDecl::new("PMk", vec![])],
+                ResourceMode::UNRESTRICTED,
+            )
+            .with_prop(true),
+        )
+        .unwrap();
+
+        // Polymorphic app `((\0 A : Type 0. \w x : A. x) U64 42)` + Prop-snd Sigma + Match!
+        let poly_lam = Term::lam(
+            Usage::Zero,
+            Term::type_u(0),
+            Term::lam(Usage::Many, Term::Var(0), Term::Var(0)),
+        );
+        let app_zero = Term::app(poly_lam, Term::u64_ty());
+        let app_val = Term::app(app_zero, Term::u64_val(42));
+        let prop_sig = Term::sigma(
+            Usage::Many,
+            Term::u64_ty(),
+            Term::eq(Term::u64_ty(), Term::Var(0), Term::Var(0)),
+        );
+        let pair_t = Term::pair(
+            Usage::Many,
+            app_val,
+            Term::refl(Term::u64_ty(), Term::u64_val(42)),
+            prop_sig,
+        );
+        let match_prop = Term::Match {
+            scrutinee: Box::new(Term::Ctor {
+                data_name: "PWrap".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![],
+            }),
+            motive_arity: 0,
+            ret_ty: Box::new(Term::u64_ty()),
+            arms: vec![MatchArm {
+                ctor_idx: 0,
+                field_count: 0,
+                body: Term::Var(1),
+            }],
+        };
+        let root = Term::let_pair(pair_t, match_prop);
+        let sorts = check_with_sorts(&env, &root, &Term::u64_ty()).expect("check_with_sorts");
+
+        let root_info = sorts.get(&root).expect("root recorded");
+        assert_eq!(root_info.sort, Sort::TYPE0);
+        assert!(!root_info.erased_value);
+        assert_ne!(root_info.flags & NODE_FLAG_LP_SND_PROP, 0);
+        assert_eq!(root_info.flags & NODE_FLAG_LP_FST_ZERO, 0);
+
+        if let Term::LetPair { pair, body } = &root {
+            assert_eq!(sorts.match_data_name(body), Some("PWrap"));
+            let m_info = sorts.get(body).expect("match recorded");
+            assert_ne!(m_info.flags & NODE_FLAG_MATCH_PROP, 0);
+            if let Term::Pair { fst, snd, .. } = pair.as_ref() {
+                assert!(sorts.get(snd).expect("refl recorded").erased_value);
+                assert_eq!(sorts.get(snd).unwrap().sort, Sort::Prop);
+                let f_info = sorts.get(fst).expect("app_val recorded");
+                assert_eq!(f_info.flags & NODE_FLAG_ARG_ZERO, 0);
+                if let Term::App { fun, .. } = fst.as_ref() {
+                    let z_info = sorts.get(fun).expect("app_zero recorded");
+                    assert_ne!(z_info.flags & NODE_FLAG_ARG_ZERO, 0);
+                }
+            }
+        }
     }
 }

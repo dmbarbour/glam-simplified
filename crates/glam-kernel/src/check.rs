@@ -743,6 +743,30 @@ pub fn check(env: &Env, term: &Term, expected_ty: &Term) -> Result<(), KernelErr
     expect_sub(env, &mut ctx, &inferred, expected_ty)
 }
 
+/// Check `term : expected_ty` and return authoritative per-subterm `KernelSortTable` (ephemeral).
+pub fn check_with_sorts(
+    env: &Env,
+    term: &Term,
+    expected_ty: &Term,
+) -> Result<KernelSortTable, KernelError> {
+    let mut rec = SortRecorderGuard::enter();
+    check(env, term, expected_ty)?;
+    Ok(rec.take())
+}
+
+/// Infer `term` under `locals` at `mode` and return `(ty, KernelSortTable)`.
+pub fn infer_with_sorts(
+    env: &Env,
+    locals: &[(Usage, Term)],
+    term: &Term,
+    mode: Usage,
+) -> Result<(Term, KernelSortTable), KernelError> {
+    let mut rec = SortRecorderGuard::enter();
+    let _guard = DepthGuard::enter()?;
+    let (ty, _) = infer(env, &mut locals_ctx(locals), term, mode)?;
+    Ok((ty, rec.take()))
+}
+
 pub fn infer_closed(env: &Env, term: &Term) -> Result<Term, KernelError> {
     Ok(infer(env, &mut Vec::new(), term, Usage::One)?.0)
 }
@@ -2009,9 +2033,180 @@ impl<'a> RecGuard<'a> {
     }
 }
 
+/// Per-node flags in `NodeSortInfo.flags` for zero-re-inference `ErasedIr` lowering.
+pub const NODE_FLAG_ARG_ZERO: u8 = 1 << 0;
+pub const NODE_FLAG_ARG_LINEAR: u8 = 1 << 1;
+pub const NODE_FLAG_LP_FST_ZERO: u8 = 1 << 2;
+pub const NODE_FLAG_LP_SND_PROP: u8 = 1 << 3;
+pub const NODE_FLAG_MATCH_PROP: u8 = 1 << 4;
+pub const NODE_FLAG_BORROWED: u8 = 1 << 5;
+pub const NODE_FLAG_BORROW_TGT_LIN: u8 = 1 << 6;
+pub const NODE_FLAG_BORROW_OBS_LIN: u8 = 1 << 7;
+
+/// Authoritative kernel-computed metadata for one checked AST subterm (`&Term` pointer identity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeSortInfo {
+    pub sort: Sort,
+    pub is_type: bool,
+    pub erased_value: bool,
+    pub mode: Usage,
+    pub flags: u8,
+}
+
+/// Ephemeral pointer-keyed side-table produced by `check_with_sorts` / `infer_with_sorts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KernelSortTable {
+    pub nodes: BTreeMap<usize, NodeSortInfo>,
+    pub match_data: BTreeMap<usize, String>,
+}
+
+impl KernelSortTable {
+    #[inline]
+    pub fn get(&self, term: &Term) -> Option<&NodeSortInfo> {
+        self.nodes.get(&(std::ptr::from_ref(term) as usize))
+    }
+    #[inline]
+    pub fn match_data_name(&self, term: &Term) -> Option<&str> {
+        self.match_data
+            .get(&(std::ptr::from_ref(term) as usize))
+            .map(String::as_str)
+    }
+}
+
 thread_local! {
     static INFER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INFER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SORT_TABLE_TLS: std::cell::RefCell<Option<KernelSortTable>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+struct SortRecorderGuard(Option<KernelSortTable>);
+impl SortRecorderGuard {
+    fn enter() -> Self {
+        Self(SORT_TABLE_TLS.with(|m| m.borrow_mut().replace(KernelSortTable::default())))
+    }
+    fn take(&mut self) -> KernelSortTable {
+        SORT_TABLE_TLS.with(|m| m.borrow_mut().take().unwrap_or_default())
+    }
+}
+impl Drop for SortRecorderGuard {
+    fn drop(&mut self) {
+        SORT_TABLE_TLS.with(|m| *m.borrow_mut() = self.0.take());
+    }
+}
+
+#[inline]
+fn fbit(cond: bool, bit: u8) -> u8 {
+    if cond { bit } else { 0 }
+}
+
+impl NodeSortInfo {
+    const EMPTY: Self = Self {
+        sort: Sort::TYPE0,
+        is_type: false,
+        erased_value: false,
+        mode: Usage::Zero,
+        flags: 0,
+    };
+}
+
+fn add_flags_to(tbl: &mut KernelSortTable, key: usize, flags: u8) {
+    if flags != 0 {
+        tbl.nodes
+            .entry(key)
+            .and_modify(|e| e.flags |= flags)
+            .or_insert(NodeSortInfo {
+                flags,
+                ..NodeSortInfo::EMPTY
+            });
+    }
+}
+
+fn record_flags(term: &Term, flags: u8) {
+    if flags == 0 {
+        return;
+    }
+    SORT_TABLE_TLS.with(|m| {
+        if let Some(tbl) = m.borrow_mut().as_mut() {
+            add_flags_to(tbl, std::ptr::from_ref(term) as usize, flags);
+        }
+    });
+}
+
+#[inline]
+fn record_arg_flags(term: &Term, zero: bool, lin: bool, sort: Sort) {
+    let is_lin = !sort.is_borrow() && (lin || sort.mode().is_substructural());
+    record_flags(
+        term,
+        fbit(zero, NODE_FLAG_ARG_ZERO) | fbit(is_lin, NODE_FLAG_ARG_LINEAR),
+    );
+}
+
+fn record_match(term: &Term, data_name: &str, is_prop: bool, is_borrowed: bool) {
+    SORT_TABLE_TLS.with(|m| {
+        if let Some(tbl) = m.borrow_mut().as_mut() {
+            let key = std::ptr::from_ref(term) as usize;
+            add_flags_to(
+                tbl,
+                key,
+                fbit(is_prop, NODE_FLAG_MATCH_PROP) | fbit(is_borrowed, NODE_FLAG_BORROWED),
+            );
+            tbl.match_data.insert(key, data_name.to_string());
+        }
+    });
+}
+
+fn type_has_sort_codomain(env: &Env, ty: &Term, depth: usize) -> bool {
+    depth > 0
+        && match whnf(env, ty, DEFAULT_FUEL) {
+            Ok(Term::Sort(_)) => true,
+            Ok(Term::Pi { ref body_ty, .. }) => type_has_sort_codomain(env, body_ty, depth - 1),
+            Ok(Term::BorrowTy(ref i)) => type_has_sort_codomain(env, i, depth - 1),
+            _ => false,
+        }
+}
+
+fn classify_and_record_node(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    term: &Term,
+    ty: &Term,
+    mode: Usage,
+) {
+    let Some(mut tbl) = SORT_TABLE_TLS.with(|m| m.borrow_mut().take()) else {
+        return;
+    };
+    let info = match whnf(env, ty, DEFAULT_FUEL) {
+        Ok(Term::Sort(sort)) => NodeSortInfo {
+            sort,
+            is_type: true,
+            erased_value: true,
+            mode,
+            flags: 0,
+        },
+        _ => {
+            let sort = ensure_sort(env, ctx, ty).unwrap_or(Sort::TYPE0);
+            let erased_value = sort.is_prop() || type_has_sort_codomain(env, ty, 32);
+            NodeSortInfo {
+                sort,
+                is_type: false,
+                erased_value,
+                mode,
+                flags: 0,
+            }
+        }
+    };
+    tbl.nodes
+        .entry(std::ptr::from_ref(term) as usize)
+        .and_modify(|e| {
+            *e = NodeSortInfo {
+                flags: e.flags,
+                ..info
+            }
+        })
+        .or_insert(info);
+    SORT_TABLE_TLS.with(|m| *m.borrow_mut() = Some(tbl));
 }
 
 fn charge_infer_steps(delta: usize) -> Result<(), KernelError> {
@@ -2056,6 +2251,17 @@ impl Drop for DepthGuard {
 /// Core bidirectional/synthesis QTT judgment with stratified sorts:
 /// `Γ ⊢ term : ty` consuming `UsageVec` when evaluated at ambient usage `mode`.
 fn infer(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    term: &Term,
+    mode: Usage,
+) -> Result<(Term, UsageVec), KernelError> {
+    let res = infer_dispatch(env, ctx, term, mode)?;
+    classify_and_record_node(env, ctx, term, &res.0, mode);
+    Ok(res)
+}
+
+fn infer_dispatch(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
     term: &Term,
@@ -2165,6 +2371,7 @@ fn infer(
                 )?;
             }
             ensure_pi_prop_mult(n, *mult, cap_mode, s1, s2)?;
+            record_arg_flags(term, *mult == Usage::Zero, *mult == Usage::One, s1);
             let fn_ty = Term::pi_mode(*mult, cap_mode, (**param_ty).clone(), body_ty);
             Ok((fn_ty, body_u))
         }
@@ -2191,6 +2398,7 @@ fn infer(
                 ensure_pi_prop_mult(n, *mult, *fn_mode, s_param, s_body)?;
             }
             let arg_u = check_expr_cbv(env, ctx, arg, param_ty, mode, *mult, "App.Prop")?;
+            record_arg_flags(term, *mult == Usage::Zero, *mult == Usage::One, s_param);
             Ok((subst_top_bounded(body_ty, arg)?, fun_u.add(&arg_u)))
         }
 
@@ -2296,7 +2504,7 @@ fn infer_let_chain(
     mode: Usage,
 ) -> Result<(Term, UsageVec), KernelError> {
     let base_n = ctx.len();
-    let mut frames: Vec<(usize, Usage, &Term)> = Vec::new();
+    let mut frames: Vec<(usize, Usage, &Term, &Term)> = Vec::new();
     let mut acc_u = UsageVec::zeros(base_n);
     let mut cur = term;
     let res = (|| -> Result<(Term, UsageVec), KernelError> {
@@ -2312,10 +2520,11 @@ fn infer_let_chain(
             ensure_binding_mult(*mult, ty, s)?;
             let bind_mode = mode * *mult;
             let val_u = check_expr_cbv(env, ctx, val, ty, mode, *mult, "Let.Prop")?;
+            record_arg_flags(cur, *mult == Usage::Zero, bind_mode == Usage::One, s);
             for (a, v) in acc_u.0.iter_mut().zip(val_u.0.iter()) {
                 *a = *a + *v;
             }
-            frames.push((ctx.len(), bind_mode, val));
+            frames.push((ctx.len(), bind_mode, val, cur));
             acc_u.0.push(Usage::Zero);
             ctx.push(LocalEntry {
                 mult: bind_mode,
@@ -2328,7 +2537,7 @@ fn infer_let_chain(
             *a = *a + *b;
         }
         let mut body_ty_closed = is_base_closed(&body_ty);
-        while let Some((n_idx, bind_mode, val)) = frames.pop() {
+        while let Some((n_idx, bind_mode, val, let_node)) = frames.pop() {
             ctx.pop();
             check_mult(n_idx, bind_mode, acc_u.pop_last())?;
             if !body_ty_closed {
@@ -2336,6 +2545,7 @@ fn infer_let_chain(
                 body_ty = next_ty;
                 body_ty_closed = closed || is_base_closed(&body_ty);
             }
+            classify_and_record_node(env, ctx, let_node, &body_ty, mode);
         }
         Ok((body_ty, acc_u))
     })();
@@ -2377,6 +2587,11 @@ fn infer_complex(
             ensure_first_order(s2, "Pair.snd", &exp_snd)?;
             let sm = sigma_snd_usage(env, ctx, Usage::One, *fst_mult, &exp_snd, s2)?;
             let u2 = check_expr_cbv(env, ctx, snd, &exp_snd, mode, sm, "Pair.snd")?;
+            record_flags(
+                term,
+                fbit(*fst_mult == Usage::Zero, NODE_FLAG_LP_FST_ZERO)
+                    | fbit(s2.is_prop(), NODE_FLAG_LP_SND_PROP),
+            );
             Ok(((**sigma_ty).clone(), u1.add(&u2)))
         }
 
@@ -2388,12 +2603,13 @@ fn infer_complex(
             let s1 = ensure_sort(env, ctx, &fst_ty)?;
             ensure_binding_mult(fst_mult, &fst_ty, s1)?;
             let fst_use = mode * fst_mult;
-            let (body_ty, mut body_u, snd_use) = with_local(ctx, fst_use, *fst_ty, |ctx| {
-                let s2 = ensure_sort(env, ctx, &snd_ty)?;
-                let su = sigma_snd_usage(env, ctx, mode, fst_mult, &snd_ty, s2)?;
-                with_local(ctx, su, *snd_ty, |ctx| infer(env, ctx, body, mode))
-                    .map(|(bt, bu)| (bt, bu, su))
-            })?;
+            let (body_ty, mut body_u, snd_use, snd_is_prop) =
+                with_local(ctx, fst_use, *fst_ty, |ctx| {
+                    let s2 = ensure_sort(env, ctx, &snd_ty)?;
+                    let su = sigma_snd_usage(env, ctx, mode, fst_mult, &snd_ty, s2)?;
+                    with_local(ctx, su, *snd_ty, |ctx| infer(env, ctx, body, mode))
+                        .map(|(bt, bu)| (bt, bu, su, s2.is_prop()))
+                })?;
             check_mult(n + 1, snd_use, body_u.pop_last())?;
             check_mult(n, fst_use, body_u.pop_last())?;
             let res_ty = pop_type(&body_ty, 2)?;
@@ -2404,6 +2620,16 @@ fn infer_complex(
                     found: Box::new(res_ty),
                 });
             }
+            record_flags(
+                term,
+                fbit(fst_mult == Usage::Zero, NODE_FLAG_LP_FST_ZERO)
+                    | fbit(snd_is_prop, NODE_FLAG_LP_SND_PROP)
+                    | fbit(
+                        !s1.is_borrow() && (fst_use == Usage::One || s1.mode().is_substructural()),
+                        NODE_FLAG_ARG_LINEAR,
+                    )
+                    | fbit(snd_use == Usage::One, NODE_FLAG_BORROW_OBS_LIN),
+            );
             Ok((res_ty, pair_u.add(&body_u)))
         }
 
@@ -2719,6 +2945,7 @@ fn infer_data_and_effects(
                         .collect(),
                 ),
             };
+            record_match(term, data_name, decl.is_prop, is_borrowed);
             Ok((result_ty, scrut_u.add(&arms_u)))
         }
 
@@ -2732,19 +2959,19 @@ fn infer_data_and_effects(
             let q = index_params.len();
             let fn_ty = build_rec_fn_ty(index_params, *mult, arg_ty, ret_ty);
             let fn_s = ensure_sort(env, ctx, &fn_ty)?;
-            let rec_ind_name = with_ctx_rollback(ctx, |ctx| {
+            let (rec_ind_name, arg_s) = with_ctx_rollback(ctx, |ctx| {
                 for (im, ity) in index_params {
                     ctx.push(LocalEntry {
                         mult: *im,
                         ty: ity.clone(),
                     });
                 }
-                let _ = ensure_sort(env, ctx, arg_ty)?;
+                let a_s = ensure_sort(env, ctx, arg_ty)?;
                 let arg_whnf = whnf(env, arg_ty, DEFAULT_FUEL)?;
                 let Term::DataTy { ref name, .. } = arg_whnf else {
                     return Err(KernelError::ExpectedInductive(Box::new(arg_whnf)));
                 };
-                Ok(name.clone())
+                Ok((name.clone(), a_s))
             })?;
             let body_u = with_rec_locals(ctx, index_params, *mult, mode, arg_ty, ret_ty, |ctx| {
                 let (body_ty, mut body_u) = infer(env, ctx, body, mode)?;
@@ -2770,6 +2997,7 @@ fn infer_data_and_effects(
                 }
             }
             forbid_prop_runtime_capture(env, ctx, mode, fn_s, &body_u, "Prop.Rec")?;
+            record_arg_flags(term, *mult == Usage::Zero, *mult == Usage::One, arg_s);
             Ok((fn_ty, body_u))
         }
 
@@ -2804,6 +3032,12 @@ fn infer_data_and_effects(
             } else {
                 mode
             };
+            record_flags(
+                term,
+                fbit(target_use == Usage::One, NODE_FLAG_BORROW_TGT_LIN)
+                    | fbit(res_use == Usage::One, NODE_FLAG_BORROW_OBS_LIN)
+                    | fbit(obs_s.is_prop(), NODE_FLAG_LP_SND_PROP),
+            );
             let (cont_ty, mut cont_u) = with_two_locals(
                 ctx,
                 (target_use, target_ty),
