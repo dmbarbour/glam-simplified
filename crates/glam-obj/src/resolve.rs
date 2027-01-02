@@ -3,7 +3,9 @@
 //! prefix-object C3 inheritance (including open `:data` and `:struct` inheritance), and
 //! elaboration of named `:ctor` / `:match` / `:with` down to `glam-kernel::Term`.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use glam_hash::{CanonicalHasher, Digest, ImplHash, InterfaceHash, SpecHash};
 use glam_kernel::{CtorDecl, GlobalKey, ResourceMode, Term, Usage};
@@ -239,33 +241,90 @@ pub struct ResolvedObject {
     pub schema_ref_deps: BTreeMap<SlotPath, BTreeSet<SlotPath>>,
 }
 
+/// Precompute a domain-separated digest of a `PathMap` once per shared `Arc<PathMap>` so
+/// `BundleGuard::id_hex` and `BundleGuard::encode` stay `O(hops)` instead of `O(hops * rules)`
+/// (`R4T-T1-01`).
+fn hash_path_map(pm: &PathMap) -> Digest {
+    let mut h = CanonicalHasher::new(b"glam-bundle-pathmap-v1");
+    pm.encode(&mut h);
+    h.finish()
+}
+
 /// Guard pairing a Phase-1/2 rewritten `@bundle:` instance path (`mapped_inst`) with its
-/// pre-remap path (`orig_inst`) and ordered chain of `(proto_strip_prefix, target_prefix, refs_map)`
-/// hops across Phase-1 and nested Phase-2 `LateBound` mounts (`R7-S2-02`, `R8-S2-03`, `R9-S2-01`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// pre-remap path (`orig_inst`) and ordered chain of `(proto_strip_prefix, target_prefix, refs_map, refs_hash)`
+/// hops across Phase-1 and nested Phase-2 `LateBound` mounts (`R7-S2-02`, `R8-S2-03`, `R9-S2-01`, `R4T-T1-01`).
+#[derive(Clone, Debug)]
 pub(crate) struct BundleGuard {
     mapped_inst: SlotPath,
     orig_inst: SlotPath,
-    hops: Vec<(Option<SlotPath>, SlotPath, PathMap)>,
+    hops: Vec<(Option<SlotPath>, SlotPath, Arc<PathMap>, Digest)>,
+    id_hex: String,
 }
 
+impl PartialEq for BundleGuard {
+    fn eq(&self, other: &Self) -> bool {
+        self.id_hex == other.id_hex
+            && self.mapped_inst == other.mapped_inst
+            && self.orig_inst == other.orig_inst
+            && self.hops.len() == other.hops.len()
+            && self.hops.iter().zip(&other.hops).all(|(a, b)| {
+                a.0 == b.0 && a.1 == b.1 && a.3 == b.3 && (Arc::ptr_eq(&a.2, &b.2) || a.2 == b.2)
+            })
+    }
+}
+
+impl Eq for BundleGuard {}
+
 impl BundleGuard {
-    fn single(
+    fn compute_id_hex(
+        mapped_inst: &SlotPath,
+        orig_inst: &SlotPath,
+        hops: &[(Option<SlotPath>, SlotPath, Arc<PathMap>, Digest)],
+    ) -> String {
+        let mut h = CanonicalHasher::new(b"glam-bundle-guard-id-v1");
+        Self::encode_parts(mapped_inst, orig_inst, hops, &mut h);
+        let d = h.finish();
+        let bytes = d.as_bytes();
+        let mut s = String::with_capacity(32);
+        for b in &bytes[..16] {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    fn single_arc(
         mapped_inst: SlotPath,
         orig_inst: SlotPath,
         target_prefix: SlotPath,
-        refs_map: PathMap,
+        refs_map: Arc<PathMap>,
+        refs_hash: Digest,
     ) -> Self {
+        let hops = vec![(None, target_prefix, refs_map, refs_hash)];
+        let id_hex = Self::compute_id_hex(&mapped_inst, &orig_inst, &hops);
         Self {
             mapped_inst,
             orig_inst,
-            hops: vec![(None, target_prefix, refs_map)],
+            hops,
+            id_hex,
         }
+    }
+
+    fn set_mapped_and_maybe_push_hop(
+        &mut self,
+        new_mapped: SlotPath,
+        hop: Option<(Option<SlotPath>, SlotPath, Arc<PathMap>, Digest)>,
+    ) {
+        self.mapped_inst = new_mapped;
+        if let Some(h) = hop {
+            self.hops.push(h);
+        }
+        self.id_hex = Self::compute_id_hex(&self.mapped_inst, &self.orig_inst, &self.hops);
     }
 
     fn resolve_member(&self, member_name: &str) -> Result<SlotPath, ObjError> {
         let mut cur = self.orig_inst.join(&SlotPath::single(member_name));
-        for (idx, (strip_pfx, target_pfx, refs_pm)) in self.hops.iter().enumerate() {
+        for (idx, (strip_pfx, target_pfx, refs_pm, _)) in self.hops.iter().enumerate() {
             let to_map = if idx == 0 {
                 cur
             } else if let Some(pfx) = strip_pfx {
@@ -294,34 +353,34 @@ impl BundleGuard {
         Ok(cur)
     }
 
-    fn encode(&self, h: &mut CanonicalHasher) {
-        self.mapped_inst.encode(h);
-        self.orig_inst.encode(h);
-        h.write_usize(self.hops.len());
-        for (strip_pfx, target_pfx, refs_pm) in &self.hops {
+    fn encode_parts(
+        mapped_inst: &SlotPath,
+        orig_inst: &SlotPath,
+        hops: &[(Option<SlotPath>, SlotPath, Arc<PathMap>, Digest)],
+        h: &mut CanonicalHasher,
+    ) {
+        mapped_inst.encode(h);
+        orig_inst.encode(h);
+        h.write_usize(hops.len());
+        for (strip_pfx, target_pfx, _, refs_hash) in hops {
             h.write_bool(strip_pfx.is_some());
             if let Some(sp) = strip_pfx {
                 sp.encode(h);
             }
             target_pfx.encode(h);
-            refs_pm.encode(h);
+            h.write_bytes(refs_hash.as_bytes());
         }
     }
 
-    /// Deterministic per-guard tag embedded in Phase-1/2 `@bundle:<T>|<Inst>#<id>` sentinels
+    fn encode(&self, h: &mut CanonicalHasher) {
+        Self::encode_parts(&self.mapped_inst, &self.orig_inst, &self.hops, h);
+    }
+
+    /// Cached deterministic per-guard tag embedded in Phase-1/2 `@bundle:<T>|<Inst>#<id>` sentinels
     /// so colliding `mapped_inst` guards in one slot or across `LateBound` hops never overwrite
-    /// or alias one another (`R10-S2-01`, `R10-S2-03`).
-    fn id_hex(&self) -> String {
-        let mut h = CanonicalHasher::new(b"glam-bundle-guard-id-v1");
-        self.encode(&mut h);
-        let d = h.finish();
-        let bytes = d.as_bytes();
-        let mut s = String::with_capacity(32);
-        for b in &bytes[..16] {
-            use std::fmt::Write;
-            let _ = write!(&mut s, "{b:02x}");
-        }
-        s
+    /// or alias one another (`R10-S2-01`, `R10-S2-03`, `R4T-T1-01`).
+    fn id_hex(&self) -> &str {
+        &self.id_hex
     }
 }
 
@@ -462,7 +521,7 @@ pub(crate) struct RawStructInfo {
     pub(crate) is_opaque: bool,
     pub(crate) mode: ResourceMode,
     pub(crate) impl_deps: BTreeSet<SlotPath>,
-    field_set: BTreeSet<String>,
+    field_index: BTreeMap<String, usize>,
 }
 
 impl RawStructInfo {
@@ -759,6 +818,19 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     }
 
     // Phase 4: Assemble open `:data` and `:struct` schemas from surviving named child slots!
+    // Pre-group children by parent slice once in `O(F)` (`R4T-T1-03`: zero `parent()` clones,
+    // preserving deterministic `BTreeMap` alphabetical order within each parent).
+    let mut ctors_by_parent: HashMap<&[String], Vec<_>> = HashMap::new();
+    for (cpath, (fields, ret_indices, fdeps)) in &ctor_fields {
+        if let Some((leaf, parent)) = cpath.0.split_last() {
+            ctors_by_parent.entry(parent).or_default().push((
+                leaf.as_str(),
+                fields,
+                ret_indices,
+                fdeps,
+            ));
+        }
+    }
     let mut raw_data_schemas: BTreeMap<SlotPath, RawDataInfo> = BTreeMap::new();
     for (dpath, (params, indices, is_prop, is_opaque, mode, header_deps)) in data_headers {
         let mut ctors = Vec::new();
@@ -770,10 +842,8 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 _ => None,
             })
             .collect();
-        for (cpath, (fields, ret_indices, fdeps)) in &ctor_fields {
-            if cpath.parent().as_ref() == Some(&dpath)
-                && let Some(cname) = cpath.leaf_name()
-            {
+        if let Some(children) = ctors_by_parent.get(dpath.0.as_slice()) {
+            for &(cname, fields, ret_indices, fdeps) in children {
                 let idx = ctors.len();
                 ctor_index.insert(cname.to_string(), idx);
                 ctors.push((cname.to_string(), fields.clone(), ret_indices.clone()));
@@ -799,16 +869,24 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         );
     }
 
+    let mut fields_by_parent: HashMap<&[String], Vec<_>> = HashMap::new();
+    for (fpath, (fty, fdeps)) in &struct_fields {
+        if let Some((leaf, parent)) = fpath.0.split_last() {
+            fields_by_parent
+                .entry(parent)
+                .or_default()
+                .push((leaf.as_str(), fty, fdeps));
+        }
+    }
     let mut raw_struct_schemas: BTreeMap<SlotPath, RawStructInfo> = BTreeMap::new();
     for (spath, (is_opaque, mode)) in struct_headers {
         let mut fields = Vec::new();
-        let mut field_set = BTreeSet::new();
+        let mut field_index = BTreeMap::new();
         let mut impl_deps: BTreeSet<SlotPath> = BTreeSet::new();
-        for (fpath, (fty, fdeps)) in &struct_fields {
-            if fpath.parent().as_ref() == Some(&spath)
-                && let Some(fname) = fpath.leaf_name()
-            {
-                field_set.insert(fname.to_string());
+        if let Some(children) = fields_by_parent.get(spath.0.as_slice()) {
+            for &(fname, fty, fdeps) in children {
+                let idx = fields.len();
+                field_index.insert(fname.to_string(), idx);
                 fields.push((fname.to_string(), fty.clone()));
                 for d in fdeps {
                     if let ReadDep::Impl { path, .. } = d {
@@ -824,7 +902,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 is_opaque,
                 mode,
                 impl_deps,
-                field_set,
+                field_index,
             },
         );
     }
@@ -942,6 +1020,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                                 traits: &empty_traits,
                                 known_slots: &all_known_slots,
                                 bundle_guards: &[],
+                                bundle_guard_index: OnceCell::new(),
                                 bundle_deps: &mut bdeps,
                                 lowered_nodes: &mut total_struct_nodes,
                                 object_lowered_nodes,
@@ -1009,6 +1088,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     traits: &empty_traits,
                     known_slots: &all_known_slots,
                     bundle_guards: &[],
+                    bundle_guard_index: OnceCell::new(),
                     bundle_deps: &mut bdeps,
                     lowered_nodes: &mut nodes,
                     object_lowered_nodes: &mut total_object_lowered_nodes,
@@ -1047,6 +1127,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             traits: &empty_traits,
             known_slots: &all_known_slots,
             bundle_guards: &[],
+            bundle_guard_index: OnceCell::new(),
             bundle_deps: &mut bdeps,
             lowered_nodes: &mut nodes,
             object_lowered_nodes: &mut total_object_lowered_nodes,
@@ -1131,6 +1212,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             traits: &traits,
             known_slots: &all_known_slots,
             bundle_guards: abs_guards,
+            bundle_guard_index: OnceCell::new(),
             bundle_deps: &mut bdeps,
             lowered_nodes: &mut nodes,
             object_lowered_nodes: &mut total_object_lowered_nodes,
@@ -1149,6 +1231,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     traits: &traits,
                     known_slots: &all_known_slots,
                     bundle_guards: eguards,
+                    bundle_guard_index: OnceCell::new(),
                     bundle_deps: &mut e_bdeps,
                     lowered_nodes: &mut e_nodes,
                     object_lowered_nodes: &mut total_object_lowered_nodes,
@@ -1213,6 +1296,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             traits: &traits,
             known_slots: &all_known_slots,
             bundle_guards: &pt.contract_bundle_guards,
+            bundle_guard_index: OnceCell::new(),
             bundle_deps: &mut bdeps,
             lowered_nodes: &mut nodes,
             object_lowered_nodes: &mut total_object_lowered_nodes,
@@ -1230,6 +1314,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 traits: &traits,
                 known_slots: &all_known_slots,
                 bundle_guards: eguards,
+                bundle_guard_index: OnceCell::new(),
                 bundle_deps: &mut e_bdeps,
                 lowered_nodes: &mut e_nodes,
                 object_lowered_nodes: &mut total_object_lowered_nodes,
@@ -1281,6 +1366,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     traits: &traits,
                     known_slots: &all_known_slots,
                     bundle_guards: &layer.contract_bundle_guards,
+                    bundle_guard_index: OnceCell::new(),
                     bundle_deps: &mut bundle_deps,
                     lowered_nodes: &mut nodes,
                     object_lowered_nodes: &mut total_object_lowered_nodes,
@@ -1303,6 +1389,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 traits: &traits,
                 known_slots: &all_known_slots,
                 bundle_guards: &layer.bundle_guards,
+                bundle_guard_index: OnceCell::new(),
                 bundle_deps: &mut bundle_deps,
                 lowered_nodes: &mut nodes,
                 object_lowered_nodes: &mut total_object_lowered_nodes,
@@ -1702,6 +1789,8 @@ fn collect_term_bundle_guards(
     if edge_map.refs().is_identity() {
         return;
     }
+    let mut shared_refs: Option<(Arc<PathMap>, Digest)> = None;
+    let mut seen_ids: HashSet<String> = out.iter().map(|bg| bg.id_hex().to_string()).collect();
     let mut push_dir_guard = |sr: &SchemaRef| {
         if let SchemaRef::Final { depth, path } = sr
             && let Ok(orig_dir) = SlotPath::resolve_relative(raw_prefix, *depth, path)
@@ -1712,13 +1801,19 @@ fn collect_term_bundle_guards(
             } else {
                 target_prefix.join(&rel)
             };
-            let bg = BundleGuard::single(
+            let (refs_arc, refs_hash) = shared_refs.get_or_insert_with(|| {
+                let pm = Arc::new(edge_map.refs().clone());
+                let h = hash_path_map(&pm);
+                (pm, h)
+            });
+            let bg = BundleGuard::single_arc(
                 mapped_dir,
                 orig_dir,
                 target_prefix.clone(),
-                edge_map.refs().clone(),
+                Arc::clone(refs_arc),
+                *refs_hash,
             );
-            if !out.contains(&bg) {
+            if seen_ids.insert(bg.id_hex().to_string()) {
                 out.push(bg);
             }
         }
@@ -2451,6 +2546,7 @@ fn transform_term_only(
         Ok(mapped)
     };
 
+    let mut shared_refs: Option<(Arc<PathMap>, Digest)> = None;
     term.try_map_refs(
         |sr| match sr {
             SlotRef::Final { depth, path } => Ok(SlotRef::Final {
@@ -2484,13 +2580,19 @@ fn transform_term_only(
                 } else if !edge_map.refs().is_identity()
                     && let Ok(orig_dir) = SlotPath::resolve_relative(raw_prefix, *depth, path)
                 {
-                    let bg = BundleGuard::single(
+                    let (refs_arc, refs_hash) = shared_refs.get_or_insert_with(|| {
+                        let pm = Arc::new(edge_map.refs().clone());
+                        let h = hash_path_map(&pm);
+                        (pm, h)
+                    });
+                    let bg = BundleGuard::single_arc(
                         mapped_dir.clone(),
                         orig_dir,
                         SlotPath(Vec::new()),
-                        edge_map.refs().clone(),
+                        Arc::clone(refs_arc),
+                        *refs_hash,
                     );
-                    Some(bg.id_hex())
+                    Some(bg.id_hex().to_string())
                 } else {
                     None
                 };
@@ -3622,7 +3724,7 @@ fn resolve_sub_prefix_inheritance(
                 for (cl_idx, bgs) in &pending_local_guards {
                     gh.write_usize(*cl_idx).write_usize(bgs.len());
                     for bg in bgs {
-                        gh.write_str(&bg.id_hex());
+                        gh.write_str(bg.id_hex());
                     }
                 }
                 let synth_sh = SpecHash::from_content_hash(
@@ -3822,7 +3924,9 @@ fn flatten_local_clauses(
                         })?;
                 let mounted_path = target_prefix.join(&rel_mapped);
                 let mut bundle_guards = Vec::new();
+                let mut seen_guard_ids: HashSet<String> = HashSet::new();
                 let mut prev_guard_map: HashMap<String, String> = HashMap::new();
+                let mut shared_hop_refs: Option<(Arc<PathMap>, Digest)> = None;
                 // Preserve Phase-1/2 `BundleGuard`s carried by synthesized `local_spec` clauses
                 // (remapping internal `mapped_inst` via `edge_map.refs()` and appending this
                 // `LateBound` hop; keeping external `@root.` guards intact, `R9-S2-01b`, `R10-S2-01`, `R10-S2-03`).
@@ -3830,7 +3934,7 @@ fn flatten_local_clauses(
                     for ppfx in proto_prefixes {
                         if let Some(prev_bgs) = local_clause_guards.get(&(ppfx.clone(), cl_idx)) {
                             for prev_bg in prev_bgs {
-                                let old_gid = prev_bg.id_hex();
+                                let old_gid = prev_bg.id_hex().to_string();
                                 let mut bg = prev_bg.clone();
                                 if let Some(rel_inst) = bg.mapped_inst.strip_prefix(ppfx) {
                                     let remapped_dir = edge_map
@@ -3841,21 +3945,34 @@ fn flatten_local_clauses(
                                             matched_prefix: f.matched_prefix,
                                             role: "bundle-member",
                                         })?;
-                                    bg.mapped_inst = if target_prefix.is_empty() {
+                                    let new_mapped = if target_prefix.is_empty() {
                                         remapped_dir
                                     } else {
                                         target_prefix.join(&remapped_dir)
                                     };
-                                    if !edge_map.refs().is_identity() || !target_prefix.is_empty() {
-                                        bg.hops.push((
+                                    let hop = if !edge_map.refs().is_identity()
+                                        || !target_prefix.is_empty()
+                                    {
+                                        let (refs_arc, refs_hash) = shared_hop_refs
+                                            .get_or_insert_with(|| {
+                                                let pm = Arc::new(edge_map.refs().clone());
+                                                let h = hash_path_map(&pm);
+                                                (pm, h)
+                                            });
+                                        Some((
                                             Some(ppfx.clone()),
                                             target_prefix.clone(),
-                                            edge_map.refs().clone(),
-                                        ));
-                                    }
+                                            Arc::clone(refs_arc),
+                                            *refs_hash,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    bg.set_mapped_and_maybe_push_hop(new_mapped, hop);
                                 }
-                                prev_guard_map.insert(old_gid, bg.id_hex());
-                                if !bundle_guards.contains(&bg) {
+                                let new_gid = bg.id_hex().to_string();
+                                prev_guard_map.insert(old_gid, new_gid.clone());
+                                if seen_guard_ids.insert(new_gid) {
                                     bundle_guards.push(bg);
                                 }
                             }
@@ -3913,7 +4030,7 @@ fn flatten_local_clauses(
                         ClauseKind::Remove | ClauseKind::RemoveTree | ClauseKind::Extend(_) => {}
                     }
                     for fbg in fresh_bgs {
-                        if !bundle_guards.contains(&fbg) {
+                        if seen_guard_ids.insert(fbg.id_hex().to_string()) {
                             bundle_guards.push(fbg);
                         }
                     }
@@ -4540,6 +4657,7 @@ fn remount_local_term(
         }
     };
 
+    let mut shared_refs: Option<(Arc<PathMap>, Digest)> = None;
     term.try_map_refs(
         |sr| match sr {
             SlotRef::RootAnchored { is_prior, path } => {
@@ -4589,13 +4707,19 @@ fn remount_local_term(
                     ..
                 } = mapped
             {
-                let bg = BundleGuard::single(
+                let (refs_arc, refs_hash) = shared_refs.get_or_insert_with(|| {
+                    let pm = Arc::new(edge_map.refs().clone());
+                    let h = hash_path_map(&pm);
+                    (pm, h)
+                });
+                let bg = BundleGuard::single_arc(
                     mapped_dir.clone(),
                     orig_dir,
                     target_prefix.clone(),
-                    edge_map.refs().clone(),
+                    Arc::clone(refs_arc),
+                    *refs_hash,
                 );
-                Some(bg.id_hex())
+                Some(bg.id_hex().to_string())
             } else {
                 None
             };
@@ -6136,12 +6260,25 @@ struct LowerCtx<'s, 'm> {
     traits: &'s BTreeMap<SlotPath, TraitInfo>,
     known_slots: &'s BTreeSet<SlotPath>,
     bundle_guards: &'m [BundleGuard],
+    bundle_guard_index: OnceCell<HashMap<&'m str, &'m BundleGuard>>,
     bundle_deps: &'m mut Vec<SlotPath>,
     lowered_nodes: &'m mut usize,
     object_lowered_nodes: &'m mut usize,
 }
 
-impl LowerCtx<'_, '_> {
+impl<'m> LowerCtx<'_, 'm> {
+    #[inline]
+    fn find_bundle_guard(&self, gid: &str) -> Option<&'m BundleGuard> {
+        let map = self.bundle_guard_index.get_or_init(|| {
+            let mut m = HashMap::with_capacity(self.bundle_guards.len());
+            for bg in self.bundle_guards {
+                m.entry(bg.id_hex()).or_insert(bg);
+            }
+            m
+        });
+        map.get(gid).copied()
+    }
+
     #[inline]
     fn charge(&mut self, n: usize) -> Result<(), ObjError> {
         *self.lowered_nodes = self.lowered_nodes.saturating_add(n);
@@ -6698,6 +6835,7 @@ fn build_trait_infos(
                     traits: &empty_traits,
                     known_slots,
                     bundle_guards: &pt.contract_bundle_guards,
+                    bundle_guard_index: OnceCell::new(),
                     bundle_deps: &mut bdeps,
                     lowered_nodes: &mut nodes,
                     object_lowered_nodes,
@@ -6728,6 +6866,7 @@ fn build_trait_infos(
                             traits: &empty_traits,
                             known_slots,
                             bundle_guards: &l.contract_bundle_guards,
+                            bundle_guard_index: OnceCell::new(),
                             bundle_deps: &mut bdeps,
                             lowered_nodes: &mut nodes,
                             object_lowered_nodes,
@@ -6752,6 +6891,7 @@ fn build_trait_infos(
                             traits: &empty_traits,
                             known_slots,
                             bundle_guards: &l.bundle_guards,
+                            bundle_guard_index: OnceCell::new(),
                             bundle_deps: &mut bdeps,
                             lowered_nodes: &mut nodes,
                             object_lowered_nodes,
@@ -6817,15 +6957,37 @@ fn build_trait_infos(
         term_k.iter().map(|(p, k, b)| (*p, k, b.clone())),
     );
 
+    // Pre-group abstracts and terms once by parent slice (`O(S)`, zero `parent()` clones, `R4T-T1-03`).
+    let mut abstracts_by_parent: HashMap<&[String], Vec<_>> = HashMap::new();
+    for (p, (ct, deps)) in resolved_abstracts {
+        if let Some((leaf, parent)) = p.0.split_last()
+            && leaf != "META"
+        {
+            abstracts_by_parent
+                .entry(parent)
+                .or_default()
+                .push((p, leaf.as_str(), ct, deps));
+        }
+    }
+    let mut terms_by_parent: HashMap<&[String], Vec<(&SlotPath, &str, &PendingObjTermSlot)>> =
+        HashMap::new();
+    for (p, pt) in resolved_terms {
+        if let Some((leaf, parent)) = p.0.split_last()
+            && leaf != "META"
+        {
+            terms_by_parent
+                .entry(parent)
+                .or_default()
+                .push((p, leaf.as_str(), pt));
+        }
+    }
+
     for tpath in trait_refs {
         // Collect all direct child slots of `tpath` (excluding `META`) under ONE cumulative node cap (`R12-S2-05`).
         let mut raw_members: BTreeMap<String, ObjTerm> = BTreeMap::new();
         let mut total_trait_nodes = 0usize;
-        for (p, (ct, deps)) in resolved_abstracts {
-            if p.parent().as_ref() == Some(tpath)
-                && let Some(leaf) = p.leaf_name()
-                && leaf != "META"
-            {
+        if let Some(children) = abstracts_by_parent.get(tpath.0.as_slice()) {
+            for &(p, leaf, ct, deps) in children {
                 let impl_deps: BTreeSet<SlotPath> = deps
                     .iter()
                     .filter_map(|d| match d {
@@ -6847,6 +7009,7 @@ fn build_trait_infos(
                     traits: &empty_traits,
                     known_slots,
                     bundle_guards: bguards,
+                    bundle_guard_index: OnceCell::new(),
                     bundle_deps: &mut bdeps,
                     lowered_nodes: &mut total_trait_nodes,
                     object_lowered_nodes,
@@ -6854,11 +7017,8 @@ fn build_trait_infos(
                 raw_members.insert(leaf.to_string(), lower_obj_term(ct, &mut ctx)?);
             }
         }
-        for (p, pt) in resolved_terms {
-            if p.parent().as_ref() == Some(tpath)
-                && let Some(leaf) = p.leaf_name()
-                && leaf != "META"
-            {
+        if let Some(children) = terms_by_parent.get(tpath.0.as_slice()) {
+            for &(p, leaf, pt) in children {
                 let ct_impls: BTreeSet<SlotPath> = pt
                     .layers
                     .iter()
@@ -6878,6 +7038,7 @@ fn build_trait_infos(
                     traits: &empty_traits,
                     known_slots,
                     bundle_guards: &pt.contract_bundle_guards,
+                    bundle_guard_index: OnceCell::new(),
                     bundle_deps: &mut bdeps,
                     lowered_nodes: &mut total_trait_nodes,
                     object_lowered_nodes,
@@ -6901,8 +7062,8 @@ fn build_trait_infos(
             collect_obj_refs(ct, &mut refs);
             let mut deps_seen = BTreeSet::new();
             for gsp in refs {
-                if gsp.parent().as_ref() == Some(tpath)
-                    && let Some(dep_name) = gsp.leaf_name()
+                if let Some((dep_name, parent)) = gsp.0.split_last()
+                    && parent == tpath.0.as_slice()
                     && dep_name != mname
                     && raw_members.contains_key(dep_name)
                     && deps_seen.insert(dep_name.to_string())
@@ -7545,7 +7706,7 @@ fn validate_trait_guard(
     let Some(gid) = guard_id else {
         return Ok(());
     };
-    let Some(bg) = ctx.bundle_guards.iter().find(|bg| bg.id_hex() == gid) else {
+    let Some(bg) = ctx.find_bundle_guard(gid) else {
         return Err(ObjError::InvalidTraitBundle {
             slot: ctx.caller.clone(),
             reason: format!("missing trait guard '{gid}' for '{}'", tpath.to_dotted()),
@@ -7658,7 +7819,7 @@ fn resolve_bundle_members<'s>(
     validate_trait_guard(&tpath, tinfo, trait_guard_id, ctx)?;
     let exact_guard = match guard_id {
         Some(gid) => {
-            let Some(bg) = ctx.bundle_guards.iter().find(|bg| bg.id_hex() == gid) else {
+            let Some(bg) = ctx.find_bundle_guard(gid) else {
                 return Err(ObjError::InvalidTraitBundle {
                     slot: ctx.caller.clone(),
                     reason: format!("missing bundle guard '{gid}' for '{}'", ipath.to_dotted()),
@@ -7840,7 +8001,7 @@ fn lower_new_struct<'s>(
     ctx.bundle_deps.push(spath.clone());
     let mut provided: BTreeMap<String, ObjTerm> = BTreeMap::new();
     for (fname, fval) in raw_fields {
-        if !sinfo.field_set.contains(fname) {
+        if !sinfo.field_index.contains_key(fname) {
             return Err(ObjError::UnknownField {
                 schema: spath.clone(),
                 field: fname.clone(),
@@ -7885,7 +8046,7 @@ fn lower_with_struct<'s>(
     ctx.bundle_deps.push(spath.clone());
     let mut updates: BTreeMap<String, (ObjTerm, usize)> = BTreeMap::new();
     for (fname, fval) in raw_updates {
-        if !sinfo.field_set.contains(fname) {
+        if !sinfo.field_index.contains_key(fname) {
             return Err(ObjError::UnknownField {
                 schema: spath.clone(),
                 field: fname.clone(),
@@ -8058,7 +8219,7 @@ fn lower_focus_field<'s>(
     };
     check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
     ctx.bundle_deps.push(spath.clone());
-    let Some(t_idx) = sinfo.fields.iter().position(|(k, _)| k == field) else {
+    let Some(t_idx) = sinfo.field_index.get(field).copied() else {
         return Err(ObjError::UnknownField {
             schema: spath,
             field: field.to_string(),
@@ -8150,7 +8311,7 @@ fn lower_zoom_struct<'s>(
     let mut sub_to_outer = Vec::with_capacity(k);
     let mut outer_to_sub: Vec<Option<usize>> = vec![None; m];
     for (j, (sf, _)) in sinfo.fields.iter().enumerate() {
-        let Some(oi) = oinfo.fields.iter().position(|(of, _)| of == sf) else {
+        let Some(oi) = oinfo.field_index.get(sf).copied() else {
             return Err(ObjError::UnknownField {
                 schema: opath,
                 field: sf.clone(),
@@ -8346,7 +8507,7 @@ fn lower_split_state<'s>(
     let mut owners = vec![FieldOwner::Frame; m];
     let mut left_to_outer = Vec::with_capacity(k1);
     for (j, (lf, _)) in linfo.fields.iter().enumerate() {
-        let Some(oi) = oinfo.fields.iter().position(|(of, _)| of == lf) else {
+        let Some(oi) = oinfo.field_index.get(lf).copied() else {
             return Err(ObjError::UnknownField {
                 schema: opath,
                 field: lf.clone(),
@@ -8357,7 +8518,7 @@ fn lower_split_state<'s>(
     }
     let mut right_to_outer = Vec::with_capacity(k2);
     for (j, (rf, _)) in rinfo.fields.iter().enumerate() {
-        let Some(oi) = oinfo.fields.iter().position(|(of, _)| of == rf) else {
+        let Some(oi) = oinfo.field_index.get(rf).copied() else {
             return Err(ObjError::UnknownField {
                 schema: opath,
                 field: rf.clone(),
@@ -8380,7 +8541,7 @@ fn lower_split_state<'s>(
     }
     let borrow_idx = match borrow_field {
         Some(bf) => {
-            let Some(oi) = oinfo.fields.iter().position(|(of, _)| of == bf) else {
+            let Some(oi) = oinfo.field_index.get(bf).copied() else {
                 return Err(ObjError::UnknownField {
                     schema: opath,
                     field: bf.to_string(),

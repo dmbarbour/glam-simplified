@@ -5654,15 +5654,23 @@ fn print_resolved_slot_with_data(
             contract,
             impl_deps,
             ..
-        } => format!(
-            "(:abstract {} : {})",
-            if path.is_empty() {
-                ".".to_string()
-            } else {
-                path.to_dotted()
-            },
-            print_term_with_lookup(contract, impl_deps, &empty, known_slots, known_data)
-        ),
+        } => {
+            let slot_lookup = PrintLookup {
+                data: known_data.data,
+                env: print_env_mut.as_deref().or(known_data.env),
+                own_schema: known_data.own_schema,
+                shift_carets: known_data.shift_carets,
+            };
+            format!(
+                "(:abstract {} : {})",
+                if path.is_empty() {
+                    ".".to_string()
+                } else {
+                    path.to_dotted()
+                },
+                print_term_with_lookup(contract, impl_deps, &empty, known_slots, &slot_lookup)
+            )
+        }
         ResolvedSlot::Term {
             contract, layers, ..
         } => {
@@ -5884,6 +5892,12 @@ fn print_resolved_slot_with_data(
             impl_deps,
             ..
         } => {
+            let slot_lookup = PrintLookup {
+                data: known_data.data,
+                env: print_env_mut.as_deref().or(known_data.env),
+                own_schema: known_data.own_schema,
+                shift_carets: known_data.shift_carets,
+            };
             let depth_carets = "^".repeat(path.0.len());
             let mut locals = Vec::new();
             let mods = fmt_data_modifiers(*is_prop, *is_opaque, *mode);
@@ -5905,7 +5919,7 @@ fn print_resolved_slot_with_data(
                     impl_deps,
                     &empty,
                     known_slots,
-                    known_data,
+                    &slot_lookup,
                     path,
                     &depth_carets,
                     &mut out,
@@ -5929,7 +5943,7 @@ fn print_resolved_slot_with_data(
                         impl_deps,
                         &empty,
                         known_slots,
-                        known_data,
+                        &slot_lookup,
                         path,
                         &depth_carets,
                         &mut out,
@@ -5951,7 +5965,7 @@ fn print_resolved_slot_with_data(
                         impl_deps,
                         &empty,
                         known_slots,
-                        known_data,
+                        &slot_lookup,
                         path,
                         &depth_carets,
                         &mut out,
@@ -5971,7 +5985,7 @@ fn print_resolved_slot_with_data(
                             impl_deps,
                             &empty,
                             known_slots,
-                            known_data,
+                            &slot_lookup,
                             path,
                             &depth_carets,
                             &mut out,
@@ -5992,6 +6006,12 @@ fn print_resolved_slot_with_data(
             impl_deps,
             ..
         } => {
+            let slot_lookup = PrintLookup {
+                data: known_data.data,
+                env: print_env_mut.as_deref().or(known_data.env),
+                own_schema: known_data.own_schema,
+                shift_carets: known_data.shift_carets,
+            };
             let depth_carets = "^".repeat(path.0.len());
             let mut locals = Vec::new();
             let mods = fmt_schema_modifiers(*is_opaque, *mode);
@@ -6009,7 +6029,7 @@ fn print_resolved_slot_with_data(
                     impl_deps,
                     &empty,
                     known_slots,
-                    known_data,
+                    &slot_lookup,
                     path,
                     &depth_carets,
                     &mut out,
