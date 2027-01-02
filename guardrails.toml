@@ -281,6 +281,43 @@ cone = [
 ]
 
 [[stress_tests]]
+name = "stress_test_11_gadt_compiler_staging_and_rv64i"
+package = "glam-cli"
+target = "gadt_compiler_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-solver/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/gadt_compiler_stress.rs",
+  "stdlib/logic.glam",
+  "stdlib/elf64.glam",
+  "stdlib/gadt_compiler_stress.glam",
+]
+
+[[stress_tests]]
+name = "stress_test_12_quotient_crdts_and_invariance"
+package = "glam-cli"
+target = "quotient_crdt_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/quotient_crdt_stress.rs",
+  "stdlib/quotient_crdt_stress.glam",
+]
+
+[[stress_tests]]
 name = "stress_test_audit_kernel_deep_stack_and_fuel_scaling"
 package = "glam-kernel"
 target = "audit_scaling_stress"

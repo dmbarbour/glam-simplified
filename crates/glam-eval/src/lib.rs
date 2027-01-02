@@ -7248,4 +7248,139 @@ mod tests {
             "StaticRef closed constant Ctor inside 10k loop must perform 0 symbolic heap allocations"
         );
     }
+
+    #[test]
+    fn phase_t4_specialized_gadt_ir_matches_interpreter_and_cuts_steps() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+        let src = r#"(:tx
+          (:data Ty () (TU64) (TBool))
+          (:introduce interp : (:pi (($t : Ty)) (:Type 0)) =
+            (:lam (($t : Ty)) (:match $t Ty (:Type 0) (:arm TU64 () :U64) (:arm TBool () :Bool))))
+          (:data Expr () : ((~t : ^Ty))
+            (LitU64 ($n : :U64) : ((:ctor ^Ty.TU64)))
+            (VarX : ((:ctor ^Ty.TU64)))
+            (VarY : ((:ctor ^Ty.TU64)))
+            (CoeffGet ($idx : :U64) : ((:ctor ^Ty.TU64)))
+            (Add ($l : (. (:ctor ^Ty.TU64))) ($r : (. (:ctor ^Ty.TU64))) : ((:ctor ^Ty.TU64)))
+            (Sub ($l : (. (:ctor ^Ty.TU64))) ($r : (. (:ctor ^Ty.TU64))) : ((:ctor ^Ty.TU64)))
+            (Mul ($l : (. (:ctor ^Ty.TU64))) ($r : (. (:ctor ^Ty.TU64))) : ((:ctor ^Ty.TU64)))
+            (LtU64 ($l : (. (:ctor ^Ty.TU64))) ($r : (. (:ctor ^Ty.TU64))) : ((:ctor ^Ty.TBool)))
+            (IfE (~t : ^Ty) ($c : (. (:ctor ^Ty.TBool))) ($th : (. ~t)) ($el : (. ~t)) : (~t)))
+          (:introduce coeff_table : :Bytes = #x"03070b11")
+          (:introduce lookup_coeff : (:-> ($ :U64) :U64) =
+            (:lam (($idx : :U64))
+              (:let-pair ($ok $b) (:bytes.get coeff_table $idx)
+                (:if $ok (:u8.cast.u64 $b) 0))))
+          (:introduce eval_expr :
+            (:pi ((~t : Ty) ($e : (:Data Expr ~t)) ($x : :U64) ($y : :U64)) (interp ~t)) =
+            (:rec ($self (~t : Ty) ($e : (:Data Expr ~t))) -> (:-> ($ :U64) ($ :U64) (interp ~t))
+              (:lam (($x : :U64) ($y : :U64))
+                (:match $e Expr (:motive (~ti ~s) (interp ~ti))
+                  (:arm LitU64 ($n) $n)
+                  (:arm VarX () $x)
+                  (:arm VarY () $y)
+                  (:arm CoeffGet ($i) (lookup_coeff $i))
+                  (:arm Add ($l $r)
+                    (:u64.add.wrap ($self (:ctor Ty.TU64) $l $x $y) ($self (:ctor Ty.TU64) $r $x $y)))
+                  (:arm Sub ($l $r)
+                    (:u64.sub.wrap ($self (:ctor Ty.TU64) $l $x $y) ($self (:ctor Ty.TU64) $r $x $y)))
+                  (:arm Mul ($l $r)
+                    (:u64.mul.wrap ($self (:ctor Ty.TU64) $l $x $y) ($self (:ctor Ty.TU64) $r $x $y)))
+                  (:arm LtU64 ($l $r)
+                    (:u64.lt ($self (:ctor Ty.TU64) $l $x $y) ($self (:ctor Ty.TU64) $r $x $y)))
+                  (:arm IfE (~u $c $th $el)
+                    (:if ($self (:ctor Ty.TBool) $c $x $y)
+                      ($self ~u $th $x $y)
+                      ($self ~u $el $x $y)))))))
+          (:introduce poly_ast : (:Data Expr (:ctor Ty.TU64)) =
+            (:ctor Expr.IfE (:ctor Ty.TU64)
+              (:ctor Expr.LtU64 (:ctor Expr.VarX) (:ctor Expr.VarY))
+              (:ctor Expr.Add
+                (:ctor Expr.Mul (:ctor Expr.VarX) (:ctor Expr.CoeffGet 0))
+                (:ctor Expr.Add (:ctor Expr.VarY) (:ctor Expr.CoeffGet 2)))
+              (:ctor Expr.Add
+                (:ctor Expr.Sub
+                  (:ctor Expr.Mul (:ctor Expr.VarX) (:ctor Expr.CoeffGet 1))
+                  (:ctor Expr.VarY))
+                (:ctor Expr.CoeffGet 3))))
+          (:introduce run_poly : (:-> ($ :U64) ($ :U64) :U64) =
+            (:lam (($x : :U64) ($y : :U64)) (eval_expr (:ctor Ty.TU64) poly_ast $x $y)))
+          (:introduce pair_helper : (:-> ($ :U64) ($ :U64) :U64) =
+            (:lam (($a : :U64) ($b : :U64)) (:u64.sub.wrap (:u64.mul.wrap $a 10) $b)))
+          (:introduce call_non_atomic : (:-> ($ :U64) ($ :U64) :U64) =
+            (:lam (($x : :U64) ($y : :U64))
+              (pair_helper (:u64.add.wrap $x 1) (:u64.add.wrap $y 2)))))"#;
+        let tx = parse_tx_sexpr(src).expect("parse T4 eval src");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check T4 eval src");
+        let (spec_arena, spec_root, stats) = glam_obj::compile_and_specialize_slot(
+            &rep.resolved,
+            &std_eval_env(),
+            &SlotPath::single("run_poly"),
+            glam_obj::DEFAULT_SPECIALIZE_FUEL,
+        )
+        .expect("specialize run_poly");
+        assert_eq!(stats.residual_matches, 0);
+        assert_eq!(stats.residual_recs, 0);
+        assert_eq!(stats.residual_ctors, 0);
+        assert_eq!(stats.residual_static_ctors, 0);
+
+        let (na_arena, na_root, _) = glam_obj::compile_and_specialize_slot(
+            &rep.resolved,
+            &std_eval_env(),
+            &SlotPath::single("call_non_atomic"),
+            glam_obj::DEFAULT_SPECIALIZE_FUEL,
+        )
+        .expect("specialize call_non_atomic");
+
+        let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+        for (x, y) in [(3u64, 10u64), (10, 3), (5, 5), (0, 1), (100, 7)] {
+            let expected = if x < y {
+                x.wrapping_mul(3).wrapping_add(y).wrapping_add(11)
+            } else {
+                x.wrapping_mul(7).wrapping_sub(y).wrapping_add(17)
+            };
+            let s0 = ev.steps_executed();
+            let interp_v = ev
+                .eval_slot_apply(
+                    &SlotPath::single("run_poly"),
+                    vec![Value::Int(IntKind::U64, x), Value::Int(IntKind::U64, y)],
+                )
+                .unwrap();
+            let interp_steps = ev.steps_executed() - s0;
+
+            let s1 = ev.steps_executed();
+            let spec_v = ev
+                .eval_ir_apply(
+                    spec_arena.clone(),
+                    spec_root,
+                    vec![Value::Int(IntKind::U64, x), Value::Int(IntKind::U64, y)],
+                )
+                .unwrap();
+            let spec_steps = ev.steps_executed() - s1;
+
+            assert_eq!(interp_v, Value::Int(IntKind::U64, expected));
+            assert_eq!(spec_v, interp_v);
+            assert!(
+                spec_steps * 3 < interp_steps,
+                "specialized IR ({spec_steps} steps) must be >3x fewer steps than interpreter ({interp_steps})"
+            );
+
+            let na_expected = (x + 1) * 10 - (y + 2);
+            let na_v = ev
+                .eval_ir_apply(
+                    na_arena.clone(),
+                    na_root,
+                    vec![Value::Int(IntKind::U64, x), Value::Int(IntKind::U64, y)],
+                )
+                .unwrap();
+            assert_eq!(na_v, Value::Int(IntKind::U64, na_expected));
+        }
+    }
 }
