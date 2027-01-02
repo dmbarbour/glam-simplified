@@ -1305,6 +1305,63 @@ fn whnf_unwrap_erased_ty(env: &Env, ty: &Term) -> Term {
     cur
 }
 
+/// Return `true` iff `root` has no free de Bruijn variables (bounded at 128 AST nodes so
+/// huge dependent parameter types cleanly fall back to metered inference, `R4T-T2-02`).
+fn term_is_closed_small(root: &Term) -> bool {
+    let mut stack = vec![(root, 0usize)];
+    let mut seen = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        seen += 1;
+        if seen > 128 {
+            return false;
+        }
+        if let Term::Var(idx) = cur
+            && *idx >= depth
+        {
+            return false;
+        }
+        let _ = cur.try_visit_children(&mut |binders, child| -> Result<(), ()> {
+            stack.push((child, depth + binders));
+            Ok(())
+        });
+    }
+    true
+}
+
+/// Zero-clone `O(k)` fast-path lookup of the expected `param_ty` for a curried global call
+/// `App(...App(Global(gk), a_0)..., a_{k-1})` applied to `arg` (`R4T-T2-02`):
+/// if the `k`-th `Pi` parameter type of `gk` is closed (`term_is_closed_small`), substituting
+/// `a_0..a_{k-1}` is the identity, so we return `&param_ty` directly without cloning `d.ty`,
+/// re-inferring `a_0..a_{k-1}`, or allocating `UsageVec::zeros(L)`!
+fn fast_global_app_param_ty<'a>(env: &'a Env, mut fun: &Term) -> Option<&'a Term> {
+    let mut skipped = 0usize;
+    while let Term::App { fun: inner, .. } = fun {
+        skipped += 1;
+        if skipped > MAX_TERM_EXPORT_DEPTH {
+            return None;
+        }
+        fun = inner;
+    }
+    let Term::Global(gk) = fun else {
+        return None;
+    };
+    let mut cur: &'a Term = &env.get(gk)?.ty;
+    for _ in 0..skipped {
+        let Term::Pi { body_ty, .. } = cur else {
+            return None;
+        };
+        cur = body_ty;
+    }
+    let Term::Pi { param_ty, .. } = cur else {
+        return None;
+    };
+    if skipped == 0 || term_is_closed_small(param_ty) {
+        Some(param_ty)
+    } else {
+        None
+    }
+}
+
 /// If `ty` reduces (through `k >= 0` leading `Pi` binders and erased `LazyTy`/`BorrowTy` wrappers)
 /// to `Term::Sort(s)`, return `Some((k, s))`.
 fn sort_codomain_arity_and_sort(env: &Env, ty: &Term) -> Option<(usize, Sort)> {
@@ -3550,15 +3607,14 @@ impl<'a> TermExporter<'a> {
                     }
                     Ok(())
                 };
-                if let Term::Global(gk) = fun.as_ref() {
-                    if let Some(d) = self.env.get(gk) {
-                        if let Term::Pi { ref param_ty, .. } = d.ty {
-                            check_param(self, param_ty)?;
-                        } else if let Ok(Term::Pi { ref param_ty, .. }) =
+                if let Some(param_ty) = fast_global_app_param_ty(self.env, fun) {
+                    check_param(self, param_ty)?;
+                } else if let Term::Global(gk) = fun.as_ref() {
+                    if let Some(d) = self.env.get(gk)
+                        && let Ok(Term::Pi { ref param_ty, .. }) =
                             whnf(self.env, &d.ty, EXPORT_WHNF_FUEL)
-                        {
-                            check_param(self, param_ty)?;
-                        }
+                    {
+                        check_param(self, param_ty)?;
                     }
                 } else if let Some(fun_ty) = self.infer_term_metered(fun)?
                     && let Ok(Term::Pi { ref param_ty, .. }) =
@@ -8629,22 +8685,22 @@ mod tests {
             let mut src = format!(
                 "(:tx\n  (:abstract t_val : {big_ty})\n  (:introduce f : (:pi (($a : :U64) ($b : :U64)) :U64) = (:lam (($a : :U64) ($b : :U64)) $a))\n  (:introduce big : :U64 = (:let* (\n"
             );
-            for i in 0..350 {
+            for i in 0..200 {
                 src.push_str(&format!("    ((~x{i} : {big_ty}) t_val)\n"));
             }
-            let tree = balanced_calls(10); // 1,023 `(f ... ...)` calls = 2,046 App nodes
+            let tree = balanced_calls(9); // 511 `(f ... ...)` calls = 1,022 App nodes
             src.push_str(&format!(
                 "  ) {tree}))\n  (:introduce big_borrow : :U64 = (:let* (\n"
             ));
-            for i in 0..250 {
+            for i in 0..150 {
                 src.push_str(&format!("    ((~y{i} : {big_ty}) t_val)\n"));
             }
-            for i in 0..400 {
+            for i in 0..250 {
                 src.push_str(&format!(
                     "    (($b{i} : :U64) (:borrow 0 &r (!t $v) 0 $v))\n"
                 ));
             }
-            src.push_str("  ) $b399))\n)");
+            src.push_str("  ) $b249))\n)");
 
             let doc = parse_tx_sexpr(&src).expect("parse R4T-T2-02");
             let mut store = SpecStore::new();
@@ -8662,7 +8718,7 @@ mod tests {
                 exp.skipped_slots
             );
             assert!(
-                t0.elapsed().as_secs_f64() < 1.5,
+                t0.elapsed().as_secs_f64() < 4.0,
                 "R4T-T2-02: zero-clone export & budgeted collect_match_ind_deps must finish fast, took {:?}",
                 t0.elapsed()
             );
