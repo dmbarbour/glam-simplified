@@ -2020,4 +2020,64 @@ mod tests {
         dispatch(&ok_ctx, &["init".into()]).expect("R3V-S5-03 negative control: valid init");
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r3h_ha_02_cli_view_src_slot_and_root_dot() {
+        let home = temp_dir("r3h_ha_02_cli");
+        let ctx = CliContext {
+            home: home.clone(),
+            projects: vec!["main".into()],
+            users: vec!["user".into()],
+            pure: true,
+            macro_stack: Vec::new(),
+        };
+        dispatch(&ctx, &["init".into()]).expect("init");
+        let tx_file = home.join("root_and_opt.glam");
+        std::fs::write(
+            &tx_file,
+            r#"(:tx
+              (:data Opt () (None) (Some ($x : :U64)))
+              (:introduce mk : Opt = (:ctor Opt.Some 10))
+              (:introduce f : (:pi (($o : Opt)) :U64) =
+                (:lam (($o : Opt))
+                  (:match $o Opt :U64
+                    (:arm None () 0)
+                    (:arm Some ($x) $x))))
+              (:introduce . : :U64 = 42))"#,
+        )
+        .unwrap();
+        dispatch(&ctx, &["tx".into(), tx_file.to_string_lossy().into_owned()]).expect("tx");
+
+        // Verify `print_resolved_slot_in_object` on the DB-resolved object produces lossless output.
+        let db = GlamDb::open(&home).unwrap();
+        let head = db.get_ref("main", "head").unwrap().unwrap();
+        let commit = db.get_commit(&head.commit_hash).unwrap();
+        let obj = db.resolve_spec(&commit.root_spec).unwrap();
+        let f_src =
+            glam_obj::print_resolved_slot_in_object(&obj, &glam_obj::SlotPath::from_dotted("f"))
+                .expect("print f");
+        assert!(
+            f_src.contains("(:arm None")
+                && f_src.contains("(:arm Some")
+                && !f_src.contains("<Data>")
+                && !f_src.contains("(:arm Arm"),
+            "R3H-HA-02: CLI view --src f must print lossless arms/schema, got:\n{f_src}"
+        );
+
+        // Verify CLI commands accept both normal slots and root slot `.` cleanly!
+        for argv in [
+            vec!["view".into(), "--src".into(), "head".into(), "f".into()],
+            vec!["view".into(), "--src".into(), "head".into(), ".".into()],
+            vec!["view".into(), "head".into(), ".".into()],
+            vec!["eval".into(), ".".into()],
+            vec!["query".into(), "footprint".into(), ".".into()],
+            vec!["query".into(), "blast".into(), ".".into()],
+            vec!["query".into(), "autopar".into(), ".".into()],
+        ] {
+            dispatch(&ctx, &argv)
+                .unwrap_or_else(|e| panic!("R3H-HA-02: CLI {argv:?} must succeed, got: {e}"));
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
