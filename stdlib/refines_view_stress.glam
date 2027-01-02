@@ -187,22 +187,29 @@
   (:extend PackedWord
     (:introduce rep_flat : (:IsFlat :U32) = (:flat-proof :U32))
 
+    ; Single source of truth shared by executable bit-packing AND the QF_ABV LRAT proof!
+    (:introduce rd_clear_mask  : :U64 = 0xfffff07f)
+    (:introduce rd_shift       : :U64 = 7)
+    (:introduce rs1_shift      : :U64 = 12)
+    (:introduce imm_clear_mask : :U64 = 0xe001ffff)
+    (:introduce imm_field_mask : :U64 = 0xfff)
+
     (:introduce pack : (:-> ($ ^InsnRec) :U32) =
       (:lam (($x : ^InsnRec))
         (:let* ((($op  : :U32) (:u32.and (:u8.cast.u32 (:proj $x op)) 0x7fu32))
-                (($rd  : :U32) (:u32.shl (:u32.and (:u8.cast.u32 (:proj $x rd)) 0x1fu32) 7u32))
-                (($rs1 : :U32) (:u32.shl (:u32.and (:u8.cast.u32 (:proj $x rs1)) 0x1fu32) 12u32))
-                (($imm : :U32) (:u32.shl (:u32.and (:i32.cast.u32 (:proj $x imm)) 0xfffu32) 17u32)))
+                (($rd  : :U32) (:u32.shl (:u32.and (:u8.cast.u32 (:proj $x rd)) 0x1fu32) (:u64.cast.u32 rd_shift)))
+                (($rs1 : :U32) (:u32.shl (:u32.and (:u8.cast.u32 (:proj $x rs1)) 0x1fu32) (:u64.cast.u32 rs1_shift)))
+                (($imm : :U32) (:u32.shl (:u32.and (:i32.cast.u32 (:proj $x imm)) (:u64.cast.u32 imm_field_mask)) 17u32)))
           (:u32.or $op (:u32.or $rd (:u32.or $rs1 $imm))))))
 
     (:introduce get_op : (:-> ($ :U32) :U8) =
       (:lam (($w : :U32)) (:u32.cast.u8 (:u32.and $w 0x7fu32))))
 
     (:introduce get_rd : (:-> ($ :U32) :U8) =
-      (:lam (($w : :U32)) (:u32.cast.u8 (:u32.and (:u32.shr $w 7u32) 0x1fu32))))
+      (:lam (($w : :U32)) (:u32.cast.u8 (:u32.and (:u32.shr $w (:u64.cast.u32 rd_shift)) 0x1fu32))))
 
     (:introduce get_rs1 : (:-> ($ :U32) :U8) =
-      (:lam (($w : :U32)) (:u32.cast.u8 (:u32.and (:u32.shr $w 12u32) 0x1fu32))))
+      (:lam (($w : :U32)) (:u32.cast.u8 (:u32.and (:u32.shr $w (:u64.cast.u32 rs1_shift)) 0x1fu32))))
 
     ; Sign-extending 12-bit immediate via arithmetic shift `(w << 3) >>s 20` -> exact `I32[-2048..2047]`!
     (:introduce get_imm : (:-> ($ :U32) :I32) =
@@ -215,20 +222,13 @@
 
     (:introduce set_rd : (:-> ($ :U32) ($ :U8) :U32) =
       (:lam (($w : :U32) ($r : :U8))
-        (:let ($cleared : :U32) (:u32.and $w 0xfffff07fu32)
-          (:u32.or $cleared (:u32.shl (:u32.and (:u8.cast.u32 $r) 0x1fu32) 7u32)))))
+        (:let ($cleared : :U32) (:u32.and $w (:u64.cast.u32 rd_clear_mask))
+          (:u32.or $cleared (:u32.shl (:u32.and (:u8.cast.u32 $r) 0x1fu32) (:u64.cast.u32 rd_shift))))))
 
     (:introduce set_imm : (:-> ($ :U32) ($ :I32) :U32) =
       (:lam (($w : :U32) ($k : :I32))
-        (:let ($cleared : :U32) (:u32.and $w 0xe001ffffu32)
-          (:u32.or $cleared (:u32.shl (:u32.and (:i32.cast.u32 $k) 0xfffu32) 17u32)))))
-
-    ; Constants mirrored into the QF_ABV LRAT proof (so law mutants mutate ONE source of truth!)
-    (:introduce rd_clear_mask  : :U64 = 0xfffff07f)
-    (:introduce rd_shift       : :U64 = 7)
-    (:introduce rs1_shift      : :U64 = 12)
-    (:introduce imm_clear_mask : :U64 = 0xe001ffff)
-    (:introduce imm_field_mask : :U64 = 0xfff))
+        (:let ($cleared : :U32) (:u32.and $w (:u64.cast.u32 imm_clear_mask))
+          (:u32.or $cleared (:u32.shl (:u32.and (:i32.cast.u32 $k) (:u64.cast.u32 imm_field_mask)) 17u32))))))
 
   ; Universal 2^32 LRAT proofs verifying `PackedWord` field roundtrips & non-interference!
   (:introduce META.proof.packed_refines : VCList =

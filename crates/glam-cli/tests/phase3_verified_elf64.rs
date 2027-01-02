@@ -278,8 +278,8 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
         ],
     );
     assert!(
-        rv_mut.contains("\"killed\":5") && rv_mut.contains("\"survived\":0"),
-        "expected 5/5 declarative RV64I code-body + ABI mutants killed: {rv_mut}"
+        rv_mut.contains("\"killed\":6") && rv_mut.contains("\"survived\":0"),
+        "expected 6/6 declarative RV64I code-body + imm12 + ABI mutants killed: {rv_mut}"
     );
 
     let rv_dist = home.join("dist_rv64");

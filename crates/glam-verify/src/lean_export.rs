@@ -867,17 +867,55 @@ fn term_mentions_any_below(term: &Term, cutoff: usize) -> bool {
     false
 }
 
-/// Certified discharge strategy for an omitted indexed-`Match` constructor arm (`R1V-S4-02`).
+/// One projection/injection step down an index-disjointness witness (`R2V-S4-01`).
+#[derive(Debug, Clone)]
+enum InjectStep {
+    /// Structure field projection (`congrArg (fun x => x.f{fi}) h_absurd`) — immune to preceding `Prop` fields.
+    StructField(usize),
+    /// Non-dependent `PSigma` projection (`congrArg (fun x => x.fst/snd) h_absurd`) — immune to `Prop` `fst`.
+    PairField(bool),
+    /// Non-structure `inductive` `injection` skipping `skip` preceding non-`Prop` fields.
+    InjectSkip(usize),
+}
+
+impl InjectStep {
+    fn write_lean(&self, out: &mut String) {
+        match *self {
+            Self::StructField(fi) => {
+                let _ = write!(
+                    out,
+                    "have h_absurd := congrArg (fun x => x.f{fi}) h_absurd; "
+                );
+            }
+            Self::PairField(is_snd) => {
+                let field = if is_snd { "snd" } else { "fst" };
+                let _ = write!(
+                    out,
+                    "have h_absurd := congrArg (fun x => x.{field}) h_absurd; "
+                );
+            }
+            Self::InjectSkip(skip) => {
+                out.push_str("injection h_absurd with ");
+                for _ in 0..skip {
+                    out.push_str("_ ");
+                }
+                out.push_str("h_absurd; ");
+            }
+        }
+    }
+}
+
+/// Certified discharge strategy for an omitted indexed-`Match` constructor arm (`R1V-S4-02`, `R2V-S4-01`).
 #[derive(Debug, Clone)]
 enum IndexDisjoint {
     TopNoMatch,
     TopDecide,
     TopBytesDecide,
     NestedCases,
-    /// Outermost-last sequence of 0-based `injection` field offsets down to a `String`/`BitVec` mismatch.
-    NestedInject(Vec<usize>),
-    /// Outermost-last sequence of 0-based `injection` field offsets down to a `ByteArray` mismatch.
-    NestedBytesInject(Vec<usize>),
+    /// Outermost-last sequence of projection/injection steps down to a `String`/`BitVec` mismatch.
+    NestedInject(Vec<InjectStep>),
+    /// Outermost-last sequence of projection/injection steps down to a `ByteArray` mismatch.
+    NestedBytesInject(Vec<InjectStep>),
 }
 
 impl IndexDisjoint {
@@ -892,173 +930,21 @@ impl IndexDisjoint {
             Self::NestedCases => "(False.elim (by cases h_absurd))".into(),
             Self::NestedInject(path) => {
                 let mut steps = String::new();
-                for &skip in path.iter().rev() {
-                    steps.push_str("injection h_absurd with ");
-                    for _ in 0..skip {
-                        steps.push_str("_ ");
-                    }
-                    steps.push_str("h_absurd; ");
+                for step in path.iter().rev() {
+                    step.write_lean(&mut steps);
                 }
                 format!("(False.elim (by {steps}exact absurd h_absurd (by decide)))")
             }
             Self::NestedBytesInject(path) => {
                 let mut steps = String::new();
-                for &skip in path.iter().rev() {
-                    steps.push_str("injection h_absurd with ");
-                    for _ in 0..skip {
-                        steps.push_str("_ ");
-                    }
-                    steps.push_str("h_absurd; ");
+                for step in path.iter().rev() {
+                    step.write_lean(&mut steps);
                 }
                 format!(
                     "(False.elim (by {steps}exact absurd (congrArg (fun b => b.data.toList) h_absurd) (by decide)))"
                 )
             }
         }
-    }
-}
-
-/// Recursively prove structural disjointness between normalized index terms `ia` and `ra`
-/// (`R1V-S4-02`, `R1H-HA-03`/`HB-06`/`HC-04`: respects `!d.is_prop`, skips dependent `PSigma` `snd`
-/// and `Prop` `Exists`, short-circuits equal terms, and charges `work_budget`).
-fn check_indices_disjoint(
-    env: &Env,
-    indexed_inds: &BTreeMap<String, usize>,
-    ia: &Term,
-    ra: &Term,
-    depth: usize,
-    work_budget: &mut usize,
-) -> Result<Option<IndexDisjoint>, String> {
-    if depth >= 32 || ia == ra {
-        return Ok(None);
-    }
-    if *work_budget == 0 {
-        return Err("exceeded Lean export per-slot analysis work budget".into());
-    }
-    *work_budget -= 1;
-    let ia_w = whnf(env, ia, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ia.clone());
-    let ra_w = whnf(env, ra, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ra.clone());
-    if ia_w == ra_w {
-        return Ok(None);
-    }
-    match (&ia_w, &ra_w) {
-        (
-            Term::Ctor {
-                data_name: d1,
-                ctor_idx: c1,
-                fields: f1,
-                ..
-            },
-            Term::Ctor {
-                data_name: d2,
-                ctor_idx: c2,
-                fields: f2,
-                ..
-            },
-        ) if d1 == d2 && env.get_inductive(d1).is_some_and(|d| !d.is_prop) => {
-            if c1 != c2 {
-                return Ok(Some(if depth == 0 {
-                    IndexDisjoint::TopNoMatch
-                } else {
-                    IndexDisjoint::NestedCases
-                }));
-            }
-            if f1.len() == f2.len() {
-                let idx_skip = indexed_inds.get(d1).copied().unwrap_or(0);
-                for (fi, (a, b)) in f1.iter().zip(f2.iter()).enumerate() {
-                    match check_indices_disjoint(env, indexed_inds, a, b, depth + 1, work_budget)? {
-                        Some(IndexDisjoint::TopDecide) => {
-                            return Ok(Some(IndexDisjoint::NestedInject(vec![idx_skip + fi])));
-                        }
-                        Some(IndexDisjoint::NestedInject(mut path)) => {
-                            path.push(idx_skip + fi);
-                            return Ok(Some(IndexDisjoint::NestedInject(path)));
-                        }
-                        Some(IndexDisjoint::TopBytesDecide) => {
-                            return Ok(Some(IndexDisjoint::NestedBytesInject(vec![idx_skip + fi])));
-                        }
-                        Some(IndexDisjoint::NestedBytesInject(mut path)) => {
-                            path.push(idx_skip + fi);
-                            return Ok(Some(IndexDisjoint::NestedBytesInject(path)));
-                        }
-                        Some(_) => return Ok(Some(IndexDisjoint::NestedCases)),
-                        None => {}
-                    }
-                }
-            }
-            Ok(None)
-        }
-        (
-            Term::Pair {
-                fst: a1,
-                snd: b1,
-                sigma_ty: st1,
-                ..
-            },
-            Term::Pair {
-                fst: a2, snd: b2, ..
-            },
-        ) => {
-            let st_w = whnf(env, st1, EXPORT_WHNF_FUEL).unwrap_or_else(|_| (**st1).clone());
-            let (is_prop_sig, snd_dep) = match &st_w {
-                Term::Sigma { fst_ty, snd_ty, .. } => {
-                    let fst_is_prop = glam_kernel::infer_closed(env, fst_ty)
-                        .and_then(|s| whnf(env, &s, EXPORT_WHNF_FUEL))
-                        .is_ok_and(|s| matches!(s, Term::Sort(Sort::Prop)));
-                    let snd_dep = term_mentions_any_below(snd_ty, 1);
-                    let snd_is_prop = !snd_dep
-                        && glam_kernel::infer_closed(env, snd_ty)
-                            .and_then(|s| whnf(env, &s, EXPORT_WHNF_FUEL))
-                            .is_ok_and(|s| matches!(s, Term::Sort(Sort::Prop)));
-                    (fst_is_prop && snd_is_prop, snd_dep)
-                }
-                _ => (false, true),
-            };
-            if is_prop_sig {
-                return Ok(None);
-            }
-            let pairs: Vec<(usize, &Term, &Term)> = if snd_dep {
-                vec![(0, a1.as_ref(), a2.as_ref())]
-            } else {
-                vec![(0, a1.as_ref(), a2.as_ref()), (1, b1.as_ref(), b2.as_ref())]
-            };
-            for (fi, a, b) in pairs {
-                match check_indices_disjoint(env, indexed_inds, a, b, depth + 1, work_budget)? {
-                    Some(IndexDisjoint::TopDecide) => {
-                        return Ok(Some(IndexDisjoint::NestedInject(vec![fi])));
-                    }
-                    Some(IndexDisjoint::NestedInject(mut path)) => {
-                        path.push(fi);
-                        return Ok(Some(IndexDisjoint::NestedInject(path)));
-                    }
-                    Some(IndexDisjoint::TopBytesDecide) => {
-                        return Ok(Some(IndexDisjoint::NestedBytesInject(vec![fi])));
-                    }
-                    Some(IndexDisjoint::NestedBytesInject(mut path)) => {
-                        path.push(fi);
-                        return Ok(Some(IndexDisjoint::NestedBytesInject(path)));
-                    }
-                    Some(_) => return Ok(Some(IndexDisjoint::NestedCases)),
-                    None => {}
-                }
-            }
-            Ok(None)
-        }
-        (Term::BoolVal(b1), Term::BoolVal(b2)) if b1 != b2 => Ok(Some(if depth == 0 {
-            IndexDisjoint::TopNoMatch
-        } else {
-            IndexDisjoint::NestedCases
-        })),
-        (Term::IntVal(k1, v1), Term::IntVal(k2, v2))
-            if k1 == k2 && k1.normalize(*v1) != k2.normalize(*v2) =>
-        {
-            Ok(Some(IndexDisjoint::TopDecide))
-        }
-        (Term::StrVal(s1), Term::StrVal(s2)) if s1 != s2 => Ok(Some(IndexDisjoint::TopDecide)),
-        (Term::BytesVal(b1), Term::BytesVal(b2)) if b1 != b2 => {
-            Ok(Some(IndexDisjoint::TopBytesDecide))
-        }
-        _ => Ok(None),
     }
 }
 
@@ -1759,6 +1645,248 @@ impl<'a> TermExporter<'a> {
         let res = self.is_prop_type_inferred(snd_ty);
         self.pop_local();
         res
+    }
+
+    /// Classify whether a field type `ty` (in current `self.locals`) erases to Lean `Prop`
+    /// (so Lean 4's `injection` tactic omits an equation for it), returning `Ok(None)` to fail
+    /// closed whenever its sort cannot be reliably inferred (`R2V-S4-01`).
+    fn classify_lean_prop_for_injection(&mut self, ty: &Term) -> Result<Option<bool>, String> {
+        let Ok(sort_ty) = infer_with_locals(self.env, &self.locals, ty) else {
+            return Ok(None);
+        };
+        let Ok(Term::Sort(s)) = whnf(self.env, &sort_ty, EXPORT_WHNF_FUEL) else {
+            return Ok(None);
+        };
+        if s.is_prop() {
+            return Ok(Some(true));
+        }
+        Ok(Some(self.is_lean_prop_valued_type(ty)?))
+    }
+
+    /// Recursively prove structural disjointness between normalized index terms `ia` and `ra`
+    /// under `self.locals` (`R1V-S4-02`, `R1H-HA-03`/`HB-06`/`HC-04`, `R2V-S4-01`):
+    /// - Uses `congrArg (fun x => x.f{fi})` for `structure_inds` and `x.fst`/`x.snd` for
+    ///   non-dependent `PSigma` (100% immune to Lean 4 `injection` skipping `Prop` fields).
+    /// - For non-structure `inductive`s, counts only non-`Prop` preceding fields, skips
+    ///   dependent fields and demoted-index inductives, and fails closed if any field sort
+    ///   cannot be verified.
+    fn check_indices_disjoint(
+        &mut self,
+        ia: &Term,
+        ra: &Term,
+        depth: usize,
+    ) -> Result<Option<IndexDisjoint>, String> {
+        if depth >= 32 || ia == ra {
+            return Ok(None);
+        }
+        self.charge_work(1)?;
+        let ia_w = whnf(self.env, ia, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ia.clone());
+        let ra_w = whnf(self.env, ra, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ra.clone());
+        if ia_w == ra_w {
+            return Ok(None);
+        }
+        match (&ia_w, &ra_w) {
+            (
+                Term::Ctor {
+                    data_name: d1,
+                    ctor_idx: c1,
+                    type_args: ta1,
+                    fields: f1,
+                },
+                Term::Ctor {
+                    data_name: d2,
+                    ctor_idx: c2,
+                    fields: f2,
+                    ..
+                },
+            ) if d1 == d2 => {
+                let Some(decl) = self.env.get_inductive(d1).cloned() else {
+                    return Ok(None);
+                };
+                if decl.is_prop {
+                    return Ok(None);
+                }
+                if c1 != c2 {
+                    return Ok(Some(if depth == 0 {
+                        IndexDisjoint::TopNoMatch
+                    } else {
+                        IndexDisjoint::NestedCases
+                    }));
+                }
+                if f1.len() != f2.len() {
+                    return Ok(None);
+                }
+                if self.structure_inds.contains(d1) {
+                    for (fi, (a, b)) in f1.iter().zip(f2.iter()).enumerate() {
+                        match self.check_indices_disjoint(a, b, depth + 1)? {
+                            Some(IndexDisjoint::TopDecide) => {
+                                return Ok(Some(IndexDisjoint::NestedInject(vec![
+                                    InjectStep::StructField(fi),
+                                ])));
+                            }
+                            Some(IndexDisjoint::NestedInject(mut path)) => {
+                                path.push(InjectStep::StructField(fi));
+                                return Ok(Some(IndexDisjoint::NestedInject(path)));
+                            }
+                            Some(IndexDisjoint::TopBytesDecide) => {
+                                return Ok(Some(IndexDisjoint::NestedBytesInject(vec![
+                                    InjectStep::StructField(fi),
+                                ])));
+                            }
+                            Some(IndexDisjoint::NestedBytesInject(mut path)) => {
+                                path.push(InjectStep::StructField(fi));
+                                return Ok(Some(IndexDisjoint::NestedBytesInject(path)));
+                            }
+                            Some(_) => return Ok(Some(IndexDisjoint::NestedCases)),
+                            None => {}
+                        }
+                    }
+                    return Ok(None);
+                }
+                // Demoted-index (`use_indices`) inductives turn parameters into Lean indices
+                // whose `injection` arity/HEq behavior is non-uniform; fail closed on nested
+                // same-constructor injection (different constructors already succeeded above).
+                if self.indexed_inds.contains_key(d1) {
+                    return Ok(None);
+                }
+                let Some(cdecl) = decl.ctors.get(*c1) else {
+                    return Ok(None);
+                };
+                let p = decl.params.len();
+                if cdecl.fields.len() != f1.len() || ta1.len() < p {
+                    return Ok(None);
+                }
+                let mut subst_budget = MAX_SUBST_NODES;
+                let mut non_prop_skip = 0usize;
+                for (fi, (a, b)) in f1.iter().zip(f2.iter()).enumerate() {
+                    let mut env_vals = Vec::with_capacity(p + fi);
+                    env_vals.extend_from_slice(&ta1[..p]);
+                    env_vals.extend_from_slice(&f1[..fi]);
+                    let Ok(inst_fty) =
+                        try_subst_params(&cdecl.fields[fi].1, &env_vals, &mut subst_budget)
+                    else {
+                        break;
+                    };
+                    let Some(is_prop) = self.classify_lean_prop_for_injection(&inst_fty)? else {
+                        break;
+                    };
+                    if is_prop {
+                        continue;
+                    }
+                    // Dependent fields produce `HEq` under Lean 4 `injection`; skip safely.
+                    if !term_mentions_any_below(&cdecl.fields[fi].1, fi) {
+                        match self.check_indices_disjoint(a, b, depth + 1)? {
+                            Some(IndexDisjoint::TopDecide) => {
+                                return Ok(Some(IndexDisjoint::NestedInject(vec![
+                                    InjectStep::InjectSkip(non_prop_skip),
+                                ])));
+                            }
+                            Some(IndexDisjoint::NestedInject(mut path)) => {
+                                path.push(InjectStep::InjectSkip(non_prop_skip));
+                                return Ok(Some(IndexDisjoint::NestedInject(path)));
+                            }
+                            Some(IndexDisjoint::TopBytesDecide) => {
+                                return Ok(Some(IndexDisjoint::NestedBytesInject(vec![
+                                    InjectStep::InjectSkip(non_prop_skip),
+                                ])));
+                            }
+                            Some(IndexDisjoint::NestedBytesInject(mut path)) => {
+                                path.push(InjectStep::InjectSkip(non_prop_skip));
+                                return Ok(Some(IndexDisjoint::NestedBytesInject(path)));
+                            }
+                            Some(_) => return Ok(Some(IndexDisjoint::NestedCases)),
+                            None => {}
+                        }
+                    }
+                    non_prop_skip += 1;
+                }
+                Ok(None)
+            }
+            (
+                Term::Pair {
+                    fst: a1,
+                    snd: b1,
+                    sigma_ty: st1,
+                    ..
+                },
+                Term::Pair {
+                    fst: a2, snd: b2, ..
+                },
+            ) => {
+                let st_w =
+                    whnf(self.env, st1, EXPORT_WHNF_FUEL).unwrap_or_else(|_| (**st1).clone());
+                let (fst_is_prop, snd_is_prop, snd_dep) = match &st_w {
+                    Term::Sigma {
+                        fst_mult,
+                        fst_ty,
+                        snd_ty,
+                    } => {
+                        let fst_p = self.is_lean_prop_valued_type(fst_ty)?;
+                        let dep = term_mentions_any_below(snd_ty, 1);
+                        let snd_p = if dep {
+                            self.push_local(*fst_mult, (**fst_ty).clone(), None);
+                            let r = self.is_lean_prop_valued_type(snd_ty);
+                            self.pop_local();
+                            r?
+                        } else {
+                            self.is_lean_prop_valued_type(snd_ty)?
+                        };
+                        (fst_p, snd_p, dep)
+                    }
+                    _ => (false, false, true),
+                };
+                if fst_is_prop && snd_is_prop {
+                    return Ok(None);
+                }
+                let mut pairs: Vec<(bool, &Term, &Term)> = Vec::with_capacity(2);
+                if !fst_is_prop {
+                    pairs.push((false, a1.as_ref(), a2.as_ref()));
+                }
+                if !snd_dep && !snd_is_prop {
+                    pairs.push((true, b1.as_ref(), b2.as_ref()));
+                }
+                for (is_snd, a, b) in pairs {
+                    match self.check_indices_disjoint(a, b, depth + 1)? {
+                        Some(IndexDisjoint::TopDecide) => {
+                            return Ok(Some(IndexDisjoint::NestedInject(vec![
+                                InjectStep::PairField(is_snd),
+                            ])));
+                        }
+                        Some(IndexDisjoint::NestedInject(mut path)) => {
+                            path.push(InjectStep::PairField(is_snd));
+                            return Ok(Some(IndexDisjoint::NestedInject(path)));
+                        }
+                        Some(IndexDisjoint::TopBytesDecide) => {
+                            return Ok(Some(IndexDisjoint::NestedBytesInject(vec![
+                                InjectStep::PairField(is_snd),
+                            ])));
+                        }
+                        Some(IndexDisjoint::NestedBytesInject(mut path)) => {
+                            path.push(InjectStep::PairField(is_snd));
+                            return Ok(Some(IndexDisjoint::NestedBytesInject(path)));
+                        }
+                        Some(_) => return Ok(Some(IndexDisjoint::NestedCases)),
+                        None => {}
+                    }
+                }
+                Ok(None)
+            }
+            (Term::BoolVal(b1), Term::BoolVal(b2)) if b1 != b2 => Ok(Some(if depth == 0 {
+                IndexDisjoint::TopNoMatch
+            } else {
+                IndexDisjoint::NestedCases
+            })),
+            (Term::IntVal(k1, v1), Term::IntVal(k2, v2))
+                if k1 == k2 && k1.normalize(*v1) != k2.normalize(*v2) =>
+            {
+                Ok(Some(IndexDisjoint::TopDecide))
+            }
+            (Term::StrVal(s1), Term::StrVal(s2)) if s1 != s2 => Ok(Some(IndexDisjoint::TopDecide)),
+            (Term::BytesVal(b1), Term::BytesVal(b2)) if b1 != b2 => {
+                Ok(Some(IndexDisjoint::TopBytesDecide))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// True iff `term` syntactically contains any inductive in `self.promoted_levels` or any
@@ -3658,10 +3786,8 @@ impl<'a> TermExporter<'a> {
                 let scrut_s = self.emit_term(scrutinee, depth + 1)?;
                 let scrut = self.resolve_match_scrutinee(scrutinee)?;
                 let maybe_decl = self.env.get_inductive(&scrut.data_name).cloned();
-                let needs_indexed_motive = *motive_arity > 0
-                    || maybe_decl
-                        .as_ref()
-                        .is_some_and(|d| !d.indices.is_empty() && arms.len() < d.ctors.len());
+                let needs_indexed_motive =
+                    *motive_arity > 0 || maybe_decl.as_ref().is_some_and(|d| !d.indices.is_empty());
                 if needs_indexed_motive {
                     let decl = maybe_decl.ok_or_else(|| {
                         format!("unknown inductive '{}' in Match", scrut.data_name)
@@ -3698,6 +3824,12 @@ impl<'a> TermExporter<'a> {
                         .get(&scrut.data_name)
                         .copied()
                         .unwrap_or(0);
+                    if n_idx_wildcards > 0 {
+                        return Err(format!(
+                            "dependent/indexed Match on demoted-index inductive '{}' is not supported in Lean export",
+                            scrut.data_name
+                        ));
+                    }
                     let mut idx_ty_s = Vec::with_capacity(m);
                     let mut non_dep_indices = Vec::with_capacity(m);
                     let mut discrs = Vec::with_capacity(m + 1 + if has_omitted { m } else { 0 });
@@ -3917,10 +4049,14 @@ impl<'a> TermExporter<'a> {
                             for fi in 0..n_fields {
                                 field_env.push(Term::Var(n_fields - 1 - fi));
                             }
-                            // `R1V-S4-02`: instantiate `cdecl.ret_indices[j]` with `param_args`,
+                            // `R1V-S4-02` / `R2V-S4-01`: push omitted constructor's field locals
+                            // so `check_indices_disjoint` types `ia`/`ra` in the exact arm context,
                             // normalize both sides via `whnf`, and find a non-dependent index with
-                            // a certified top-level or nested head mismatch; fail closed otherwise.
-                            let mut witness: Option<(usize, IndexDisjoint)> = None;
+                            // a certified discharge; fail closed otherwise.
+                            let pushed_omitted =
+                                self.push_match_arm_locals(&scrut, ci, &mut subst_budget)?;
+                            let mut witness_res: Result<Option<(usize, IndexDisjoint)>, String> =
+                                Ok(None);
                             for (eq_pos, &j) in non_dep_indices.iter().enumerate() {
                                 let Some(raw_ra) = cdecl.ret_indices.get(j) else {
                                     continue;
@@ -3930,20 +4066,28 @@ impl<'a> TermExporter<'a> {
                                 } else {
                                     index_args[j].shift(n_fields as isize, 0)
                                 };
-                                let ra = try_subst_params(raw_ra, &field_env, &mut subst_budget)?;
-                                if let Some(disj) = check_indices_disjoint(
-                                    self.env,
-                                    self.indexed_inds,
-                                    &ia,
-                                    &ra,
-                                    0,
-                                    &mut self.work_budget,
-                                )? {
-                                    witness = Some((eq_pos, disj));
-                                    break;
+                                let ra =
+                                    match try_subst_params(raw_ra, &field_env, &mut subst_budget) {
+                                        Ok(t) => t,
+                                        Err(e) => {
+                                            witness_res = Err(e);
+                                            break;
+                                        }
+                                    };
+                                match self.check_indices_disjoint(&ia, &ra, 0) {
+                                    Ok(Some(disj)) => {
+                                        witness_res = Ok(Some((eq_pos, disj)));
+                                        break;
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        witness_res = Err(e);
+                                        break;
+                                    }
                                 }
                             }
-                            let Some((witness_eq_pos, disj)) = witness else {
+                            self.pop_locals(pushed_omitted);
+                            let Some((witness_eq_pos, disj)) = witness_res? else {
                                 return Err(format!(
                                     "omitted Match arm '{}.{}' cannot be discharged by non-dependent index disjointness in Lean 4",
                                     scrut.data_name, cdecl.name
@@ -7458,9 +7602,10 @@ mod tests {
             exp.skipped_slots
         );
         assert!(
-            exp.lean_source
-                .contains("injection h_absurd with h_absurd; exact absurd h_absurd (by decide)"),
-            "expected nested String injection discharge for BoxS.MkS \"a\" vs \"b\":\n{}",
+            exp.lean_source.contains(
+                "have h_absurd := congrArg (fun x => x.f0) h_absurd; exact absurd h_absurd (by decide)"
+            ),
+            "expected nested String structure-field congrArg discharge for BoxS.MkS \"a\" vs \"b\":\n{}",
             exp.lean_source
         );
         assert!(
@@ -7638,5 +7783,150 @@ mod tests {
             exp_dag.skipped_slots
         );
         maybe_dump_lean("audit_r1h_4_tree_dag30.lean", &exp_dag.lean_source);
+    }
+
+    #[test]
+    fn audit_r2v_4_lean_export_prop_field_struct_full_arm_gadt_and_nonunif() {
+        // 1. `R2V-S4-01` + `R2V-S4-03`:
+        //    - `BoxP` (structure) with a `Prop` field BEFORE a `U64` field -> `congrArg (fun x => x.f1)`!
+        //    - `IndP` (2-ctor non-structure inductive) with a `Prop` field BEFORE a `U64` field
+        //      -> `injection h_absurd with h_absurd;` (0 skipped `_` because `Prop` is omitted)!
+        //    - `PSigma` with `Prop` `fst` and `U64` `snd` -> `congrArg (fun x => x.snd)`!
+        //    - Full-arm `motive_arity == 0` `Match` on indexed GADT `GBool : Bool -> Type 0`
+        //      with concrete scrutinee `GBool true` -> emits `(match (motive := ...) ...)`!
+        let src_ok = r#"(:tx
+          (:data BoxP () (MkP (~h : (:Eq :U64 0 0)) ($n : :U64)))
+          (:data IndP ()
+            (MkI (~h : (:Eq :U64 0 0)) ($n : :U64))
+            (EmptyI))
+          (:data GPropFields ()
+            : ((~bp : ^BoxP)
+               (~ip : ^IndP)
+               (~ps : (:sigma ($h : (:Eq :U64 0 0)) :U64)))
+            (K0 ($x : :U64)
+              : ((:ctor ^BoxP.MkP (:refl :U64 0) 0)
+                 (:ctor ^IndP.MkI (:refl :U64 0) 0)
+                 (:pair (:refl :U64 0) 0 : (:sigma ($h : (:Eq :U64 0 0)) :U64))))
+            (K1 ($x : :U64)
+              : ((:ctor ^BoxP.MkP (:refl :U64 0) 1)
+                 (:ctor ^IndP.MkI (:refl :U64 0) 0)
+                 (:pair (:refl :U64 0) 0 : (:sigma ($h : (:Eq :U64 0 0)) :U64))))
+            (K2 ($x : :U64)
+              : ((:ctor ^BoxP.MkP (:refl :U64 0) 0)
+                 (:ctor ^IndP.MkI (:refl :U64 0) 1)
+                 (:pair (:refl :U64 0) 0 : (:sigma ($h : (:Eq :U64 0 0)) :U64))))
+            (K3 ($x : :U64)
+              : ((:ctor ^BoxP.MkP (:refl :U64 0) 0)
+                 (:ctor ^IndP.MkI (:refl :U64 0) 0)
+                 (:pair (:refl :U64 0) 1 : (:sigma ($h : (:Eq :U64 0 0)) :U64)))))
+          (:introduce only_k0 :
+            (:pi (($g : (:Data GPropFields
+                          (:ctor BoxP.MkP (:refl :U64 0) 0)
+                          (:ctor IndP.MkI (:refl :U64 0) 0)
+                          (:pair (:refl :U64 0) 0 : (:sigma ($h : (:Eq :U64 0 0)) :U64)))))
+              :U64) =
+            (:lam (($g : (:Data GPropFields
+                           (:ctor BoxP.MkP (:refl :U64 0) 0)
+                           (:ctor IndP.MkI (:refl :U64 0) 0)
+                           (:pair (:refl :U64 0) 0 : (:sigma ($h : (:Eq :U64 0 0)) :U64)))))
+              (:match $g GPropFields :U64
+                (:arm K0 ($x) $x))))
+          (:data GBool () : ((~b : :Bool))
+            (GT ($n : :U64) : (:true))
+            (GF ($s : :Str) : (:false)))
+          (:introduce full_arm_indexed :
+            (:pi (($g : (:Data GBool :true))) :U64) =
+            (:lam (($g : (:Data GBool :true)))
+              (:match $g GBool :U64
+                (:arm GT ($n) $n)
+                (:arm GF ($s) 99))))
+        )"#;
+        let doc = parse_tx_sexpr(src_ok).expect("parse R2V-4 ok test");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check R2V-4 ok test");
+        let exp =
+            export_resolved_object_to_lean(&rep.resolved, "audit_r2v_4/prop_fields_full_gadt");
+        assert!(
+            exp.skipped_slots.is_empty(),
+            "R2V-4 ok test must export every slot cleanly; skipped={:?}",
+            exp.skipped_slots
+        );
+        assert!(
+            exp.lean_source.contains(
+                "have h_absurd := congrArg (fun x => x.f1) h_absurd; exact absurd h_absurd (by decide)"
+            ),
+            "R2V-S4-01: BoxP structure must project .f1 via congrArg:\n{}",
+            exp.lean_source
+        );
+        assert!(
+            exp.lean_source
+                .contains("injection h_absurd with h_absurd; exact absurd h_absurd (by decide)"),
+            "R2V-S4-01: IndP with preceding Prop field must use 0 `_` skips in injection:\n{}",
+            exp.lean_source
+        );
+        assert!(
+            exp.lean_source.contains(
+                "have h_absurd := congrArg (fun x => x.snd) h_absurd; exact absurd h_absurd (by decide)"
+            ),
+            "R2V-S4-01: PSigma with Prop fst must project .snd via congrArg:\n{}",
+            exp.lean_source
+        );
+        assert!(
+            exp.lean_source
+                .contains(&format!("def {}", slot_lean_name("full_arm_indexed")))
+                && exp.lean_source.contains("(match (motive :="),
+            "R2V-S4-03: full-arm indexed Match must use indexed motive:\n{}",
+            exp.lean_source
+        );
+        maybe_dump_lean("audit_r2v_4_prop_fields_full_gadt.lean", &exp.lean_source);
+
+        // 2. `R2V-S4-02` negative: dependent `Match` on a demoted-index (`use_indices`) inductive
+        //    MUST fail closed into `skipped_slots` rather than emitting ill-typed Lean 4!
+        let src_nonunif = r#"(:tx
+          (:data NonUnif ((~A : (:Type 0)))
+            (Leaf ($x : ~A))
+            (Nest ($sub : (. (:sigma ($x : ~A) ~A)))))
+          (:introduce dep_nonunif :
+            (:pi (($t : (:Data NonUnif :U64))) :U64) =
+            (:lam (($t : (:Data NonUnif :U64)))
+              (:match $t NonUnif (:motive (~s) :U64)
+                (:arm Leaf ($x) $x)
+                (:arm Nest ($sub) 0))))
+        )"#;
+        let doc_nu = parse_tx_sexpr(src_nonunif).expect("parse R2V-4 nonunif test");
+        let mut store_nu = SpecStore::new();
+        let root_nu = store_nu.insert(SpecNode {
+            parents: doc_nu.delta.add_parents,
+            clauses: doc_nu.delta.clauses,
+        });
+        let rep_nu = check_object(
+            &mut store_nu,
+            &mut CheckCache::new(),
+            &std_eval_env(),
+            root_nu,
+        )
+        .expect("check R2V-4 nonunif test");
+        let exp_nu = export_resolved_object_to_lean(&rep_nu.resolved, "audit_r2v_4/nonunif_dep");
+        assert!(
+            exp_nu
+                .skipped_slots
+                .iter()
+                .any(|(k, m)| k == "dep_nonunif" && m.contains("demoted-index")),
+            "R2V-S4-02: dependent Match on demoted-index inductive must be skipped; skipped={:?}",
+            exp_nu.skipped_slots
+        );
+        assert!(
+            !exp_nu
+                .lean_source
+                .contains(&format!("def {}", slot_lean_name("dep_nonunif"))),
+            "R2V-S4-02: skipped dep_nonunif must not be emitted:\n{}",
+            exp_nu.lean_source
+        );
+        maybe_dump_lean("audit_r2v_4_nonunif_dep.lean", &exp_nu.lean_source);
     }
 }

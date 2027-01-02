@@ -162,7 +162,17 @@
                   (a0 $ea)
                   (a1 $eb))
                 $path
-                $vcs))))))
+                (^logic.vcons
+                  (^logic.vc "rv64_arg_a_fits_imm12" $path
+                    (^logic.and
+                      (^logic.sle (^logic.const 0xfffffffffffff800) $ea)
+                      (^logic.sle $ea (^logic.const 2047))))
+                  (^logic.vcons
+                    (^logic.vc "rv64_arg_b_fits_imm12" $path
+                      (^logic.and
+                        (^logic.sle (^logic.const 0xfffffffffffff800) $eb)
+                        (^logic.sle $eb (^logic.const 2047))))
+                    $vcs))))))))
 
     ; Typed label contract for `L_after_guard`:
     ; requires stack aligned, 1 active linear frame, and saved `ra`/`s0` intact in memory!
@@ -249,7 +259,13 @@
                 (^logic.vcons
                   (^logic.vc "rv64_write_sp_aligned16" $path
                     (^logic.aligned (:proj $st sp) 16))
-                  $vcs)))))))
+                  (^logic.vcons
+                    (^logic.vc "rv64_msg_rel_fits_imm12" $path
+                      (^logic.ult (^logic.const (:i32.cast.u64 $msg_rel)) (^logic.const 2048)))
+                    (^logic.vcons
+                      (^logic.vc "rv64_msg_len_fits_imm12" $path
+                        (^logic.ult (^logic.const (:bytes.len ^app.message)) (^logic.const 2048)))
+                      $vcs)))))))))
 
     ; Move sum `s0 -> a0`, restore `s0` & `ra` from `mem[sp]`/`mem[sp+8]`, release stack frame!
     (:introduce move_s0_to_a0 : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
@@ -369,7 +385,9 @@
     (:introduce META.mutant.unaligned_stack : :Str =
       "(:mutant (:expect-vc app.META.proof.hoare \"rv64_abi_align_ge16_pow2\") (:override abi.stack_align = 12))")
     (:introduce META.mutant.unaligned_elf_vaddr : :Str =
-      "(:mutant (:expect-vc elf.META.proof.layout \"elf_base_page_aligned\") (:override elf.base_vaddr = 0x400008))"))
+      "(:mutant (:expect-vc elf.META.proof.layout \"elf_base_page_aligned\") (:override elf.base_vaddr = 0x400008))")
+    (:introduce META.mutant.arg_a_overflows_imm12 : :Str =
+      "(:mutant (:expect-vc app.META.proof.hoare \"rv64_arg_a_fits_imm12\") (:override app.arg_a = 2048i32))"))
 
   ; Fulfill inherited `std/elf64` abstract slots for EM_RISCV (243)
   (:override elf.e_machine = 243u16)
