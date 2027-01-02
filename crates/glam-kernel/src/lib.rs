@@ -14,11 +14,12 @@ pub mod usage;
 
 pub use check::{
     CtorDecl, DEFAULT_WHNF_FUEL, Decl, Env, InductiveDecl, InductiveSpec, KernelError,
-    KernelSortTable, MAX_SUBST_NODES, MAX_WHNF_CONCAT_BYTES, NODE_FLAG_ARG_LINEAR,
+    KernelSortTable, LocalEntry, MAX_SUBST_NODES, MAX_WHNF_CONCAT_BYTES, NODE_FLAG_ARG_LINEAR,
     NODE_FLAG_ARG_ZERO, NODE_FLAG_BORROW_OBS_LIN, NODE_FLAG_BORROW_TGT_LIN, NODE_FLAG_BORROWED,
     NODE_FLAG_LP_FST_ZERO, NODE_FLAG_LP_SND_PROP, NODE_FLAG_MATCH_PROP, NodeSortInfo, check,
-    check_with_sorts, def_eq_with_locals, infer_closed, infer_with_locals, infer_with_sorts,
-    is_copyable_type, is_copyable_type_with_locals, is_flat_type, type_resource_mode, whnf,
+    check_with_sorts, def_eq_with_locals, infer_closed, infer_with_ctx, infer_with_locals,
+    infer_with_sorts, is_copyable_type, is_copyable_type_with_ctx, is_copyable_type_with_locals,
+    is_flat_type, type_resource_mode, whnf,
 };
 pub use prim::{
     ArithOp, IntKind, PrimOp, PrimOpTag, WrapArithOp, eval_add_carry, eval_arith_checked,

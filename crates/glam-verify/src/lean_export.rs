@@ -21,9 +21,9 @@ use glam_hash::{CanonicalHasher, Digest, GoalHash};
 #[cfg(test)]
 use glam_kernel::IntKind;
 use glam_kernel::{
-    BuiltinId, CtorDecl, DEFAULT_WHNF_FUEL, Env, GlobalKey, KernelSortTable, MAX_SUBST_NODES,
-    PrimOp, Sort, Term, Usage, WrapArithOp, check_with_sorts, infer_with_locals, infer_with_sorts,
-    is_copyable_type_with_locals, whnf,
+    BuiltinId, CtorDecl, DEFAULT_WHNF_FUEL, Env, GlobalKey, KernelSortTable, LocalEntry,
+    MAX_SUBST_NODES, PrimOp, Sort, Term, Usage, WrapArithOp, check_with_sorts, infer_with_ctx,
+    infer_with_locals, infer_with_sorts, is_copyable_type_with_ctx, whnf,
 };
 use glam_obj::abelian::proof_builtin_decl;
 use glam_obj::infer::{
@@ -1284,7 +1284,7 @@ struct TermExporter<'a> {
     promoted_levels: &'a BTreeMap<String, u32>,
     /// Optional authoritative per-subterm `KernelSortTable` from `check_with_sorts`/`infer_with_sorts` (`ErasedIr` Phase I1).
     sorts: Option<&'a KernelSortTable>,
-    locals: Vec<(Usage, Term)>,
+    locals: Vec<LocalEntry>,
     local_prop_arity: Vec<Option<usize>>,
     /// Shared per-slot analysis + emission step budget preventing exponential DAG blowups (`R16-HC-03`).
     work_budget: usize,
@@ -1474,7 +1474,7 @@ impl<'a> TermExporter<'a> {
 
     #[inline]
     fn push_local(&mut self, mult: Usage, ty: Term, prop_arity: Option<usize>) {
-        self.locals.push((mult, ty));
+        self.locals.push(LocalEntry { mult, ty });
         self.local_prop_arity.push(prop_arity);
     }
 
@@ -1489,6 +1489,33 @@ impl<'a> TermExporter<'a> {
         for _ in 0..n {
             self.pop_local();
         }
+    }
+
+    /// Zero-clone metered kernel type inference under `self.locals` (`R4T-T2-02`):
+    /// - Fast-paths closed `Term::Global` without touching `self.locals` or allocating `UsageVec`.
+    /// - Uses `infer_with_ctx` (zero `Term` cloning of `self.locals`) and charges
+    ///   `(self.locals.len() / 16).max(1)` for kernel `UsageVec::zeros(L)` allocation.
+    fn infer_term_metered(&mut self, term: &Term) -> Result<Option<Term>, String> {
+        if let Term::Global(gk) = term {
+            return Ok(self.env.get(gk).map(|d| d.ty.clone()));
+        }
+        self.charge_work((self.locals.len() / 16).max(1))?;
+        Ok(infer_with_ctx(self.env, &mut self.locals, term).ok())
+    }
+
+    /// Infallible saturating-budget variant for boolean predicates; saturating `work_budget` to 0
+    /// guarantees the next fallible `charge_work(1)?` fails closed immediately (`R4T-T2-02`).
+    fn infer_term_opt(&mut self, term: &Term) -> Option<Term> {
+        if let Term::Global(gk) = term {
+            return self.env.get(gk).map(|d| d.ty.clone());
+        }
+        let cost = (self.locals.len() / 16).max(1);
+        if cost > self.work_budget {
+            self.work_budget = 0;
+            return None;
+        }
+        self.work_budget -= cost;
+        infer_with_ctx(self.env, &mut self.locals, term).ok()
     }
 
     /// Compute the rewritten Lean `Prop`-codomain arity of a bound value `val` against its
@@ -1516,9 +1543,10 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Resolve a `LetPair` scrutinee to `(fst_mult, fst_ty, snd_ty)`.
-    fn resolve_let_pair_sigma(&self, pair: &Term) -> Result<(Usage, Term, Term), String> {
-        let pair_ty = infer_with_locals(self.env, &self.locals, pair)
-            .map_err(|e| format!("cannot infer LetPair type: {e:?}"))?;
+    fn resolve_let_pair_sigma(&mut self, pair: &Term) -> Result<(Usage, Term, Term), String> {
+        let pair_ty = self
+            .infer_term_metered(pair)?
+            .ok_or_else(|| "cannot infer LetPair type".to_string())?;
         let pair_whnf = whnf(self.env, &pair_ty, EXPORT_WHNF_FUEL)
             .map_err(|e| format!("cannot normalize LetPair type: {e:?}"))?;
         let Term::Sigma {
@@ -1540,19 +1568,21 @@ impl<'a> TermExporter<'a> {
         obs: &Term,
         depth: usize,
     ) -> Result<(), String> {
-        let tgt_ty = infer_with_locals(self.env, &self.locals, target)
-            .map_err(|e| format!("cannot infer Borrow target type: {e:?}"))?;
+        let tgt_ty = self
+            .infer_term_metered(target)?
+            .ok_or_else(|| "cannot infer Borrow target type".to_string())?;
         let tgt_arity = self.bound_prop_arity(&tgt_ty, target, depth)?;
         let tgt_whnf = whnf(self.env, &tgt_ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| tgt_ty.clone());
         self.push_local(Usage::Many, borrow_wrap(tgt_whnf), tgt_arity);
-        let obs_ty = infer_with_locals(self.env, &self.locals, obs)
-            .map_err(|e| format!("cannot infer Borrow obs type: {e:?}"));
-        let obs_arity = match &obs_ty {
+        let obs_ty_res = self
+            .infer_term_metered(obs)
+            .and_then(|o| o.ok_or_else(|| "cannot infer Borrow obs type".to_string()));
+        let obs_arity = match &obs_ty_res {
             Ok(ot) => self.bound_prop_arity(ot, obs, depth),
             Err(_) => Ok(None),
         };
         self.pop_local();
-        let obs_ty = obs_ty?;
+        let obs_ty = obs_ty_res?;
         let obs_arity = obs_arity?;
         self.push_local(Usage::Many, tgt_ty, tgt_arity);
         self.push_local(Usage::Many, obs_ty, obs_arity);
@@ -1560,9 +1590,13 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Resolve a `Match` scrutinee to `(data_name, type_args, is_borrowed)`.
-    fn resolve_match_scrutinee(&self, scrutinee: &Term) -> Result<ResolvedMatchScrutinee, String> {
-        let scrut_ty = infer_with_locals(self.env, &self.locals, scrutinee)
-            .map_err(|e| format!("cannot infer Match scrutinee type: {e:?}"))?;
+    fn resolve_match_scrutinee(
+        &mut self,
+        scrutinee: &Term,
+    ) -> Result<ResolvedMatchScrutinee, String> {
+        let scrut_ty = self
+            .infer_term_metered(scrutinee)?
+            .ok_or_else(|| "cannot infer Match scrutinee type".to_string())?;
         let mut inner_ty = whnf(self.env, &scrut_ty, EXPORT_WHNF_FUEL)
             .map_err(|e| format!("cannot normalize Match scrutinee type: {e:?}"))?;
         let is_borrowed = matches!(inner_ty, Term::BorrowTy(_));
@@ -1585,8 +1619,8 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Push all field locals for one `Match` arm, honoring `BUG-X1` + `R15-S4-05` borrow wrapping.
-    /// Stages all substituted/shifted field locals before pushing so any budget error leaks ZERO
-    /// partial locals onto `self.locals` (`R17-S4-L2`).
+    /// Rolls back `self.locals` cleanly on any budget error (`R17-S4-L2`) without cloning
+    /// `self.locals` (`R4T-T2-02`).
     /// Returns the number of pushed field locals to pass to `pop_locals`.
     fn push_match_arm_locals(
         &mut self,
@@ -1604,37 +1638,36 @@ impl<'a> TermExporter<'a> {
             .ctors
             .get(ctor_idx)
             .ok_or_else(|| format!("missing CtorDecl {ctor_idx}"))?;
-        let mut staged: Vec<(Usage, Term)> = Vec::with_capacity(cdecl.fields.len());
-        let mut check_locals = if scrut.is_borrowed {
-            self.locals.clone()
-        } else {
-            Vec::new()
-        };
         let p_len = decl.params.len().min(scrut.type_args.len());
         let param_args = &scrut.type_args[..p_len];
+        let base_len = self.locals.len();
         for (fi, (fm, ft)) in cdecl.fields.iter().enumerate() {
-            let shifted = try_subst_params_under_binders(ft, param_args, fi, subst_budget)?;
-            let field_local = if scrut.is_borrowed
-                && *fm != Usage::Zero
-                && !is_copyable_type_with_locals(self.env, &check_locals, &shifted)
-            {
-                (Usage::Many, borrow_wrap(shifted))
+            let shifted = match try_subst_params_under_binders(ft, param_args, fi, subst_budget) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.pop_locals(self.locals.len() - base_len);
+                    return Err(e);
+                }
+            };
+            let (u, ty) = if scrut.is_borrowed && *fm != Usage::Zero {
+                if let Err(e) = self.charge_work((self.locals.len() / 16).max(1)) {
+                    self.pop_locals(self.locals.len() - base_len);
+                    return Err(e);
+                }
+                if !is_copyable_type_with_ctx(self.env, &mut self.locals, &shifted) {
+                    (Usage::Many, borrow_wrap(shifted))
+                } else {
+                    (*fm, shifted)
+                }
             } else {
                 (*fm, shifted)
             };
-            if scrut.is_borrowed {
-                check_locals.push(field_local.clone());
-            }
-            staged.push(field_local);
-        }
-        let n = staged.len();
-        for (u, ty) in staged {
             self.push_local(u, ty, None);
         }
-        Ok(n)
+        Ok(self.locals.len() - base_len)
     }
 
-    fn is_prop_type(&self, ty: &Term) -> bool {
+    fn is_prop_type(&mut self, ty: &Term) -> bool {
         if let Some(info) = self.sorts.and_then(|s| s.get(ty)) {
             return info.is_type && info.sort.is_prop();
         }
@@ -1642,14 +1675,15 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Sort check via direct kernel inference without consulting pointer-keyed `self.sorts`
-    /// (`R1V-S4-01`: safe for stack-allocated clones, `whnf` temporaries, and shifted terms).
-    fn is_prop_type_inferred(&self, ty: &Term) -> bool {
-        let Ok(sort_ty) = infer_with_locals(self.env, &self.locals, ty) else {
+    /// (`R1V-S4-01`: safe for stack-allocated clones, `whnf` temporaries, and shifted terms;
+    /// `R4T-T2-01`: peels Lean-erased `LazyTy`/`BorrowTy` wrappers via `whnf_unwrap_erased_ty`).
+    fn is_prop_type_inferred(&mut self, ty: &Term) -> bool {
+        let Some(sort_ty) = self.infer_term_opt(ty) else {
             return false;
         };
         matches!(
-            whnf(self.env, &sort_ty, EXPORT_WHNF_FUEL),
-            Ok(Term::Sort(Sort::Prop))
+            whnf_unwrap_erased_ty(self.env, &sort_ty),
+            Term::Sort(Sort::Prop)
         )
     }
 
@@ -1665,12 +1699,12 @@ impl<'a> TermExporter<'a> {
 
     /// Classify whether a field type `ty` (in current `self.locals`) erases to Lean `Prop`
     /// (so Lean 4's `injection` tactic omits an equation for it), returning `Ok(None)` to fail
-    /// closed whenever its sort cannot be reliably inferred (`R2V-S4-01`).
+    /// closed whenever its sort cannot be reliably inferred (`R2V-S4-01`, `R4T-T2-01`).
     fn classify_lean_prop_for_injection(&mut self, ty: &Term) -> Result<Option<bool>, String> {
-        let Ok(sort_ty) = infer_with_locals(self.env, &self.locals, ty) else {
+        let Some(sort_ty) = self.infer_term_metered(ty)? else {
             return Ok(None);
         };
-        let Ok(Term::Sort(s)) = whnf(self.env, &sort_ty, EXPORT_WHNF_FUEL) else {
+        let Term::Sort(s) = whnf_unwrap_erased_ty(self.env, &sort_ty) else {
             return Ok(None);
         };
         if s.is_prop() {
@@ -1909,7 +1943,7 @@ impl<'a> TermExporter<'a> {
     /// True iff `term` syntactically contains any inductive in `self.promoted_levels` or any
     /// non-trivial `App`/`Global` that could supply a promoted universe argument
     /// (`R18-HC-02`, `R19-S4-01`, `R20-HC-03`).
-    fn term_may_supply_promoted_type(&self, term: &Term) -> bool {
+    fn term_may_supply_promoted_type(&mut self, term: &Term) -> bool {
         if self.promoted_levels.is_empty() {
             return false;
         }
@@ -1922,10 +1956,10 @@ impl<'a> TermExporter<'a> {
         // Any first-order level-0 value or `Prop` proof (`ity` is not a `Sort`, and `ity`'s own
         // sort is `Prop` or `Val(0, _)`) can never carry or supply a promoted higher-universe type
         // (covers scalars AND level-0 inductives like `Box`, `Nat`, etc., `R19-S4-01`, `R20-HC-03`).
-        if let Ok(ity) = infer_with_locals(self.env, &self.locals, term) {
+        if let Some(ity) = self.infer_term_opt(term) {
             let w_ity = whnf_unwrap_erased_ty(self.env, &ity);
             if !matches!(w_ity, Term::Sort(_))
-                && let Ok(sort_ty) = infer_with_locals(self.env, &self.locals, &w_ity)
+                && let Some(sort_ty) = self.infer_term_opt(&w_ity)
                 && matches!(
                     whnf(self.env, &sort_ty, EXPORT_WHNF_FUEL),
                     Ok(Term::Sort(Sort::Prop | Sort::Val(0, _)))
@@ -1998,7 +2032,7 @@ impl<'a> TermExporter<'a> {
 
     /// True iff `term` is an `App` spine headed by `Global(Slot(_))` whose arguments cannot
     /// supply any promoted higher-universe inductive (`R19-S4-01`).
-    fn app_spine_has_safe_slot_head(&self, mut term: &Term) -> bool {
+    fn app_spine_has_safe_slot_head(&mut self, mut term: &Term) -> bool {
         let mut saw_app = false;
         for _ in 0..MAX_TERM_EXPORT_DEPTH {
             match term {
@@ -2019,7 +2053,7 @@ impl<'a> TermExporter<'a> {
     /// Fast-path O(1) lookup of an uncurried `App` spine headed by a memoized `Slot` in
     /// `slot_effective_universe` or `after_apps_memo`, BEFORE calling `whnf`, provided no
     /// argument can supply a promoted higher-universe inductive (`R18-HC-02`).
-    fn head_effective_universe_fast(&self, mut term: &Term, mut applied: usize) -> Option<u32> {
+    fn head_effective_universe_fast(&mut self, mut term: &Term, mut applied: usize) -> Option<u32> {
         for _ in 0..MAX_TERM_EXPORT_DEPTH {
             match term {
                 Term::App { fun, arg } => {
@@ -2120,17 +2154,17 @@ impl<'a> TermExporter<'a> {
         if !count_bounded(cur) {
             return None;
         }
-        for (_, lty) in &self.locals {
-            if !count_bounded(lty) {
+        for entry in &self.locals {
+            if !count_bounded(&entry.ty) {
                 return None;
             }
         }
         let mut h = CanonicalHasher::new(b"glam:lean-prop-app:v1");
         cur.encode(&mut h);
         h.write_usize(self.locals.len());
-        for ((u, lty), lpa) in self.locals.iter().zip(&self.local_prop_arity) {
-            h.write_u8(u.tag());
-            lty.encode(&mut h);
+        for (entry, lpa) in self.locals.iter().zip(&self.local_prop_arity) {
+            h.write_u8(entry.mult.tag());
+            entry.ty.encode(&mut h);
             match lpa {
                 Some(a) => {
                     h.write_u8(1);
@@ -2440,7 +2474,7 @@ impl<'a> TermExporter<'a> {
                 {
                     return Ok(Some(k - 1));
                 }
-                if let Ok(ity) = infer_with_locals(self.env, &self.locals, term)
+                if let Some(ity) = self.infer_term_metered(term)?
                     && comp_borrow_codomain_arity(self.env, &ity) == Some(0)
                     && self.is_lean_prop_valued_type_inner(term, depth)?
                 {
@@ -2537,7 +2571,7 @@ impl<'a> TermExporter<'a> {
                 self.term_emitted_prop_arity(inner, depth + 1)
             }
             Term::Pi { .. } | Term::BorrowTy(_) | Term::LazyTy(_) | Term::Sigma { .. } => {
-                if let Ok(ity) = infer_with_locals(self.env, &self.locals, term)
+                if let Some(ity) = self.infer_term_metered(term)?
                     && comp_borrow_codomain_arity(self.env, &ity) == Some(0)
                     && self.is_lean_prop_valued_type_inner(term, depth)?
                 {
@@ -2821,7 +2855,7 @@ impl<'a> TermExporter<'a> {
             }
             Term::Global(_) => Ok(0),
             Term::Var(_) => {
-                if let Ok(s_ty) = infer_with_locals(self.env, &self.locals, ty)
+                if let Some(s_ty) = self.infer_term_metered(ty)?
                     && let Term::Sort(s) = whnf_unwrap_erased_ty(self.env, &s_ty)
                 {
                     return Ok(if s.is_prop() { 0 } else { s.level() });
@@ -2829,18 +2863,18 @@ impl<'a> TermExporter<'a> {
                 Ok(0)
             }
             Term::App { fun, .. } => {
-                let infer_u = |env: &Env, locals: &[(Usage, Term)]| -> u32 {
-                    if let Ok(s_ty) = infer_with_locals(env, locals, ty)
-                        && let Term::Sort(s) = whnf_unwrap_erased_ty(env, &s_ty)
+                let infer_u = |this: &mut Self| -> Result<u32, String> {
+                    if let Some(s_ty) = this.infer_term_metered(ty)?
+                        && let Term::Sort(s) = whnf_unwrap_erased_ty(this.env, &s_ty)
                     {
-                        if s.is_prop() { 0 } else { s.level() }
+                        Ok(if s.is_prop() { 0 } else { s.level() })
                     } else {
-                        0
+                        Ok(0)
                     }
                 };
                 if let Some((v_arg, extra)) = eq_subst_transported_val_arg(ty) {
                     let u_v = self.effective_lean_universe_after_apps(v_arg, extra, depth + 1)?;
-                    return Ok(u_v.max(infer_u(self.env, &self.locals)));
+                    return Ok(u_v.max(infer_u(self)?));
                 }
                 if let Term::App { fun: qf, .. } = ty
                     && let Term::App {
@@ -2855,14 +2889,14 @@ impl<'a> TermExporter<'a> {
                     return self.effective_lean_universe_of_type(qa, depth + 1);
                 }
                 if let Some(u) = self.head_effective_universe_fast(ty, 0) {
-                    return Ok(u.max(infer_u(self.env, &self.locals)));
+                    return Ok(u.max(infer_u(self)?));
                 }
                 // For safe slot-headed `App` spines (no promoted args), delegate through
                 // `effective_lean_universe_after_apps` BEFORE eager `whnf` so `after_apps_memo`
                 // caches polymorphic/unmemoized slot DAGs in O(N) (`R19-S4-01`).
                 if self.app_spine_has_safe_slot_head(ty) {
                     let u_head = self.effective_lean_universe_after_apps(fun, 1, depth + 1)?;
-                    return Ok(u_head.max(infer_u(self.env, &self.locals)));
+                    return Ok(u_head.max(infer_u(self)?));
                 }
                 let w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
                 if w != *ty {
@@ -2871,7 +2905,7 @@ impl<'a> TermExporter<'a> {
                 // Blocked `App` (e.g. `((:if $b lam1 lam2) arg)`): peel `applied = 1` through the
                 // blocked head so promoted Lean universes in branches are never hidden (`R17-S4-02`)!
                 let u_head = self.effective_lean_universe_after_apps(fun, 1, depth + 1)?;
-                Ok(u_head.max(infer_u(self.env, &self.locals)))
+                Ok(u_head.max(infer_u(self)?))
             }
             Term::UnitTy
             | Term::BoolTy
@@ -3066,7 +3100,7 @@ impl<'a> TermExporter<'a> {
                 let w = whnf(self.env, term, EXPORT_WHNF_FUEL).unwrap_or_else(|_| term.clone());
                 let res = if w != *term {
                     self.effective_lean_universe_after_apps(&w, applied, depth + 1)
-                } else if let Ok(mut ty) = infer_with_locals(self.env, &self.locals, term) {
+                } else if let Some(mut ty) = self.infer_term_metered(term)? {
                     let mut rem = applied;
                     while rem > 0 {
                         let tw = whnf_unwrap_erased_ty(self.env, &ty);
@@ -3098,7 +3132,7 @@ impl<'a> TermExporter<'a> {
                 if w != *term {
                     return self.effective_lean_universe_after_apps(&w, applied, depth + 1);
                 }
-                if let Ok(mut ty) = infer_with_locals(self.env, &self.locals, term) {
+                if let Some(mut ty) = self.infer_term_metered(term)? {
                     let mut rem = applied;
                     while rem > 0 {
                         let tw = whnf_unwrap_erased_ty(self.env, &ty);
@@ -3501,21 +3535,36 @@ impl<'a> TermExporter<'a> {
             }
             Term::App { fun, arg } => {
                 // Detect Lean 4 `Prop` vs `Type u` (`R15-S4-02`) and promoted universe clashes (`R15-S4-01`).
-                if let Ok(fun_ty) = infer_with_locals(self.env, &self.locals, fun)
-                    && let Ok(Term::Pi { ref param_ty, .. }) =
-                        whnf(self.env, &fun_ty, EXPORT_WHNF_FUEL)
-                {
-                    if let Some(p_arity) = comp_borrow_codomain_arity(self.env, param_ty)
-                        && self.term_emitted_prop_arity(arg, depth + 1)? == Some(p_arity)
+                // Fast-path closed `Term::Global` heads without cloning `d.ty` or allocating `UsageVec` (`R4T-T2-02`)!
+                let check_param = |this: &mut Self, param_ty: &Term| -> Result<(), String> {
+                    if let Some(p_arity) = comp_borrow_codomain_arity(this.env, param_ty)
+                        && this.term_emitted_prop_arity(arg, depth + 1)? == Some(p_arity)
                     {
                         return Err(
                             "erased Borrow/Prop term applied to Type-sorted Comp/Borrow parameter in Lean 4"
                                 .into(),
                         );
                     }
-                    if !self.promoted_levels.is_empty() && !is_universe_poly_builtin_arg(fun) {
-                        self.check_no_promoted_universe_clash(param_ty, arg, depth + 1)?;
+                    if !this.promoted_levels.is_empty() && !is_universe_poly_builtin_arg(fun) {
+                        this.check_no_promoted_universe_clash(param_ty, arg, depth + 1)?;
                     }
+                    Ok(())
+                };
+                if let Term::Global(gk) = fun.as_ref() {
+                    if let Some(d) = self.env.get(gk) {
+                        if let Term::Pi { ref param_ty, .. } = d.ty {
+                            check_param(self, param_ty)?;
+                        } else if let Ok(Term::Pi { ref param_ty, .. }) =
+                            whnf(self.env, &d.ty, EXPORT_WHNF_FUEL)
+                        {
+                            check_param(self, param_ty)?;
+                        }
+                    }
+                } else if let Some(fun_ty) = self.infer_term_metered(fun)?
+                    && let Ok(Term::Pi { ref param_ty, .. }) =
+                        whnf(self.env, &fun_ty, EXPORT_WHNF_FUEL)
+                {
+                    check_param(self, param_ty)?;
                 }
                 let f = self.emit_term(fun, depth + 1)?;
                 let a = self.emit_term(arg, depth + 1)?;
@@ -3598,8 +3647,9 @@ impl<'a> TermExporter<'a> {
             }
             Term::LetPair { pair, body } => {
                 let pair_s = self.emit_term(pair, depth + 1)?;
-                let pair_ty = infer_with_locals(self.env, &self.locals, pair)
-                    .map_err(|e| format!("cannot infer LetPair type: {e:?}"))?;
+                let pair_ty = self
+                    .infer_term_metered(pair)?
+                    .ok_or_else(|| "cannot infer LetPair type".to_string())?;
                 let pair_whnf = whnf(self.env, &pair_ty, EXPORT_WHNF_FUEL)
                     .map_err(|e| format!("cannot normalize LetPair type: {e:?}"))?;
                 let Term::Sigma {
@@ -3612,8 +3662,7 @@ impl<'a> TermExporter<'a> {
                 };
                 let is_prop = self.is_prop_sigma_inferred(fst_mult, fst_ty, snd_ty);
                 let res_ty_s = if is_prop {
-                    infer_with_locals(self.env, &self.locals, term)
-                        .ok()
+                    self.infer_term_metered(term)?
                         .and_then(|rt| self.emit_term(&rt, depth + 1).ok())
                 } else {
                     None
@@ -3652,7 +3701,7 @@ impl<'a> TermExporter<'a> {
                     return Err("If branches mix erased Lean Prop and Type sorts".into());
                 }
                 if !self.promoted_levels.is_empty()
-                    && let Ok(t_sort) = infer_with_locals(self.env, &self.locals, then_br)
+                    && let Some(t_sort) = self.infer_term_metered(then_br)?
                 {
                     // Strip leading `Pi` binders (and erased `LazyTy`/`BorrowTy` wrappers) from
                     // `t_sort` so `If` returning `Pi(..., Type u)` or `(:Lazy (:Type u))` also
@@ -3704,8 +3753,9 @@ impl<'a> TermExporter<'a> {
             Term::BorrowTy(inner) => self.emit_term(inner, depth + 1),
             Term::Borrow { target, obs, cont } => {
                 let tgt_s = self.emit_term(target, depth + 1)?;
-                let tgt_ty = infer_with_locals(self.env, &self.locals, target)
-                    .map_err(|e| format!("cannot infer Borrow target type: {e:?}"))?;
+                let tgt_ty = self
+                    .infer_term_metered(target)?
+                    .ok_or_else(|| "cannot infer Borrow target type".to_string())?;
                 // `R16-HB-09`: mirror `Term::Let` — rewrite `Comp`/`Borrow` -> `Prop` codomain
                 // (or verify no promoted universe clash) and propagate `tgt_prop_arity`.
                 let (tgt_ty_s, tgt_prop_arity) =
@@ -3722,8 +3772,9 @@ impl<'a> TermExporter<'a> {
                 // `BUG-X1` + `R16-HB-09`: `obs` sees `BorrowTy(whnf(tgt_ty))` and `tgt_prop_arity`.
                 self.push_local(Usage::Many, borrow_wrap(tgt_whnf), tgt_prop_arity);
                 let obs_s = self.emit_term(obs, depth + 1);
-                let obs_ty = infer_with_locals(self.env, &self.locals, obs)
-                    .map_err(|e| format!("cannot infer Borrow obs type: {e:?}"));
+                let obs_ty = self
+                    .infer_term_metered(obs)
+                    .and_then(|o| o.ok_or_else(|| "cannot infer Borrow obs type".to_string()));
                 let obs_meta = match &obs_ty {
                     Ok(ot) => match self.rewrite_lean_prop_type_for_val(ot, obs, depth + 1) {
                         Ok(Some((rewritten, arity))) => Ok((Some(rewritten), Some(arity))),
@@ -5056,15 +5107,16 @@ pub fn export_resolved_object_to_lean(
                 }
                 continue;
             }
-            // Tentatively record promoted levels for SCC members so intra-SCC fixed-universe
-            // checks (e.g. `Box0 (MutA ...)`) catch incompatibilities before emitting.
-            let mut scc_promoted = promoted_levels.clone();
+            // Tentatively record promoted levels for SCC members in-place (rolling back on error)
+            // so intra-SCC fixed-universe checks work without `O(N^2)` `BTreeMap` cloning (`R4T-T2-02`).
+            let mut scc_added_promoted: Vec<(String, Option<u32>)> = Vec::new();
             for name in &scc {
                 if let Some(d) = env.get_inductive(name)
                     && !d.is_prop
                     && scc_level > d.level
                 {
-                    scc_promoted.insert(name.clone(), scc_level);
+                    let prev = promoted_levels.insert(name.clone(), scc_level);
+                    scc_added_promoted.push((name.clone(), prev));
                 }
             }
             let mut block = String::from("mutual\n");
@@ -5088,7 +5140,7 @@ pub fn export_resolved_object_to_lean(
                         &slot_rewritten_prop_arity,
                         &slot_lean_prop_arity,
                         &slot_effective_universe,
-                        &scc_promoted,
+                        &promoted_levels,
                         name,
                         params,
                         indices,
@@ -5111,7 +5163,6 @@ pub fn export_resolved_object_to_lean(
                 }
             }
             if ok {
-                promoted_levels = scc_promoted;
                 if use_indices {
                     for name in &scc {
                         if let Some(ResolvedSlot::DataDecl { params, .. }) =
@@ -5126,6 +5177,13 @@ pub fn export_resolved_object_to_lean(
                 body.push_str(&block);
                 exported_data.extend(scc);
             } else {
+                for (name, prev) in scc_added_promoted.into_iter().rev() {
+                    if let Some(p) = prev {
+                        promoted_levels.insert(name, p);
+                    } else {
+                        promoted_levels.remove(&name);
+                    }
+                }
                 for name in scc {
                     allowed.remove(&name);
                     skipped
@@ -5177,10 +5235,11 @@ pub fn export_resolved_object_to_lean(
                     }
                 };
                 let orig = env.get_inductive(name).map_or(0, |d| d.level);
-                let mut decl_promoted = promoted_levels.clone();
-                if decl_level > orig {
-                    decl_promoted.insert(name.clone(), decl_level);
-                }
+                let added_prev = if decl_level > orig {
+                    Some(promoted_levels.insert(name.clone(), decl_level))
+                } else {
+                    None
+                };
                 match emit_data_decl_lean(
                     &env,
                     obj,
@@ -5190,7 +5249,7 @@ pub fn export_resolved_object_to_lean(
                     &slot_rewritten_prop_arity,
                     &slot_lean_prop_arity,
                     &slot_effective_universe,
-                    &decl_promoted,
+                    &promoted_levels,
                     name,
                     params,
                     indices,
@@ -5201,7 +5260,6 @@ pub fn export_resolved_object_to_lean(
                     decl_level,
                 ) {
                     Ok(src) => {
-                        promoted_levels = decl_promoted;
                         if emit_as_struct {
                             structure_inds.insert(name.clone());
                         } else if use_indices {
@@ -5212,6 +5270,13 @@ pub fn export_resolved_object_to_lean(
                         exported_data.push(name.clone());
                     }
                     Err(e) => {
+                        if let Some(prev) = added_prev {
+                            if let Some(p) = prev {
+                                promoted_levels.insert(name.clone(), p);
+                            } else {
+                                promoted_levels.remove(name);
+                            }
+                        }
                         allowed.remove(name);
                         skipped.insert(name.clone(), e);
                     }
@@ -5453,21 +5518,46 @@ pub fn export_resolved_object_to_lean(
 }
 
 /// Discover inductive names matched by `Term::Match` inside `root` so topological sorting places
-/// matched inductives before functions that eliminate them.
+/// matched inductives before functions that eliminate them (`R4T-T2-02`: zero-clone
+/// `Vec<LocalEntry>` + strict `MAX_SLOT_EXPORT_WORK` budget).
 fn collect_match_ind_deps(
     env: &Env,
     root: &Term,
     out_deps: &mut BTreeSet<String>,
     canonical_records: &mut BTreeMap<String, Vec<(String, Sort)>>,
 ) -> Result<(), String> {
+    fn charge(budget: &mut usize, cost: usize) -> Result<(), String> {
+        if cost > *budget {
+            return Err("exceeded Lean export work budget".into());
+        }
+        *budget -= cost;
+        Ok(())
+    }
+    fn infer_metered(
+        env: &Env,
+        locals: &mut Vec<LocalEntry>,
+        term: &Term,
+        budget: &mut usize,
+    ) -> Result<Term, String> {
+        if let Term::Global(gk) = term {
+            return env
+                .get(gk)
+                .map(|d| d.ty.clone())
+                .ok_or_else(|| format!("unknown global {gk:?}"));
+        }
+        charge(budget, (locals.len() / 16).max(1))?;
+        infer_with_ctx(env, locals, term).map_err(|e| format!("{e:?}"))
+    }
     fn walk(
         env: &Env,
-        locals: &mut Vec<(Usage, Term)>,
+        locals: &mut Vec<LocalEntry>,
         term: &Term,
         depth: usize,
         out_deps: &mut BTreeSet<String>,
         canonical_records: &mut BTreeMap<String, Vec<(String, Sort)>>,
+        budget: &mut usize,
     ) -> Result<(), String> {
+        charge(budget, 1)?;
         if depth > MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
@@ -5481,16 +5571,50 @@ fn collect_match_ind_deps(
                 body,
             } = cur
             {
-                walk(env, locals, ty, depth + 1, out_deps, canonical_records)?;
-                walk(env, locals, val, depth + 1, out_deps, canonical_records)?;
-                locals.push((*mult, (**ty).clone()));
+                if let Err(e) = charge(budget, 1)
+                    .and_then(|()| {
+                        walk(
+                            env,
+                            locals,
+                            ty,
+                            depth + 1,
+                            out_deps,
+                            canonical_records,
+                            budget,
+                        )
+                    })
+                    .and_then(|()| {
+                        walk(
+                            env,
+                            locals,
+                            val,
+                            depth + 1,
+                            out_deps,
+                            canonical_records,
+                            budget,
+                        )
+                    })
+                {
+                    locals.truncate(locals.len() - pushed);
+                    return Err(e);
+                }
+                locals.push(LocalEntry {
+                    mult: *mult,
+                    ty: (**ty).clone(),
+                });
                 pushed += 1;
                 cur = body;
             }
-            let r = walk(env, locals, cur, depth + 1, out_deps, canonical_records);
-            for _ in 0..pushed {
-                locals.pop();
-            }
+            let r = walk(
+                env,
+                locals,
+                cur,
+                depth + 1,
+                out_deps,
+                canonical_records,
+                budget,
+            );
+            locals.truncate(locals.len() - pushed);
             return r;
         }
         match term {
@@ -5507,9 +5631,10 @@ fn collect_match_ind_deps(
                     depth + 1,
                     out_deps,
                     canonical_records,
+                    budget,
                 )?;
-                let scrut_ty = infer_with_locals(env, locals, scrutinee)
-                    .map_err(|e| format!("cannot infer Match scrutinee type: {e:?}"))?;
+                let scrut_ty = infer_metered(env, locals, scrutinee, budget)
+                    .map_err(|e| format!("cannot infer Match scrutinee type: {e}"))?;
                 let mut inner_ty = whnf(env, &scrut_ty, EXPORT_WHNF_FUEL)
                     .map_err(|e| format!("cannot normalize Match scrutinee: {e:?}"))?;
                 let is_borrowed = matches!(inner_ty, Term::BorrowTy(_));
@@ -5536,13 +5661,34 @@ fn collect_match_ind_deps(
                 let type_args = &all_args[..p_len];
                 let mut subst_budget = MAX_SUBST_NODES;
                 if *motive_arity == 0 {
-                    walk(env, locals, ret_ty, depth + 1, out_deps, canonical_records)?;
+                    walk(
+                        env,
+                        locals,
+                        ret_ty,
+                        depth + 1,
+                        out_deps,
+                        canonical_records,
+                        budget,
+                    )?;
                 } else {
                     let base = locals.len();
                     for (j, (_, ity)) in decl.indices.iter().enumerate() {
-                        let inst =
-                            try_subst_params_under_binders(ity, type_args, j, &mut subst_budget)?;
-                        locals.push((Usage::Zero, inst));
+                        let inst = match try_subst_params_under_binders(
+                            ity,
+                            type_args,
+                            j,
+                            &mut subst_budget,
+                        ) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                locals.truncate(base);
+                                return Err(e);
+                            }
+                        };
+                        locals.push(LocalEntry {
+                            mult: Usage::Zero,
+                            ty: inst,
+                        });
                     }
                     let q = decl.indices.len();
                     let mut margs: Vec<Term> =
@@ -5554,8 +5700,19 @@ fn collect_match_ind_deps(
                         name: decl.name.clone(),
                         args: margs,
                     };
-                    locals.push((Usage::Zero, if is_borrowed { borrow_wrap(dt) } else { dt }));
-                    let r = walk(env, locals, ret_ty, depth + 1, out_deps, canonical_records);
+                    locals.push(LocalEntry {
+                        mult: Usage::Zero,
+                        ty: if is_borrowed { borrow_wrap(dt) } else { dt },
+                    });
+                    let r = walk(
+                        env,
+                        locals,
+                        ret_ty,
+                        depth + 1,
+                        out_deps,
+                        canonical_records,
+                        budget,
+                    );
                     locals.truncate(base);
                     r?;
                 }
@@ -5564,16 +5721,41 @@ fn collect_match_ind_deps(
                         .ctors
                         .get(arm.ctor_idx)
                         .ok_or_else(|| format!("missing CtorDecl {}", arm.ctor_idx))?;
+                    let base = locals.len();
                     for (fi, (fm, ft)) in cdecl.fields.iter().enumerate() {
-                        let shifted =
-                            try_subst_params_under_binders(ft, type_args, fi, &mut subst_budget)?;
-                        let field_local = if is_borrowed
-                            && *fm != Usage::Zero
-                            && !is_copyable_type_with_locals(env, locals, &shifted)
-                        {
-                            (Usage::Many, borrow_wrap(shifted))
+                        let shifted = match try_subst_params_under_binders(
+                            ft,
+                            type_args,
+                            fi,
+                            &mut subst_budget,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                locals.truncate(base);
+                                return Err(e);
+                            }
+                        };
+                        let field_local = if is_borrowed && *fm != Usage::Zero {
+                            if let Err(e) = charge(budget, (locals.len() / 16).max(1)) {
+                                locals.truncate(base);
+                                return Err(e);
+                            }
+                            if !is_copyable_type_with_ctx(env, locals, &shifted) {
+                                LocalEntry {
+                                    mult: Usage::Many,
+                                    ty: borrow_wrap(shifted),
+                                }
+                            } else {
+                                LocalEntry {
+                                    mult: *fm,
+                                    ty: shifted,
+                                }
+                            }
                         } else {
-                            (*fm, shifted)
+                            LocalEntry {
+                                mult: *fm,
+                                ty: shifted,
+                            }
                         };
                         locals.push(field_local);
                     }
@@ -5584,10 +5766,9 @@ fn collect_match_ind_deps(
                         depth + 1,
                         out_deps,
                         canonical_records,
+                        budget,
                     );
-                    for _ in 0..cdecl.fields.len() {
-                        locals.pop();
-                    }
+                    locals.truncate(base);
                     r?;
                 }
                 Ok(())
@@ -5605,9 +5786,21 @@ fn collect_match_ind_deps(
                     depth + 1,
                     out_deps,
                     canonical_records,
+                    budget,
                 )?;
-                locals.push((*mult, (**param_ty).clone()));
-                let r = walk(env, locals, body_ty, depth + 1, out_deps, canonical_records);
+                locals.push(LocalEntry {
+                    mult: *mult,
+                    ty: (**param_ty).clone(),
+                });
+                let r = walk(
+                    env,
+                    locals,
+                    body_ty,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                );
                 locals.pop();
                 r
             }
@@ -5623,9 +5816,21 @@ fn collect_match_ind_deps(
                     depth + 1,
                     out_deps,
                     canonical_records,
+                    budget,
                 )?;
-                locals.push((*mult, (**param_ty).clone()));
-                let r = walk(env, locals, body, depth + 1, out_deps, canonical_records);
+                locals.push(LocalEntry {
+                    mult: *mult,
+                    ty: (**param_ty).clone(),
+                });
+                let r = walk(
+                    env,
+                    locals,
+                    body,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                );
                 locals.pop();
                 r
             }
@@ -5634,16 +5839,43 @@ fn collect_match_ind_deps(
                 fst_ty,
                 snd_ty,
             } => {
-                walk(env, locals, fst_ty, depth + 1, out_deps, canonical_records)?;
-                locals.push((*fst_mult, (**fst_ty).clone()));
-                let r = walk(env, locals, snd_ty, depth + 1, out_deps, canonical_records);
+                walk(
+                    env,
+                    locals,
+                    fst_ty,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                )?;
+                locals.push(LocalEntry {
+                    mult: *fst_mult,
+                    ty: (**fst_ty).clone(),
+                });
+                let r = walk(
+                    env,
+                    locals,
+                    snd_ty,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                );
                 locals.pop();
                 r
             }
             Term::LetPair { pair, body } => {
-                walk(env, locals, pair, depth + 1, out_deps, canonical_records)?;
-                let pair_ty = infer_with_locals(env, locals, pair)
-                    .map_err(|e| format!("cannot infer LetPair type: {e:?}"))?;
+                walk(
+                    env,
+                    locals,
+                    pair,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                )?;
+                let pair_ty = infer_metered(env, locals, pair, budget)
+                    .map_err(|e| format!("cannot infer LetPair type: {e}"))?;
                 let pair_whnf = whnf(env, &pair_ty, EXPORT_WHNF_FUEL)
                     .map_err(|e| format!("cannot normalize LetPair type: {e:?}"))?;
                 let Term::Sigma {
@@ -5654,40 +5886,104 @@ fn collect_match_ind_deps(
                 else {
                     return Err("LetPair scrutinee did not reduce to Sigma".into());
                 };
-                locals.push((fst_mult, (**fst_ty).clone()));
-                locals.push((Usage::Many, (**snd_ty).clone()));
-                let r = walk(env, locals, body, depth + 1, out_deps, canonical_records);
+                locals.push(LocalEntry {
+                    mult: fst_mult,
+                    ty: (**fst_ty).clone(),
+                });
+                locals.push(LocalEntry {
+                    mult: Usage::Many,
+                    ty: (**snd_ty).clone(),
+                });
+                let r = walk(
+                    env,
+                    locals,
+                    body,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                );
                 locals.pop();
                 locals.pop();
                 r
             }
             Term::Borrow { target, obs, cont } => {
-                walk(env, locals, target, depth + 1, out_deps, canonical_records)?;
-                let tgt_ty = infer_with_locals(env, locals, target)
-                    .map_err(|e| format!("cannot infer Borrow target type: {e:?}"))?;
+                walk(
+                    env,
+                    locals,
+                    target,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                )?;
+                let tgt_ty = infer_metered(env, locals, target, budget)
+                    .map_err(|e| format!("cannot infer Borrow target type: {e}"))?;
                 let tgt_whnf =
                     whnf(env, &tgt_ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| tgt_ty.clone());
-                locals.push((Usage::Many, borrow_wrap(tgt_whnf)));
-                let r_obs = walk(env, locals, obs, depth + 1, out_deps, canonical_records);
-                let obs_ty = infer_with_locals(env, locals, obs)
-                    .map_err(|e| format!("cannot infer Borrow obs type: {e:?}"));
+                locals.push(LocalEntry {
+                    mult: Usage::Many,
+                    ty: borrow_wrap(tgt_whnf),
+                });
+                let r_obs = walk(
+                    env,
+                    locals,
+                    obs,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                );
+                let obs_ty = infer_metered(env, locals, obs, budget)
+                    .map_err(|e| format!("cannot infer Borrow obs type: {e}"));
                 locals.pop();
                 r_obs?;
                 let obs_ty = obs_ty?;
-                locals.push((Usage::Many, tgt_ty));
-                locals.push((Usage::Many, obs_ty));
-                let r_cont = walk(env, locals, cont, depth + 1, out_deps, canonical_records);
+                locals.push(LocalEntry {
+                    mult: Usage::Many,
+                    ty: tgt_ty,
+                });
+                locals.push(LocalEntry {
+                    mult: Usage::Many,
+                    ty: obs_ty,
+                });
+                let r_cont = walk(
+                    env,
+                    locals,
+                    cont,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                );
                 locals.pop();
                 locals.pop();
                 r_cont
             }
             other => other.try_visit_children(&mut |_, child| {
-                walk(env, locals, child, depth + 1, out_deps, canonical_records)
+                walk(
+                    env,
+                    locals,
+                    child,
+                    depth + 1,
+                    out_deps,
+                    canonical_records,
+                    budget,
+                )
             }),
         }
     }
     let mut locals = Vec::new();
-    walk(env, &mut locals, root, 0, out_deps, canonical_records)
+    let mut budget = MAX_SLOT_EXPORT_WORK;
+    walk(
+        env,
+        &mut locals,
+        root,
+        0,
+        out_deps,
+        canonical_records,
+        &mut budget,
+    )
 }
 
 /// Detect whether any constructor of `DataDecl` recursively invokes any member of `scc_names`
@@ -5764,8 +6060,8 @@ fn compute_data_lean_level(
     );
     for (pm, pty) in params {
         if use_indices {
-            if let Ok(psort) = infer_with_locals(env, &exp.locals, pty)
-                && let Ok(Term::Sort(s)) = whnf(env, &psort, EXPORT_WHNF_FUEL)
+            if let Some(psort) = exp.infer_term_metered(pty)?
+                && let Term::Sort(s) = whnf_unwrap_erased_ty(env, &psort)
             {
                 level = level.max(s.level());
             }
@@ -5777,8 +6073,8 @@ fn compute_data_lean_level(
     }
     let p_len = exp.locals.len();
     for (im, ity) in indices {
-        if let Ok(isort) = infer_with_locals(env, &exp.locals, ity)
-            && let Ok(Term::Sort(s)) = whnf(env, &isort, EXPORT_WHNF_FUEL)
+        if let Some(isort) = exp.infer_term_metered(ity)?
+            && let Term::Sort(s) = whnf_unwrap_erased_ty(env, &isort)
         {
             level = level.max(s.level());
         }
@@ -8239,5 +8535,137 @@ mod tests {
             "R3H-HC-04: 1,500-slot skip propagation must be O(V+E), took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn audit_r4t_t2_lazy_prop_inferred_and_zero_clone_export_budget() {
+        use glam_eval::std_eval_env;
+        use glam_obj::{CheckCache, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        // 1. `R4T-T2-01`: `is_prop_type_inferred` must peel `LazyTy` via `whnf_unwrap_erased_ty`
+        //    so `(:force ~p)` where `~p : (:Lazy :Prop)` rewrites `Comp 0 -> Prop`, rejects
+        //    `take_comp` application fail-closed, and emits `theorem` + `#print axioms`!
+        {
+            let src = r#"(:tx
+              (:introduce bad_lazy_prop_comp :
+                (:pi ((~p : (:Lazy :Prop))) (:Comp 0)) =
+                (:lam ((~p : (:Lazy :Prop)))
+                  (:pi ((&u : (:& :U64))) (:force ~p))))
+              (:introduce take_comp : (:pi ((~T : (:Comp 0))) :U64) =
+                (:lam ((~T : (:Comp 0))) 0))
+              (:introduce bad_app_lazy_prop : (:pi ((~p : (:Lazy :Prop))) :U64) =
+                (:lam ((~p : (:Lazy :Prop)))
+                  (take_comp (:pi ((&u : (:& :U64))) (:force ~p)))))
+              (:introduce lazy_prop_thm :
+                (:pi ((~p : (:Lazy :Prop)) ($h : (:force ~p))) (:force ~p)) =
+                (:lam ((~p : (:Lazy :Prop)) ($h : (:force ~p))) $h))
+            )"#;
+            let doc = parse_tx_sexpr(src).expect("parse R4T-T2-01");
+            let mut store = SpecStore::new();
+            let root = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+                .expect("check R4T-T2-01");
+            let exp =
+                export_resolved_object_to_lean(&rep.resolved, "audit_r4t_2/lazy_prop_inferred");
+
+            assert!(
+                exp.skipped_slots
+                    .iter()
+                    .any(|(k, _)| k == "bad_app_lazy_prop"),
+                "R4T-T2-01: bad_app_lazy_prop must fail closed into skipped_slots; skipped={:?}",
+                exp.skipped_slots
+            );
+            assert!(
+                !exp.lean_source
+                    .contains(&format!("def {}", slot_lean_name("bad_app_lazy_prop"))),
+                "R4T-T2-01: bad_app_lazy_prop must not be emitted:\n{}",
+                exp.lean_source
+            );
+            assert!(
+                exp.lean_source.contains(&format!(
+                    "def {} : ((v0 : Prop) → Prop)",
+                    slot_lean_name("bad_lazy_prop_comp")
+                )),
+                "R4T-T2-01: bad_lazy_prop_comp must rewrite Comp 0 -> Prop:\n{}",
+                exp.lean_source
+            );
+            assert!(
+                exp.lean_source
+                    .contains(&format!("theorem {}", slot_lean_name("lazy_prop_thm")))
+                    && exp.lean_source.contains(&format!(
+                        "#print axioms GlamObjectExport.{}",
+                        slot_lean_name("lazy_prop_thm")
+                    )),
+                "R4T-T2-01: lazy_prop_thm must emit as theorem with #print axioms:\n{}",
+                exp.lean_source
+            );
+            maybe_dump_lean("audit_r4t_2_lazy_prop_inferred.lean", &exp.lean_source);
+        }
+
+        // 2. `R4T-T2-02`: Zero-clone `LocalEntry` context + closed-global `Term::App` fast-path +
+        //    budgeted `collect_match_ind_deps` must export/bound deep `Let` + `App` / `Borrow`
+        //    terms rapidly without `O(L * M * |T|)` allocation blowups!
+        {
+            fn balanced_prod(depth: usize) -> String {
+                if depth == 0 {
+                    ":U64".to_string()
+                } else {
+                    let sub = balanced_prod(depth - 1);
+                    format!("(:prod {sub} {sub})")
+                }
+            }
+            fn balanced_calls(depth: usize) -> String {
+                if depth == 0 {
+                    "1".to_string()
+                } else {
+                    let sub = balanced_calls(depth - 1);
+                    format!("(f {sub} {sub})")
+                }
+            }
+            let big_ty = balanced_prod(5); // 63 AST nodes, depth 5
+            let mut src = format!(
+                "(:tx\n  (:abstract t_val : {big_ty})\n  (:introduce f : (:pi (($a : :U64) ($b : :U64)) :U64) = (:lam (($a : :U64) ($b : :U64)) $a))\n  (:introduce big : :U64 = (:let* (\n"
+            );
+            for i in 0..350 {
+                src.push_str(&format!("    ((~x{i} : {big_ty}) t_val)\n"));
+            }
+            let tree = balanced_calls(10); // 1,023 `(f ... ...)` calls = 2,046 App nodes
+            src.push_str(&format!(
+                "  ) {tree}))\n  (:introduce big_borrow : :U64 = (:let* (\n"
+            ));
+            for i in 0..250 {
+                src.push_str(&format!("    ((~y{i} : {big_ty}) t_val)\n"));
+            }
+            for i in 0..400 {
+                src.push_str(&format!(
+                    "    (($b{i} : :U64) (:borrow 0 &r (!t $v) 0 $v))\n"
+                ));
+            }
+            src.push_str("  ) $b399))\n)");
+
+            let doc = parse_tx_sexpr(&src).expect("parse R4T-T2-02");
+            let mut store = SpecStore::new();
+            let root = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+                .expect("check R4T-T2-02");
+            let t0 = std::time::Instant::now();
+            let exp = export_resolved_object_to_lean(&rep.resolved, "audit_r4t_2/zero_clone");
+            assert!(
+                exp.exported_terms.iter().any(|s| s == "big"),
+                "R4T-T2-02: `big` must export cleanly with zero-clone locals + global App fast-path; skipped={:?}",
+                exp.skipped_slots
+            );
+            assert!(
+                t0.elapsed().as_secs_f64() < 1.5,
+                "R4T-T2-02: zero-clone export & budgeted collect_match_ind_deps must finish fast, took {:?}",
+                t0.elapsed()
+            );
+        }
     }
 }
