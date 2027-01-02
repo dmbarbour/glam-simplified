@@ -19,6 +19,7 @@ This file is a concise living index of **active reviews**, **active/queued plans
 ## Active & Queued Plans
 
 - **[Safe Packed Little-Endian `FlatSlab` Byte-Codec for `ArrayBuf`](plans/FlatSlabArrayBuf-2026-12-30.md)** *(Active — Next Up)* — Collapse `ArrayBuf::{U8, U32, I32, U64, Generic}` into `ArrayBuf::{Flat(FlatSlab), Generic(Vec<Value>)}` using `#![forbid(unsafe_code)]` little-endian codecs covering all `IsFlat` scalars, flat structs (`AoS`), flat enums, and nested fixed arrays (`0` kernel LOC).
+- **[Static Opportunistic Auto-Parallelism over `ErasedIr`](plans/OpportunisticAutoPar-2027-01-01.md)** *(Queued)* — Refactoring-robust interprocedural field-trie footprint (`Untouched < ReadOnly < ConfluentWrite < ExclusiveWrite`) & compositional cost summaries on `ErasedIr` with placeholder-projected parallel DAG execution (`0` kernel LOC, deterministic `1T == NT`, inspectable `AutoParStats`).
 
 ---
 
