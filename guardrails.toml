@@ -335,6 +335,23 @@ cone = [
 ]
 
 [[stress_tests]]
+name = "stress_test_14_opportunistic_autopar_refactoring_invariance"
+package = "glam-cli"
+target = "autopar_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/autopar_stress.rs",
+  "stdlib/effects.glam",
+  "stdlib/autopar_stress.glam",
+]
+
+[[stress_tests]]
 name = "stress_test_audit_kernel_deep_stack_and_fuel_scaling"
 package = "glam-kernel"
 target = "audit_scaling_stress"

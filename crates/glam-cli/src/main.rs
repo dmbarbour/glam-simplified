@@ -1886,6 +1886,7 @@ mod tests {
             &["query", "mro", "head", "extra"],
             &["query", "footprint", "abi.stack_align", "head", "extra"],
             &["query", "blast", "abi.stack_align", "head", "extra"],
+            &["query", "autopar", "abi.stack_align", "head", "extra"],
             &["query", "search", "align", "extra"],
             &["diff", "head", "align-32", "extra"],
         ];

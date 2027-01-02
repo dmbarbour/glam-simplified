@@ -1,0 +1,331 @@
+; Phase P3 Stressor 14 (`stdlib/autopar_stress.glam`):
+; Static Opportunistic Auto-Parallelism over `ErasedIr` — Refactoring-Invariance Stress Test
+;
+; Inherits `stdlib/effects.glam` (real `:opaque :unique` `BufState`, irrevocable `:linear`
+; `Obligation`, and kernel-proven `Prop`-quotiented `StatsBagQ` / `StatsBagConfluent`).
+;
+; Zero manual `:split-state` or `:par_pair_lin` anywhere in this file!
+; Every refactored variant (flat vs. nested structs, `:state` sugar vs. `:let` + pure helper,
+; extracted vs. inlined methods, base OOP API vs. confluent `prior` auditing mixin) infers
+; the exact same 4-way opportunistic parallel wave uniting:
+;   - Disjoint `:unique` `BufState` fields (`buf_a` vs. `buf_b`) via zero-copy projection,
+;   - Shared `ReadOnly` `&ro_cfg`,
+;   - Untouched irrevocable `:linear` `Obligation` framed automatically,
+;   - Confluent `StatsBagQ` `prior` mixin logging (`ConfluentFold`, opposite operand orders!),
+;   - Disjoint even/odd strided `Array 128 U64` (`FlatSlab`) writes (`ArrayDisjointMerge`)!
+(:tx (:author "glam-stdlib")
+     (:message "Author Stressor 14 opportunistic auto-parallelism refactoring-invariance benchmark")
+
+  ; ===========================================================================
+  ; 1. Flat 6-Field Linear State vs. Nested Refactored Linear State
+  ; ===========================================================================
+  (:struct :linear AutoParState
+    (buf_a  : ^BufState)
+    (buf_b  : ^BufState)
+    (grid   : (:Array 128 :U64))
+    (ob     : ^Obligation)
+    (ro_cfg : ^BufState)
+    (stats  : ^StatsBagQ))
+
+  (:struct :linear IoBuffers
+    (buf_a : ^BufState)
+    (buf_b : ^BufState))
+
+  (:struct :linear NestedAutoParState
+    (grid   : (:Array 128 :U64))
+    (io     : ^IoBuffers)
+    (ob     : ^Obligation)
+    (ro_cfg : ^BufState)
+    (stats  : ^StatsBagQ))
+
+  (:struct AutoParSummary
+    (a_len     : :U64)
+    (b_len     : :U64)
+    (grid_sum  : :U64)
+    (ob_tag    : :U64)
+    (ro_len    : :U64)
+    (stats_sum : :U64))
+
+  (:introduce init_grid : (:Array 128 :U64) =
+    (:array-tabulate :U64 128 (:lam (($i : :U64)) $i)))
+
+  (:introduce sum_grid : (:-> ($ (:Array 128 :U64)) :U64) =
+    (:lam (($g : (:Array 128 :U64)))
+      (:for-range :U64 128 0
+        (:lam (($i : :U64) ($acc : :U64))
+          (:u64.add.wrap $acc (:array-get :U64 128 $g $i))))))
+
+  (:introduce push_bytes_loop : (:-> (! BufState) ($ :U64) ($ :U64) BufState) =
+    (:lam ((!b : BufState) ($seed : :U64) ($n : :U64))
+      (:for-range-lin BufState $n !b
+        (:lam (($i : :U64) (!cur : BufState))
+          (BufState.push_u8 !cur (:u64.cast.u8 (:u64.add.wrap $seed $i)))))))
+
+  (:introduce mk_flat_state : (:-> :Unit AutoParState) =
+    (:lam (($u : :Unit))
+      (:let (!ro : BufState) (BufState.push_u8 (BufState.push_u8 BufState.empty 11u8) 29u8)
+        (:new AutoParState
+          (buf_a BufState.empty)
+          (buf_b BufState.empty)
+          (grid init_grid)
+          (ob (Obligation.issue 77))
+          (ro_cfg !ro)
+          (stats stats_empty)))))
+
+  (:introduce mk_nested_state : (:-> :Unit NestedAutoParState) =
+    (:lam (($u : :Unit))
+      (:let (!ro : BufState) (BufState.push_u8 (BufState.push_u8 BufState.empty 11u8) 29u8)
+        (:new NestedAutoParState
+          (grid init_grid)
+          (io (:new IoBuffers (buf_a BufState.empty) (buf_b BufState.empty)))
+          (ob (Obligation.issue 77))
+          (ro_cfg !ro)
+          (stats stats_empty)))))
+
+  (:introduce finish_flat : (:-> (! AutoParState) AutoParSummary) =
+    (:lam ((!st : AutoParState))
+      (:match !st AutoParState AutoParSummary
+        (:arm Mk (!ba !bb $grid !ob !ro $stats)
+          (:new AutoParSummary
+            (a_len (BufState.freeze_len !ba))
+            (b_len (BufState.freeze_len !bb))
+            (grid_sum (sum_grid $grid))
+            (ob_tag (Obligation.discharge !ob))
+            (ro_len (BufState.freeze_len !ro))
+            (stats_sum (stats_total $stats)))))))
+
+  (:introduce finish_nested : (:-> (! NestedAutoParState) AutoParSummary) =
+    (:lam ((!st : NestedAutoParState))
+      (:match !st NestedAutoParState AutoParSummary
+        (:arm Mk ($grid !io !ob !ro $stats)
+          (:match !io IoBuffers AutoParSummary
+            (:arm Mk (!ba !bb)
+              (:new AutoParSummary
+                (a_len (BufState.freeze_len !ba))
+                (b_len (BufState.freeze_len !bb))
+                (grid_sum (sum_grid $grid))
+                (ob_tag (Obligation.discharge !ob))
+                (ro_len (BufState.freeze_len !ro))
+                (stats_sum (stats_total $stats)))))))))
+
+  ; ===========================================================================
+  ; 2. Base OOP Effect API (Sequential Surface Code -> Automatic 4-Way Fork!)
+  ; ===========================================================================
+  (:extend base_api
+    (:introduce emit_left : (:-> (! ^AutoParState) ($ :U64) ^AutoParState) =
+      (:lam ((!st : ^AutoParState) ($salt : :U64))
+        (:borrow !st as &s ($b0 : :U64)
+          (^BufState.byte_at (:proj &s ro_cfg) 0)
+          (:focus ^AutoParState !st buf_a (!ba)
+            (^push_bytes_loop !ba (:u64.add.wrap $b0 $salt) 16)))))
+
+    (:introduce emit_right : (:-> (! ^AutoParState) ($ :U64) ^AutoParState) =
+      (:lam ((!st : ^AutoParState) ($salt : :U64))
+        (:borrow !st as &s ($b1 : :U64)
+          (^BufState.byte_at (:proj &s ro_cfg) 1)
+          (:focus ^AutoParState !st buf_b (!bb)
+            (^push_bytes_loop !bb (:u64.add.wrap $b1 $salt) 20)))))
+
+    (:introduce pass_even : (:-> (! ^AutoParState) ^AutoParState) =
+      (:lam ((!st : ^AutoParState))
+        (:focus ^AutoParState !st grid ($g)
+          (:for-range (:Array 128 :U64) 64 $g
+            (:lam (($i : :U64) ($a : (:Array 128 :U64)))
+              (:let ($idx : :U64) (:u64.mul.wrap 2 $i)
+                (:array-set :U64 128 $a $idx
+                  (:u64.add.wrap (:array-get :U64 128 $a $idx) 10))))))))
+
+    (:introduce pass_odd : (:-> (! ^AutoParState) ^AutoParState) =
+      (:lam ((!st : ^AutoParState))
+        (:focus ^AutoParState !st grid ($g)
+          (:for-range (:Array 128 :U64) 64 $g
+            (:lam (($i : :U64) ($a : (:Array 128 :U64)))
+              (:let ($idx : :U64) (:u64.add.wrap (:u64.mul.wrap 2 $i) 1)
+                (:array-set :U64 128 $a $idx
+                  (:u64.add.wrap (:array-get :U64 128 $a $idx) 20))))))))
+
+    ; Variant A: `:state` threading sugar with extracted late-bound OOP methods
+    (:introduce run_state_sugar : ^AutoParSummary =
+      (:let (!st : ^AutoParState) (^mk_flat_state ())
+        (:state (!st : ^AutoParState)
+          (emit_left 3)
+          (emit_right 5)
+          (pass_even)
+          (pass_odd)
+          (^finish_flat !st))))
+
+    ; Variant B: explicit `:let` chain with interleaved state-independent pure binding!
+    (:introduce run_let_interleaved : ^AutoParSummary =
+      (:let (!st0 : ^AutoParState) (^mk_flat_state ())
+        (:let (!st1 : ^AutoParState) (emit_left !st0 3)
+          (:let ($salt_r : :U64) (:u64.add.wrap 2 3)
+            (:let (!st2 : ^AutoParState) (emit_right !st1 $salt_r)
+              (:let (!st3 : ^AutoParState) (pass_even !st2)
+                (:let (!st4 : ^AutoParState) (pass_odd !st3)
+                  (^finish_flat !st4))))))))
+
+    ; Variant C: inlined `emit_left` & `emit_right` (no helper call boundary!)
+    (:introduce run_inlined : ^AutoParSummary =
+      (:let (!st0 : ^AutoParState) (^mk_flat_state ())
+        (:let (!st1 : ^AutoParState)
+          (:borrow !st0 as &s ($b0 : :U64)
+            (^BufState.byte_at (:proj &s ro_cfg) 0)
+            (:focus ^AutoParState !st0 buf_a (!ba)
+              (^push_bytes_loop !ba (:u64.add.wrap $b0 3) 16)))
+          (:let (!st2 : ^AutoParState)
+            (:borrow !st1 as &s ($b1 : :U64)
+              (^BufState.byte_at (:proj &s ro_cfg) 1)
+              (:focus ^AutoParState !st1 buf_b (!bb)
+                (^push_bytes_loop !bb (:u64.add.wrap $b1 5) 20)))
+            (:let (!st3 : ^AutoParState) (pass_even !st2)
+              (:let (!st4 : ^AutoParState) (pass_odd !st3)
+                (^finish_flat !st4)))))))
+
+    ; 2-step pair runner (for crisp 1-fork vs 0-fork conflict negative control!)
+    (:introduce run_pair : ^AutoParSummary =
+      (:let (!st : ^AutoParState) (^mk_flat_state ())
+        (:state (!st : ^AutoParState)
+          (emit_left 3)
+          (emit_right 5)
+          (^finish_flat !st)))))
+
+  ; ===========================================================================
+  ; 3. Variant D: Nested Struct Refactoring (`NestedAutoParState { io: { buf_a, buf_b }, ... }`)
+  ; ===========================================================================
+  (:extend nested_api
+    (:introduce emit_left : (:-> (! ^NestedAutoParState) ($ :U64) ^NestedAutoParState) =
+      (:lam ((!st : ^NestedAutoParState) ($salt : :U64))
+        (:borrow !st as &s ($b0 : :U64)
+          (^BufState.byte_at (:proj &s ro_cfg) 0)
+          (:match !st ^NestedAutoParState ^NestedAutoParState
+            (:arm Mk ($grid !io !ob !ro $stats)
+              (:match !io ^IoBuffers ^NestedAutoParState
+                (:arm Mk (!ba !bb)
+                  (:new ^NestedAutoParState
+                    (grid $grid)
+                    (io (:new ^IoBuffers
+                          (buf_a (^push_bytes_loop !ba (:u64.add.wrap $b0 $salt) 16))
+                          (buf_b !bb)))
+                    (ob !ob)
+                    (ro_cfg !ro)
+                    (stats $stats)))))))))
+
+    (:introduce emit_right : (:-> (! ^NestedAutoParState) ($ :U64) ^NestedAutoParState) =
+      (:lam ((!st : ^NestedAutoParState) ($salt : :U64))
+        (:borrow !st as &s ($b1 : :U64)
+          (^BufState.byte_at (:proj &s ro_cfg) 1)
+          (:match !st ^NestedAutoParState ^NestedAutoParState
+            (:arm Mk ($grid !io !ob !ro $stats)
+              (:match !io ^IoBuffers ^NestedAutoParState
+                (:arm Mk (!ba !bb)
+                  (:new ^NestedAutoParState
+                    (grid $grid)
+                    (io (:new ^IoBuffers
+                          (buf_a !ba)
+                          (buf_b (^push_bytes_loop !bb (:u64.add.wrap $b1 $salt) 20))))
+                    (ob !ob)
+                    (ro_cfg !ro)
+                    (stats $stats)))))))))
+
+    (:introduce pass_even : (:-> (! ^NestedAutoParState) ^NestedAutoParState) =
+      (:lam ((!st : ^NestedAutoParState))
+        (:focus ^NestedAutoParState !st grid ($g)
+          (:for-range (:Array 128 :U64) 64 $g
+            (:lam (($i : :U64) ($a : (:Array 128 :U64)))
+              (:let ($idx : :U64) (:u64.mul.wrap 2 $i)
+                (:array-set :U64 128 $a $idx
+                  (:u64.add.wrap (:array-get :U64 128 $a $idx) 10))))))))
+
+    (:introduce pass_odd : (:-> (! ^NestedAutoParState) ^NestedAutoParState) =
+      (:lam ((!st : ^NestedAutoParState))
+        (:focus ^NestedAutoParState !st grid ($g)
+          (:for-range (:Array 128 :U64) 64 $g
+            (:lam (($i : :U64) ($a : (:Array 128 :U64)))
+              (:let ($idx : :U64) (:u64.add.wrap (:u64.mul.wrap 2 $i) 1)
+                (:array-set :U64 128 $a $idx
+                  (:u64.add.wrap (:array-get :U64 128 $a $idx) 20))))))))
+
+    (:introduce run_nested : ^AutoParSummary =
+      (:let (!st : ^NestedAutoParState) (^mk_nested_state ())
+        (:state (!st : ^NestedAutoParState)
+          (emit_left 3)
+          (emit_right 5)
+          (pass_even)
+          (pass_odd)
+          (^finish_nested !st)))))
+
+  ; ===========================================================================
+  ; 4. Variant E: Downstream Confluent OOP `prior` Mixin (Zero Changes to `run_state_sugar`!)
+  ; ===========================================================================
+  ; Both `emit_left` and `emit_right` log telemetry into `Prop`-quotiented `StatsBagQ`
+  ; (backed by kernel-checked `StatsBagConfluent`) in OPPOSITE operand orders!
+  (:extend audited_api
+    (:add-parent ^base_api)
+    (:override emit_left =
+      (:lam ((!st : ^AutoParState) ($salt : :U64))
+        (:let (!s1 : ^AutoParState) (_emit_left !st $salt)
+          (:focus ^AutoParState !s1 stats ($cur)
+            (^stats_merge $cur (^stats_mk 16 $salt))))))
+    (:override emit_right =
+      (:lam ((!st : ^AutoParState) ($salt : :U64))
+        (:let (!s1 : ^AutoParState) (_emit_right !st $salt)
+          (:focus ^AutoParState !s1 stats ($cur)
+            (^stats_merge (^stats_mk 20 $salt) $cur))))))
+
+  ; ===========================================================================
+  ; 5. Negative Controls: Genuine ExclusiveWrite Mixin & Conflicting Stencil
+  ; ===========================================================================
+  ; Mixin overrides `emit_right` to ALSO append a marker byte to `buf_a` -> ExclusiveWrite conflict!
+  (:extend conflict_mixin_api
+    (:add-parent ^base_api)
+    (:override emit_right =
+      (:lam ((!st : ^AutoParState) ($salt : :U64))
+        (:let (!s1 : ^AutoParState) (_emit_right !st $salt)
+          (:focus ^AutoParState !s1 buf_a (!ba)
+            (^BufState.push_u8 !ba 0xFFu8))))))
+
+  ; Disjoint half-range array split (`[0, 64)` vs `[64, 128)`) vs conflicting stencil!
+  (:introduce range_lo : (:-> ($ (:Array 128 :U64)) (:Array 128 :U64)) =
+    (:lam (($g : (:Array 128 :U64)))
+      (:for-range (:Array 128 :U64) 64 $g
+        (:lam (($i : :U64) ($a : (:Array 128 :U64)))
+          (:array-set :U64 128 $a $i (:u64.add.wrap (:array-get :U64 128 $a $i) 100))))))
+
+  (:introduce range_hi : (:-> ($ (:Array 128 :U64)) (:Array 128 :U64)) =
+    (:lam (($g : (:Array 128 :U64)))
+      (:for-range (:Array 128 :U64) 64 $g
+        (:lam (($i : :U64) ($a : (:Array 128 :U64)))
+          (:let ($idx : :U64) (:u64.add.wrap 64 $i)
+            (:array-set :U64 128 $a $idx (:u64.add.wrap (:array-get :U64 128 $a $idx) 200)))))))
+
+  (:introduce demo_disjoint_ranges : :U64 =
+    (:let ($g0 : (:Array 128 :U64)) init_grid
+      (:let ($g1 : (:Array 128 :U64)) (range_lo $g0)
+        (:let ($g2 : (:Array 128 :U64)) (range_hi $g1)
+          (sum_grid $g2)))))
+
+  (:introduce stencil_conflict_evens : (:-> ($ (:Array 128 :U64)) (:Array 128 :U64)) =
+    (:lam (($g : (:Array 128 :U64)))
+      (:for-range (:Array 128 :U64) 64 $g
+        (:lam (($i : :U64) ($a : (:Array 128 :U64)))
+          (:let ($ev : :U64) (:u64.mul.wrap 2 $i)
+            (:let ($od : :U64) (:u64.add.wrap $ev 1)
+              (:array-set :U64 128 $a $ev
+                (:u64.add.wrap (:array-get :U64 128 $a $od) 7))))))))
+
+  (:introduce stencil_odds : (:-> ($ (:Array 128 :U64)) (:Array 128 :U64)) =
+    (:lam (($g : (:Array 128 :U64)))
+      (:for-range (:Array 128 :U64) 64 $g
+        (:lam (($i : :U64) ($a : (:Array 128 :U64)))
+          (:let ($od : :U64) (:u64.add.wrap (:u64.mul.wrap 2 $i) 1)
+            (:array-set :U64 128 $a $od
+              (:u64.add.wrap (:array-get :U64 128 $a $od) 9)))))))
+
+  (:introduce demo_conflicting_stencil : :U64 =
+    (:let ($g0 : (:Array 128 :U64)) init_grid
+      (:let ($g1 : (:Array 128 :U64)) (stencil_conflict_evens $g0)
+        (:let ($g2 : (:Array 128 :U64)) (stencil_odds $g1)
+          (sum_grid $g2)))))
+
+  (:override META.doc.summary =
+    "Stressor 14: Refactoring-invariant opportunistic auto-parallelism over ErasedIr (flat/nested, confluent mixins, disjoint array ranges & strides)"))

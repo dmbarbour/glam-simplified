@@ -103,6 +103,239 @@ pub enum IrStatic {
     },
 }
 
+/// Static return shape of a state-transforming expression or parallel branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StateRetShape {
+    /// Returns the updated state `S` directly.
+    Direct,
+    /// Returns a 2-tuple `(S, R)` where `fst` is the updated state and `snd` is a side result.
+    PairFst,
+}
+
+/// Symbolic bound expression referencing outer runtime variables (for §2.6 disjoint array ranges).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SymBound {
+    /// Constant integer bound.
+    Const(i128),
+    /// Outer runtime variable `outer_db` plus signed constant offset `off`.
+    VarPlus { outer_db: u32, off: i128 },
+    /// Half of an outer runtime variable (`outer_db >> 1`).
+    HalfVar { outer_db: u32 },
+}
+
+impl SymBound {
+    #[inline]
+    pub fn shift(self, delta: u32, cutoff: u32) -> Self {
+        match self {
+            SymBound::Const(c) => SymBound::Const(c),
+            SymBound::VarPlus { outer_db, off } => SymBound::VarPlus {
+                outer_db: if outer_db >= cutoff {
+                    outer_db + delta
+                } else {
+                    outer_db
+                },
+                off,
+            },
+            SymBound::HalfVar { outer_db } => SymBound::HalfVar {
+                outer_db: if outer_db >= cutoff {
+                    outer_db + delta
+                } else {
+                    outer_db
+                },
+            },
+        }
+    }
+
+    #[inline]
+    pub fn outer_var(self) -> Option<u32> {
+        match self {
+            SymBound::Const(_) => None,
+            SymBound::VarPlus { outer_db, .. } | SymBound::HalfVar { outer_db } => Some(outer_db),
+        }
+    }
+}
+
+/// Per-branch input projection plan for `IrNode::ParState` (placeholder-projected execution).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProjPlan {
+    /// Replace untouched field with `Value::Erased` (zero cloning of other workers' unique state).
+    Erase,
+    /// Replace confluent field on non-first branch with evaluated `empty_slots[idx]`.
+    ConfluentEmpty(usize),
+    /// Pass the incoming field value (moved when unique to this branch, `Arc::clone`d if shared).
+    MoveOrClone,
+    /// Recursively project a single-constructor `Data` (`:struct`/`:Record`).
+    Ctor {
+        data: u32,
+        ctor_idx: u16,
+        fields: Vec<ProjPlan>,
+    },
+}
+
+/// Disjoint array write-set patch copied from a parallel branch on join (§2.6).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ArrayPatchSpec {
+    /// Contiguous half-open index range `[lo, hi)`.
+    Range { lo: SymBound, hi: SymBound },
+    /// Affine strided residue class `{ stride * k + rem | k >= 0 }`.
+    Stride { stride: u64, rem: u64 },
+    /// Finite union of disjoint patch specs.
+    Multi(Vec<ArrayPatchSpec>),
+}
+
+impl ArrayPatchSpec {
+    pub fn shift(&self, delta: u32, cutoff: u32) -> Self {
+        match self {
+            ArrayPatchSpec::Range { lo, hi } => ArrayPatchSpec::Range {
+                lo: lo.shift(delta, cutoff),
+                hi: hi.shift(delta, cutoff),
+            },
+            ArrayPatchSpec::Stride { stride, rem } => ArrayPatchSpec::Stride {
+                stride: *stride,
+                rem: *rem,
+            },
+            ArrayPatchSpec::Multi(v) => {
+                ArrayPatchSpec::Multi(v.iter().map(|p| p.shift(delta, cutoff)).collect())
+            }
+        }
+    }
+
+    pub fn collect_outer_vars(&self, out: &mut Vec<u32>) {
+        match self {
+            ArrayPatchSpec::Range { lo, hi } => {
+                if let Some(v) = lo.outer_var() {
+                    out.push(v);
+                }
+                if let Some(v) = hi.outer_var() {
+                    out.push(v);
+                }
+            }
+            ArrayPatchSpec::Stride { .. } => {}
+            ArrayPatchSpec::Multi(v) => {
+                for p in v {
+                    p.collect_outer_vars(out);
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic field-wise stitch plan merging parallel branch outputs back into joined state `S`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum JoinPlan {
+    /// Keep original incoming field (`Untouched` or `ReadOnly` across all branches).
+    KeepInput,
+    /// Take branch `branch_idx`'s output directly (`ExclusiveWrite` in one branch).
+    TakeBranch(usize),
+    /// Combine outputs left-to-right via kernel-proven `ConfluentAccum` `op_slot`.
+    ConfluentFold { op_slot: u32, branches: Vec<usize> },
+    /// Merge disjoint array writes from `patches` onto `base_branch`'s array output (§2.6).
+    ArrayDisjointMerge {
+        base_branch: usize,
+        patches: Vec<(usize, ArrayPatchSpec)>,
+    },
+    /// Recursively stitch a single-constructor `Data` (`:struct`/`:Record`).
+    StitchCtor {
+        data: u32,
+        ctor_idx: u16,
+        fields: Vec<JoinPlan>,
+    },
+}
+
+impl JoinPlan {
+    pub fn needs_input(&self) -> bool {
+        match self {
+            JoinPlan::KeepInput => true,
+            JoinPlan::TakeBranch(_)
+            | JoinPlan::ConfluentFold { .. }
+            | JoinPlan::ArrayDisjointMerge { .. } => false,
+            JoinPlan::StitchCtor { fields, .. } => fields.iter().any(JoinPlan::needs_input),
+        }
+    }
+
+    pub fn shift(&self, delta: u32, cutoff: u32) -> Self {
+        match self {
+            JoinPlan::KeepInput => JoinPlan::KeepInput,
+            JoinPlan::TakeBranch(b) => JoinPlan::TakeBranch(*b),
+            JoinPlan::ConfluentFold { op_slot, branches } => JoinPlan::ConfluentFold {
+                op_slot: *op_slot,
+                branches: branches.clone(),
+            },
+            JoinPlan::ArrayDisjointMerge {
+                base_branch,
+                patches,
+            } => JoinPlan::ArrayDisjointMerge {
+                base_branch: *base_branch,
+                patches: patches
+                    .iter()
+                    .map(|(b, p)| (*b, p.shift(delta, cutoff)))
+                    .collect(),
+            },
+            JoinPlan::StitchCtor {
+                data,
+                ctor_idx,
+                fields,
+            } => JoinPlan::StitchCtor {
+                data: *data,
+                ctor_idx: *ctor_idx,
+                fields: fields.iter().map(|f| f.shift(delta, cutoff)).collect(),
+            },
+        }
+    }
+
+    pub fn collect_outer_vars(&self, out: &mut Vec<u32>) {
+        match self {
+            JoinPlan::KeepInput | JoinPlan::TakeBranch(_) | JoinPlan::ConfluentFold { .. } => {}
+            JoinPlan::ArrayDisjointMerge { patches, .. } => {
+                for (_, p) in patches {
+                    p.collect_outer_vars(out);
+                }
+            }
+            JoinPlan::StitchCtor { fields, .. } => {
+                for f in fields {
+                    f.collect_outer_vars(out);
+                }
+            }
+        }
+    }
+}
+
+/// One independent branch inside an `IrNode::ParState` opportunistic parallel wave.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IrParBranch {
+    /// Expression evaluated with `[outer_env..., projected_state]` (`Var(0)` = projected state).
+    pub expr: IrId,
+    /// Placeholder projection applied to the incoming state for this branch.
+    pub input_proj: ProjPlan,
+    /// `Direct` (`S`) or `PairFst` (`(S, R)`).
+    pub ret_shape: StateRetShape,
+    /// Ownership of the projected state `Var(0)` inside `expr`.
+    pub branch_state_own: IrOwn,
+    /// Free outer env de Bruijn indices referenced by `expr` (for O(1) pruned worker snapshots).
+    pub free_outer_vars: Vec<u32>,
+}
+
+/// Side-table entry describing one statically inferred opportunistic parallel wave (`IrNode::ParState`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IrParPlan {
+    /// Incoming state expression in outer env.
+    pub state_in: IrId,
+    /// Ownership of `state_in` (`Move` when consumed linearly).
+    pub state_in_linear: bool,
+    /// Confluent empty-value slot names (`arena.strings` indices) referenced by `ProjPlan::ConfluentEmpty`.
+    pub empty_slots: Vec<u32>,
+    /// Independent branches to run concurrently via `std::thread::scope`.
+    pub branches: Vec<IrParBranch>,
+    /// Deterministic field-wise stitch merging branch outputs into the joined state.
+    pub join: JoinPlan,
+    /// Continuation evaluated with `[outer_env..., merged_state, side_rets...]`.
+    pub cont: IrId,
+    /// Ownership of `merged_state` in `cont`.
+    pub state_own: IrOwn,
+    /// Ownerships of `PairFst` side-return bindings pushed in branch order for `cont`.
+    pub side_owns: Vec<IrOwn>,
+}
+
 /// Compact `Copy` IR node stored contiguously inside `IrArena::nodes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrNode {
@@ -203,6 +436,11 @@ pub enum IrNode {
         params: IrRange,
         body: IrId,
     },
+    /// Statically inferred opportunistic parallel state-transform wave (`plan`: index into
+    /// `IrArena::par_plans`; executes branches in parallel via placeholder projection + deterministic join).
+    ParState {
+        plan: u32,
+    },
 }
 
 /// Flat Goose-style pool-relative IR arena for one or more lowered slots/expressions.
@@ -214,6 +452,7 @@ pub struct IrArena {
     pub arms: Vec<IrArm>,
     pub strings: Vec<Arc<str>>,
     pub statics: Vec<IrStatic>,
+    pub par_plans: Vec<IrParPlan>,
     str_intern: HashMap<Arc<str>, u32>,
     static_str_dedup: HashMap<Arc<str>, u32>,
     static_bytes_dedup: HashMap<Arc<[u8]>, u32>,
@@ -236,12 +475,26 @@ impl IrArena {
             arms: Vec::new(),
             strings: Vec::new(),
             statics: Vec::new(),
+            par_plans: Vec::new(),
             str_intern: HashMap::new(),
             static_str_dedup: HashMap::new(),
             static_bytes_dedup: HashMap::new(),
             static_ctor_dedup: HashMap::new(),
             static_pair_dedup: HashMap::new(),
         }
+    }
+
+    #[inline]
+    pub fn par_plan(&self, id: u32) -> &IrParPlan {
+        &self.par_plans[id as usize]
+    }
+
+    pub fn push_par_plan(&mut self, plan: IrParPlan) -> Result<u32, ObjError> {
+        let idx = u32::try_from(self.par_plans.len()).map_err(|_| {
+            ObjError::ResourceLimitExceeded("ErasedIr par_plan pool exceeded u32".into())
+        })?;
+        self.par_plans.push(plan);
+        Ok(idx)
     }
 
     #[inline]
@@ -2783,6 +3036,11 @@ impl<'a> Specializer<'a> {
                 })?;
                 Ok(SpecOut::runtime(tid))
             }
+            IrNode::ParState { plan } => {
+                // `ParState` is emitted post-specialization; preserve intact if re-visited.
+                let pid = self.arena.push_node(IrNode::ParState { plan })?;
+                Ok(SpecOut::runtime(pid))
+            }
         }
     }
 
@@ -3149,6 +3407,40 @@ fn shift_ir_vars(
                 fallback: nf,
             })
         }
+        IrNode::ParState { plan } => {
+            let orig = arena.par_plan(plan).clone();
+            let ns = shift_ir_vars(arena, orig.state_in, delta, cutoff)?;
+            let mut new_branches = Vec::with_capacity(orig.branches.len());
+            for br in orig.branches {
+                let ne = shift_ir_vars(arena, br.expr, delta, cutoff + 1)?;
+                let nf: Vec<u32> = br
+                    .free_outer_vars
+                    .into_iter()
+                    .map(|v| if v >= cutoff { v + delta } else { v })
+                    .collect();
+                new_branches.push(IrParBranch {
+                    expr: ne,
+                    input_proj: br.input_proj,
+                    ret_shape: br.ret_shape,
+                    branch_state_own: br.branch_state_own,
+                    free_outer_vars: nf,
+                });
+            }
+            let njoin = orig.join.shift(delta, cutoff);
+            let cont_add = 1 + orig.side_owns.len() as u32;
+            let nc = shift_ir_vars(arena, orig.cont, delta, cutoff + cont_add)?;
+            let pid = arena.push_par_plan(IrParPlan {
+                state_in: ns,
+                state_in_linear: orig.state_in_linear,
+                empty_slots: orig.empty_slots,
+                branches: new_branches,
+                join: njoin,
+                cont: nc,
+                state_own: orig.state_own,
+                side_owns: orig.side_owns,
+            })?;
+            arena.push_node(IrNode::ParState { plan: pid })
+        }
     }
 }
 
@@ -3259,6 +3551,14 @@ fn collect_residual_stats(arena: &IrArena, root: IrId, stats: &mut SpecializeSta
             IrNode::TryAlt { primary, fallback } => {
                 stack.push(primary);
                 stack.push(fallback);
+            }
+            IrNode::ParState { plan } => {
+                let p = arena.par_plan(plan);
+                stack.push(p.state_in);
+                for br in &p.branches {
+                    stack.push(br.expr);
+                }
+                stack.push(p.cont);
             }
         }
     }

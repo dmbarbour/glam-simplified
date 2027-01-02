@@ -1,9 +1,9 @@
 # Plan: Static Opportunistic Auto-Parallelism over `ErasedIr` (Refactoring-Robust Footprint & Cost Summaries)
 
-- **Date:** 2027-01-01
-- **Status:** Queued (Follows `FlatSlabArrayBuf`; builds on `ErasedIr` + `EffectsAndLinearState`)
-- **Target Crates:** `glam-obj` (`ir.rs` — interprocedural footprint/cost analysis & DAG rewriting), `glam-eval` (placeholder-projected parallel join execution), `glam-cli` (`query`/diagnostics)
-- **Kernel Impact:** **`0` new kernel LOC** (purely post-check `ErasedIr` compiler analysis & scheduling; semantics remain bit-identical to sequential evaluation).
+- **Date:** 2027-01-01 *(completed 2027-01-02)*
+- **Status:** Completed (Phases P1–P3) & Retired to [`docs/FoundationAndEffects.md`](../FoundationAndEffects.md)
+- **Target Crates:** `glam-obj` (`ir.rs`, `autopar.rs`), `glam-eval` (`eval.rs`), `glam-cli` (`commands.rs`, `tests/autopar_stress.rs`)
+- **Kernel Impact:** **`0` new kernel LOC** (`kernel_loc = 6013` unchanged).
 
 ---
 
@@ -65,20 +65,20 @@ Out of scope here: full runtime speculative conflict tracking (STM / Phase 7 tra
 
 ---
 
-## 4. Implementation Phases
+## 4. Implementation Phases (Completed)
 
-### Phase P1 — Interprocedural Footprint Trie & Cost Summary Pass (`glam-obj::ir`)
-- Implement bottom-up `analyze_ir_footprints_and_costs` over `IrArena` (supporting `Match`/`Ctor`/`Borrow`/`If`/`Rec`/`Slot`/`Layer` + `ConfluentAccum` op metadata) and unit tests proving invariance under:
-  - helper extraction / inlining,
-  - multi-layer OOP `prior` mixin overrides,
-  - flat ↔ nested struct refactoring, and
-  - `:state` ↔ `:seq` ↔ `:let` rewrites.
+### Phase P1 — Interprocedural Footprint Trie & Cost Summary Pass (`glam-obj::autopar`) — **COMPLETED**
+- Implemented `extract_confluent_ops` (structurally validating all 4 `ConfluentAccum` law contracts over `merge`/`empty` aliases), `compile_cone_layers_to_ir` (compiling reachable call graphs including OOP `prior` layers), and bounded-height monotonic fixed-point `compute_interprocedural_summaries` computing `FieldTrie` (`Untouched < ReadOnly < ConfluentWrite | ArrayIndexed < ExclusiveWrite`, depth cap `5`) and `IrCost` (`Tiny < Loop < Par`).
+- Implemented §2.6 wrap-free disjoint array index tracking (`IndexAccess::Range` for constant & `IntExact`-proven symbolic `[0, mid)` vs `[mid, n)` splits, and `IndexAccess::Stride` for wrap-invariant power-of-two residue classes `2*k` vs `2*k + 1`).
 
-### Phase P2 — Confluent-Aware DAG Builder & Placeholder-Projected Parallel Join (`glam-obj::ir`, `glam-eval`)
-- Emit opportunistic parallel DAG nodes in `ErasedIr` when Bernstein + confluence conditions hold and compositional cost exceeds threshold; execute via `std::thread::scope` with deterministic left-to-right confluent join and `Value::Erased` placeholder projection.
+### Phase P2 — Confluent-Aware DAG Scheduler & Placeholder-Projected `ParState` Runtime (`glam-obj`, `glam-eval`, `glam-cli`) — **COMPLETED**
+- Added compact `IrNode::ParState { plan: u32 }` backed by `IrArena::par_plans` (`IrParPlan`, `IrParBranch`, `ProjPlan`, `JoinPlan`, `ArrayPatchSpec`, `SymBound`).
+- Implemented whole-cone `autopar_ir_program` / `compile_and_autopar_slot` hoisting pure barrier-free `Let`s, scheduling mutually independent waves above the compositional cost threshold, and emitting inspectable `AutoParStats` + `ConflictRecord`s.
+- Implemented zero-copy destructive placeholder projection (`project_all_branches` moving exclusive linear/unique fields with `Arc::strong_count == 1`), `std::thread::scope` execution, deterministic field-wise stitching (`KeepInput`, `TakeBranch`, `ConfluentFold`, `ArrayDisjointMerge` with fast `FlatSlab` byte-slice copies, `StitchCtor`), `ObjectEvaluator::eval_slot_autopar`, and `glam query autopar <slot> [<ref>] [--threshold N] [--json]`.
 
-### Phase P3 — Refactoring-Invariance Stress Test
-- Verify bit-exact `1T == 4T` determinism and identical `AutoParStats::inferred_forks` across refactored variants (flat vs. nested state, inline vs. extracted helpers, base vs. `audited_emit_api` confluent mixin), plus a negative-control mixin introducing a genuine `ExclusiveWrite` conflict that automatically serializes safely.
+### Phase P3 — Refactoring-Invariance Stress Test (`stdlib/autopar_stress.glam`) — **COMPLETED**
+- Authored Stressor 14 (`stdlib/autopar_stress.glam` + `crates/glam-cli/tests/autopar_stress.rs`, registered in `guardrails.toml`) over real `stdlib/effects.glam` (`BufState`, `Obligation`, `Prop`-quotiented `StatsBagQ`/`StatsBagConfluent`).
+- Verified bit-exact `1T == 4T == sequential` outputs and identical 4-way `inferred_forks = 1, parallelized_branches = 4` across flat `:state`, interleaved `:let`, inlined bodies, nested `IoBuffers` struct, and confluent `prior` `audited_api` mixin (opposite operand orders), plus disjoint `[0, 64)`/`[64, 128)`, symbolic `[0, mid)`/`[mid, 64)`, negative-control conflict mixins & stencils, and `glam query autopar --json`.
 
 ---
 
