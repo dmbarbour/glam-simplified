@@ -158,7 +158,7 @@ fn builtin_spec(b: BuiltinId) -> Option<(usize, u32)> {
         BuiltinId::ArrayU32ToBytesLe => Some((2, 0b0001)),
         BuiltinId::ForRange | BuiltinId::ForRangeLin => Some((4, 0b0001)),
         BuiltinId::IterateUntil => Some((4, 0b0001)),
-        BuiltinId::ParPair => Some((4, 0b0011)),
+        BuiltinId::ParPair | BuiltinId::ParPairLin => Some((4, 0b0011)),
         BuiltinId::DirInsertBlob | BuiltinId::DirInsertDir | BuiltinId::DirInsertLazyBlob => {
             Some((3, 0))
         }
@@ -1159,12 +1159,30 @@ impl ObjectEvaluator {
                                             prev.push(BuiltinArg::Slot(EnvSlot::val(
                                                 Value::Erased,
                                             )));
-                                        } else if builtin == BuiltinId::ParPair {
-                                            let snap = self.snapshot_env(&env[frame_base..])?;
+                                        } else if builtin == BuiltinId::ParPair
+                                            || builtin == BuiltinId::ParPairLin
+                                        {
+                                            let slice = &env[frame_base..];
+                                            let (free, scanned) = ir_free_vars(&unit.arena, aid);
+                                            if scanned >= 16 {
+                                                self.charge_steps(scanned / 16)?;
+                                            }
+                                            let mut pruned = Vec::with_capacity(slice.len());
+                                            for (i, slot) in slice.iter().enumerate() {
+                                                let db = slice.len() - 1 - i;
+                                                if free.contains(&db) {
+                                                    pruned.push(slot.clone());
+                                                } else {
+                                                    pruned.push(EnvSlot::val(Value::Erased));
+                                                }
+                                            }
+                                            if slice.len() >= 16 {
+                                                self.charge_steps(slice.len() / 16)?;
+                                            }
                                             prev.push(BuiltinArg::Thunk {
                                                 unit: Arc::clone(&unit),
                                                 node: aid,
-                                                env: snap,
+                                                env: Arc::from(pruned),
                                             });
                                         } else {
                                             let s = self.eval_sub_slot(
@@ -1687,7 +1705,7 @@ impl ObjectEvaluator {
                 }
                 state
             }
-            BuiltinId::ParPair => {
+            BuiltinId::ParPair | BuiltinId::ParPairLin => {
                 let (_a, _b) = (it.next().unwrap(), it.next().unwrap());
                 let pa = it.next().unwrap();
                 let pb = it.next().unwrap();

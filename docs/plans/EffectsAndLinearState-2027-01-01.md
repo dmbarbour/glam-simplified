@@ -1,9 +1,9 @@
 # Plan: Composable Effects, Aggregate Linear Stack State, Backtracking & Parallelism
 
 - **Date:** 2027-01-01
-- **Status:** Queued (Design & implementation after `ErasedIr` + GADTs; bridges directly to Phase 7 `glas` Transaction-Loop Optimization)
-- **Target Crates:** `glam-obj` (elaboration & threading sugar), `stdlib/` (effect & state-row libraries), `docs/FoundationAndEffects.md`
-- **Kernel Impact:** **`0` new kernel LOC** (builds entirely on existing QTT `{0, 1, ω}`, `:linear`/`:unique`, `&T` borrows, canonical desugared records, second-class trait bundles, `:try-alt`/`:speculate`, and `Prop` Quotients).
+- **Status:** Completed (Phases E1–E3 delivered & verified)
+- **Target Crates:** `glam-kernel` (`+2` LOC enum entry `BuiltinId::ParPairLin = 29`; `0` typing-rule LOC), `glam-obj` (sub-row lenses & `:state` sugar), `glam-eval` (`:par_pair_lin` & pruned worker env snapshots), `stdlib/` (`effects.glam`, `effects_state_stress.glam`), `docs/FoundationAndEffects.md`
+- **Kernel Impact:** **`0` new typing-rule LOC** (`+2` enum lines for `BuiltinId::ParPairLin` mirroring `ForRangeLin`; builds entirely on existing QTT `{0, 1, ω}`, `:linear`/`:unique`, `&T` borrows, canonical desugared records, second-class trait bundles, `:try-alt`/`:speculate`, and `Prop` Quotients).
 
 ---
 
@@ -37,14 +37,13 @@ Every state cell / effect handler belongs to one of 4 trait-classified algebraic
 | **3. Confluent** | `ParallelAccum` (`CommutativeMonoid` / Quotiented CRDT) | Branch-local delta discarded on `:fail`, merged on commit | Thread-local accumulators merged deterministically on join | Lock-free |
 | **4. Irrevocable Linear** | Raw `:linear` obligation (e.g., `LabelDef`) | Must discharge identically across mutually exclusive branches (or stay outside speculative scope) | Disjoint split only (never duplicated across forks) | `0` |
 
-### C. OOP Effect Mixins & Bridge to Phase 7 (`glas` Transaction Loops)
-Because every effect API is a second-class trait bundle backed by an open C3 object namespace:
-- A caller can apply an **OOP mixin** (`:extend` / `:override` with `prior`) to the effect API handed to any subprogram—intercepting state operations cleanly without first-class monad closures.
-- That exact pattern directly unlocks the **5 `glas` Transaction-Loop Optimizations** (Phase 7 horizon):
-  - **Read/write logging mixin** -> *(a) Incremental computing* (cache observations, roll back only invalidated sub-transactions) and *(b) Reactivity* (detect unproductive/idempotent transactions, install change hooks, lock constant outputs).
-  - **Non-deterministic choice mixin** (`:alt` + `DeltaState`/`Confluent` rows) -> *(c) Parallel fork* expanding a sequential transaction loop into isolated parallel workers.
-  - **Pluggable CRDT/queue/bag state cells** -> *(d) Semi-transparent distribution* minimizing cross-node multi-resource transactions.
-  - **Source-read step-0 mixin** -> *(e) Wavefront live coding* propagating spec updates via logical wavefronts.
+### C. Extensible OOP Effect Mixins (Independent Utility; Tentative Phase 7 Direction)
+Because every effect API is an open C3 prefix-object namespace paired with second-class trait bundles:
+- A caller can apply an **OOP mixin** (`:extend` / `:override` with `prior`) to the effect API handed to any subprogram—intercepting state operations (logging, telemetry, instrumentation, policy checks, backend substitution) cleanly without first-class monad closures.
+- This has direct standalone utility for compilers, profilers, and instrumented passes today; it also provides a useful building block (though not by itself a complete mechanism) for exploring Phase 7 `glas`-style transaction-loop optimizations later:
+  - **Read/write logging mixins** for instrumentation and potential read/write-set capture,
+  - **Non-deterministic choice** (`:speculate` / `par_speculate_best` + `ParSpeculable`/`ConfluentAccum` rows) for parallel exploration,
+  - **Pluggable CRDT state cells** (`Prop`-quotiented `ConfluentAccum`) for order-independent accumulation.
 
 ---
 
@@ -60,3 +59,14 @@ Because every effect API is a second-class trait bundle backed by an open C3 obj
 
 ### Phase E3 — Stressor: Stateful Backtracking + Parallel Compiler/Search Pass
 - Exercise an OOP-mixin instrumented multi-cell state row (`{ cursor : DeltaState, trail_or_stats : ConfluentState, cfg : &Config, fuel : U64 }`) running both sequential `:try-alt` backtracking and parallel deterministic `ArgMin` (`1T == 4T` bit-exact) with an OOP read/write-set logging mixin wrapped around the subprogram.
+
+---
+
+## 4. Completion Summary (2027-01-02)
+
+- **Disjoint Parallel Fork-Join (`BuiltinId::ParPairLin`):** Added `:par_pair_lin` (`(0 A B : Val(0, LINEAR_UNIQUE)) -> (! A) -> (! B) -> (:sigma (! A) B)`) mirroring `:for_range_lin` (`+2` lines in `glam-kernel/src/term.rs`, `0` typing-rule LOC) plus `ir_free_vars`-pruned worker `Thunk` snapshots in `glam-eval/src/eval.rs`.
+- **Compile-Time Sub-Row Lenses & `:state` Sugar (`glam-obj`):**
+  - Added typed `ObjTerm::{FocusField, ZoomStruct, SplitState}` (`:focus`, `:zoom`, `:zoom-pair`, `:split-state ... [:borrow f &rf]`) with lossless CAS wire tags `60..64`, `EdgeMap` prefix rewriting, static Phase 5 subset + triple-disjointness validation (`ObjError::InvalidStateLens` / `UnknownField`), and `0`-kernel-LOC lowering to `Match` / `Borrow` / `Let` / `LetPair` / `Ctor`.
+  - Added `:state (!st : StateTy) ...` block sugar in `sexpr.rs` supporting `:peek`, `:focus`, `:zoom`, `:split`, `<-` result binding (including `:zoom-pair`), `:let`, and state-only effect steps.
+- **Phase E1 (`stdlib/effects.glam`):** Implemented 4-tier trait hierarchy (`effects.{ReadOnly, ParSpeculable, SeqReversible, ConfluentAccum}`), generic `effects.{par_speculate_best, try_reversible, par_accum_2048}`, reusable `Obligation`, `BufState`/`BufDelta` (`BufParSpec`), `TrailState` (`TrailSeqRev`), and `Prop`-quotiented CRDT `StatsBagQ` (`StatsBagConfluent` with kernel-checked `id_left`/`id_right`/`assoc`/`comm`).
+- **Phase E3 — Stressor 13 (`stdlib/effects_state_stress.glam`, `crates/glam-cli/tests/effects_state_stress.rs`):** Exercises a 6-field 4-tier `:linear` `PipelineState` through `:state`, `:focus`, `:zoom`, `:zoom-pair`, `:split-state :borrow` + `:par_pair_lin`, OOP `audited_emit_api` mixin instrumentation (`prior`), sequential `:speculate` with bump-arena rewind, parallel `par_speculate_best`, sequential `try_reversible`, 2,048-element parallel `ConfluentAccum` (`1T == 4T` bit-exact), `0` `Builtin(Quot*)` nodes in `ErasedIr`, and **7 static negative controls**.

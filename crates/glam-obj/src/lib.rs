@@ -114,6 +114,10 @@ pub enum ObjError {
         slot: SlotPath,
         reason: String,
     },
+    InvalidStateLens {
+        slot: SlotPath,
+        reason: String,
+    },
     WireDecode(HashError),
     EnvelopeDecode(String),
     ResourceLimitExceeded(String),
@@ -11920,5 +11924,188 @@ mod tests {
             );
             env.insert_opaque(b, ty);
         }
+    }
+
+    #[test]
+    fn phase_e2_subrow_lenses_split_borrow_state_wire_edgemap_and_negatives() {
+        let mut store = SpecStore::new();
+        let mut cache = CheckCache::new();
+        let env = builtin_runtime_env();
+
+        let src = r#"(:tx
+          (:struct :opaque :unique Cell (val : :U64))
+          (:extend Cell
+            (:introduce mk : (:-> ($ :U64) .) = (:lam (($v : :U64)) (:new . (val $v))))
+            (:introduce add : (:-> (! .) ($ :U64) .) =
+              (:lam ((!c : .) ($d : :U64))
+                (:match !c . . (:arm Mk ($v) (:new . (val (:u64.add.wrap $v $d)))))))
+            (:introduce peek : (:-> ($ (:& .)) :U64) = (:lam ((&c : (:& .))) (:proj &c val)))
+            (:introduce freeze : (:-> (! .) :U64) =
+              (:lam ((!c : .)) (:match !c . :U64 (:arm Mk ($v) $v)))))
+
+          (:data :opaque :linear Ob () (Mk ($ :U64)))
+          (:extend Ob
+            (:introduce issue : (:-> ($ :U64) .) = (:lam (($n : :U64)) (:ctor .Mk $n)))
+            (:introduce discharge : (:-> (! .) :U64) =
+              (:lam ((!o : .)) (:match !o . :U64 (:arm Mk ($n) $n)))))
+
+          (:struct :linear FullState
+            (fuel  : :U64)
+            (left  : ^Cell)
+            (ob    : ^Ob)
+            (right : ^Cell)
+            (ro    : ^Cell))
+
+          (:struct :unique LeftFuel
+            (fuel : :U64)
+            (left : ^Cell))
+
+          (:struct :unique LeftOnly (left : ^Cell))
+          (:struct :unique RightOnly (right : ^Cell))
+
+          (:introduce bump_left_fuel : (:-> (! LeftFuel) LeftFuel) =
+            (:lam ((!lf : LeftFuel))
+              (:match !lf LeftFuel LeftFuel
+                (:arm Mk ($f !l)
+                  (:new LeftFuel (fuel (:u64.add.wrap $f 1)) (left (Cell.add !l 10)))))))
+
+          (:introduce bump_and_read : (:-> (! LeftFuel) (:sigma (!s : LeftFuel) :U64)) =
+            (:lam ((!lf : LeftFuel))
+              (:match !lf LeftFuel (:sigma (!s : LeftFuel) :U64)
+                (:arm Mk ($f !l)
+                  (:pair (! (:new LeftFuel (fuel (:u64.add.wrap $f 2)) (left (Cell.add !l 5))))
+                         $f
+                         : (:sigma (!s : LeftFuel) :U64))))))
+
+          (:introduce worker_l : (:-> ($ (:& Cell)) (! LeftOnly) LeftOnly) =
+            (:lam ((&ro : (:& Cell)) (!l : LeftOnly))
+              (:focus LeftOnly !l left (!c) (Cell.add !c (Cell.peek &ro)))))
+
+          (:introduce worker_r : (:-> ($ (:& Cell)) (! RightOnly) RightOnly) =
+            (:lam ((&ro : (:& Cell)) (!r : RightOnly))
+              (:focus RightOnly !r right (!c) (Cell.add !c (:u64.mul.wrap (Cell.peek &ro) 2)))))
+
+          (:introduce run_state_pipeline : :U64 =
+            (:let (!st : FullState)
+              (:new FullState
+                (fuel 1)
+                (left (Cell.mk 100))
+                (ob (Ob.issue 7))
+                (right (Cell.mk 200))
+                (ro (Cell.mk 3)))
+              (:state (!st : FullState)
+                (:peek ($f0 : :U64) (&s) (:proj &s fuel))
+                (:focus left (!c) (Cell.add !c $f0))
+                (:zoom LeftFuel (!sub) (bump_left_fuel !sub))
+                (($f1 : :U64) <- (:zoom-pair LeftFuel (!sub) :U64 (bump_and_read !sub)))
+                (:split LeftOnly RightOnly ((!l) (!r)) :borrow ro &ro
+                  (:par_pair_lin LeftOnly RightOnly (worker_l &ro !l) (worker_r &ro !r)))
+                (:match !st FullState :U64
+                  (:arm Mk ($f !l !ob !r !ro)
+                    (:u64.add.wrap $f
+                      (:u64.add.wrap $f1
+                        (:u64.add.wrap (Cell.freeze !l)
+                          (:u64.add.wrap (Ob.discharge !ob)
+                            (:u64.add.wrap (Cell.freeze !r) (Cell.freeze !ro))))))))))))"#;
+
+        let tx = parse_tx_sexpr(src).expect("parse phase E2 state lenses");
+        let node = SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        };
+        // 1. Wire roundtrip (`pack_spec_envelope` -> `unpack_spec_envelope`) preserves exact AST!
+        let packed = pack_spec_envelope(&node, glam_hash::HashAlg::Blake3_256);
+        let unpacked = unpack_spec_envelope(&packed).expect("unpack SpecNode with state lenses");
+        assert_eq!(node, unpacked, "state lens wire roundtrip must be lossless");
+
+        // 2. Full QTT kernel check succeeds!
+        let root = store.insert(node);
+        let rep = check_object(&mut store, &mut cache, &env, root.clone())
+            .expect("check Phase E2 state lenses & :state sugar");
+        assert!(rep.resolved.unfulfilled_abstracts.is_empty());
+
+        // 3. Mounting under prefix `app` via `EdgeMap` rewrites all lens SchemaRefs cleanly!
+        let mounted = store.insert(SpecNode {
+            parents: vec![ParentEdge::mount(root.clone(), ["app"])],
+            clauses: vec![],
+        });
+        check_object(&mut store, &mut cache, &env, mounted)
+            .expect("EdgeMap-mounted state lenses must typecheck cleanly");
+
+        // 4. Negative controls:
+        // (a) Overlapping `:split-state` sub-rows -> `InvalidStateLens`
+        let bad_overlap = parse_tx_sexpr(
+            r#"(:tx
+              (:struct :unique BadRight (left : ^Cell) (right : ^Cell))
+              (:introduce bad_split : (:-> (! FullState) FullState) =
+                (:lam ((!st : FullState))
+                  (:split-state FullState !st LeftOnly BadRight ((!l) (!r))
+                    (:pair (! !l) !r : (:sigma (!x : LeftOnly) BadRight))))))"#,
+        )
+        .unwrap();
+        let h_ov = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(root.clone())],
+            clauses: bad_overlap.delta.clauses,
+        });
+        let err_ov = check_object(&mut store, &mut cache, &env, h_ov).unwrap_err();
+        assert!(
+            matches!(err_ov, ObjError::InvalidStateLens { .. }),
+            "overlapping :split-state must fail with InvalidStateLens, got {err_ov:?}"
+        );
+
+        // (b) `:split-state` `:borrow` overlapping Left -> `InvalidStateLens`
+        let bad_borrow_ov = parse_tx_sexpr(
+            r#"(:tx
+              (:introduce bad_borrow : (:-> (! FullState) FullState) =
+                (:lam ((!st : FullState))
+                  (:split-state FullState !st LeftOnly RightOnly ((!l) (!r)) :borrow left &bl
+                    (:pair (! !l) !r : (:sigma (!x : LeftOnly) RightOnly))))))"#,
+        )
+        .unwrap();
+        let h_bov = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(root.clone())],
+            clauses: bad_borrow_ov.delta.clauses,
+        });
+        let err_bov = check_object(&mut store, &mut cache, &env, h_bov).unwrap_err();
+        assert!(
+            matches!(err_bov, ObjError::InvalidStateLens { .. }),
+            ":borrow overlapping Left must fail with InvalidStateLens, got {err_bov:?}"
+        );
+
+        // (c) `:zoom` with unknown field -> `UnknownField`
+        let bad_zoom_field = parse_tx_sexpr(
+            r#"(:tx
+              (:struct :unique BadSub (ghost : :U64))
+              (:introduce bad_zoom : (:-> (! FullState) FullState) =
+                (:lam ((!st : FullState))
+                  (:zoom FullState !st BadSub (!sub) !sub))))"#,
+        )
+        .unwrap();
+        let h_zf = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(root.clone())],
+            clauses: bad_zoom_field.delta.clauses,
+        });
+        assert!(matches!(
+            check_object(&mut store, &mut cache, &env, h_zf),
+            Err(ObjError::UnknownField { .. })
+        ));
+
+        // (d) `:par_pair_lin` attempting to use `!l` in BOTH branches -> kernel `MultiplicityViolation`!
+        let bad_par_dup = parse_tx_sexpr(
+            r#"(:tx
+              (:introduce bad_par : (:-> (! LeftOnly) (! RightOnly) (:sigma (!x : LeftOnly) LeftOnly)) =
+                (:lam ((!l : LeftOnly) (!r : RightOnly))
+                  (:let ($u : :U64) (:match !r RightOnly :U64 (:arm Mk (!c) (Cell.freeze !c)))
+                    (:par_pair_lin LeftOnly LeftOnly !l !l)))))"#,
+        )
+        .unwrap();
+        let h_pd = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(root)],
+            clauses: bad_par_dup.delta.clauses,
+        });
+        assert!(matches!(
+            check_object(&mut store, &mut cache, &env, h_pd),
+            Err(ObjError::KernelCheckFailed { .. })
+        ));
     }
 }

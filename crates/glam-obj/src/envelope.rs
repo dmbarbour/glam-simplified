@@ -776,6 +776,57 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                     }
                     stack.push(WriteItem::Term(base));
                 }
+                ObjTerm::FocusField {
+                    schema,
+                    base,
+                    field,
+                    body,
+                } => {
+                    w.write_u8(60);
+                    write_schema_ref(w, schema);
+                    w.write_str(field);
+                    stack.push(WriteItem::Term(body));
+                    stack.push(WriteItem::Term(base));
+                }
+                ObjTerm::ZoomStruct {
+                    outer,
+                    sub,
+                    base,
+                    body,
+                    result_ty,
+                } => {
+                    w.write_u8(if result_ty.is_some() { 62 } else { 61 });
+                    write_schema_ref(w, outer);
+                    write_schema_ref(w, sub);
+                    if let Some(r) = result_ty {
+                        stack.push(WriteItem::Term(r));
+                    }
+                    stack.push(WriteItem::Term(body));
+                    stack.push(WriteItem::Term(base));
+                }
+                ObjTerm::SplitState {
+                    outer,
+                    left,
+                    right,
+                    base,
+                    borrow_field,
+                    body,
+                } => {
+                    if let Some(bf) = borrow_field {
+                        w.write_u8(64);
+                        write_schema_ref(w, outer);
+                        write_schema_ref(w, left);
+                        write_schema_ref(w, right);
+                        w.write_str(bf);
+                    } else {
+                        w.write_u8(63);
+                        write_schema_ref(w, outer);
+                        write_schema_ref(w, left);
+                        write_schema_ref(w, right);
+                    }
+                    stack.push(WriteItem::Term(body));
+                    stack.push(WriteItem::Term(base));
+                }
                 ObjTerm::MatchData {
                     data,
                     scrutinee,
@@ -922,6 +973,25 @@ enum TermFrame {
         total: usize,
         cur_name: Option<String>,
         updates: Vec<(String, ObjTerm)>,
+    },
+    FocusField {
+        schema: SchemaRef,
+        field: String,
+        base: Option<ObjTerm>,
+    },
+    ZoomStruct {
+        outer: SchemaRef,
+        sub: SchemaRef,
+        has_result_ty: bool,
+        base: Option<ObjTerm>,
+        body: Option<ObjTerm>,
+    },
+    SplitState {
+        outer: SchemaRef,
+        left: SchemaRef,
+        right: SchemaRef,
+        borrow_field: Option<String>,
+        base: Option<ObjTerm>,
     },
     Auto {
         callee: Option<ObjTerm>,
@@ -1106,6 +1176,49 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                     total,
                     cur_name: None,
                     updates: Vec::with_capacity(total.min(64)),
+                });
+                continue 'decode;
+            }
+            60 => {
+                let schema = read_schema_ref(r)?;
+                let field = r.read_str().map_err(ObjError::WireDecode)?;
+                validate_wire_field_name(&field)?;
+                frames.push(TermFrame::FocusField {
+                    schema,
+                    field,
+                    base: None,
+                });
+                continue 'decode;
+            }
+            61 | 62 => {
+                let outer = read_schema_ref(r)?;
+                let sub = read_schema_ref(r)?;
+                frames.push(TermFrame::ZoomStruct {
+                    outer,
+                    sub,
+                    has_result_ty: tag == 62,
+                    base: None,
+                    body: None,
+                });
+                continue 'decode;
+            }
+            63 | 64 => {
+                let outer = read_schema_ref(r)?;
+                let left = read_schema_ref(r)?;
+                let right = read_schema_ref(r)?;
+                let borrow_field = if tag == 64 {
+                    let bf = r.read_str().map_err(ObjError::WireDecode)?;
+                    validate_wire_field_name(&bf)?;
+                    Some(bf)
+                } else {
+                    None
+                };
+                frames.push(TermFrame::SplitState {
+                    outer,
+                    left,
+                    right,
+                    borrow_field,
+                    base: None,
                 });
                 continue 'decode;
             }
@@ -1683,6 +1796,96 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                             updates,
                         }
                     }
+                },
+                TermFrame::FocusField {
+                    schema,
+                    field,
+                    base,
+                } => match base {
+                    None => {
+                        frames.push(TermFrame::FocusField {
+                            schema,
+                            field,
+                            base: Some(completed),
+                        });
+                        continue 'decode;
+                    }
+                    Some(b) => ObjTerm::FocusField {
+                        schema,
+                        base: Box::new(b),
+                        field,
+                        body: Box::new(completed),
+                    },
+                },
+                TermFrame::ZoomStruct {
+                    outer,
+                    sub,
+                    has_result_ty,
+                    base,
+                    body,
+                } => match (base, body) {
+                    (None, _) => {
+                        frames.push(TermFrame::ZoomStruct {
+                            outer,
+                            sub,
+                            has_result_ty,
+                            base: Some(completed),
+                            body: None,
+                        });
+                        continue 'decode;
+                    }
+                    (Some(b), None) => {
+                        if has_result_ty {
+                            frames.push(TermFrame::ZoomStruct {
+                                outer,
+                                sub,
+                                has_result_ty,
+                                base: Some(b),
+                                body: Some(completed),
+                            });
+                            continue 'decode;
+                        }
+                        ObjTerm::ZoomStruct {
+                            outer,
+                            sub,
+                            base: Box::new(b),
+                            body: Box::new(completed),
+                            result_ty: None,
+                        }
+                    }
+                    (Some(b), Some(bd)) => ObjTerm::ZoomStruct {
+                        outer,
+                        sub,
+                        base: Box::new(b),
+                        body: Box::new(bd),
+                        result_ty: Some(Box::new(completed)),
+                    },
+                },
+                TermFrame::SplitState {
+                    outer,
+                    left,
+                    right,
+                    borrow_field,
+                    base,
+                } => match base {
+                    None => {
+                        frames.push(TermFrame::SplitState {
+                            outer,
+                            left,
+                            right,
+                            borrow_field,
+                            base: Some(completed),
+                        });
+                        continue 'decode;
+                    }
+                    Some(b) => ObjTerm::SplitState {
+                        outer,
+                        left,
+                        right,
+                        base: Box::new(b),
+                        borrow_field,
+                        body: Box::new(completed),
+                    },
                 },
                 TermFrame::Auto {
                     callee,

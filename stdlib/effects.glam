@@ -1,0 +1,514 @@
+; `stdlib/effects.glam` — Phase E1 Core Algebraic Effect Handler Traits & 4-Tier Concurrency Lattice
+;
+; Zero new kernel LOC! Built purely on QTT `{0, 1, ω}`, `:linear` / `:unique`, `&T` structural
+; borrows, second-class trait bundles (`:using` / `:bundle`), `Prop` Quotients, and `:par_pair` /
+; `:par_pair_lin`:
+;   Tier 1  — `effects.ReadOnly`      : structural `&S` borrow (0-cost in `:try-alt` & parallel forks)
+;   Tier 2a — `effects.ParSpeculable` : parallel-safe & seq-safe arena delta/overlay over `&S`
+;   Tier 2b — `effects.SeqReversible` : sequential-only in-place undo trail (lacks `ParSpeculable`!)
+;   Tier 3  — `effects.ConfluentAccum`: proven commutative monoid / `Prop`-quotiented CRDT
+;   Tier 4  — `Obligation`            : irrevocable `:linear` capability framed via `:zoom`/`:split-state`
+(:tx (:author "glam-stdlib")
+     (:message "Author stdlib/effects.glam 4-tier algebraic handler traits, quotient CRDT accumulator, and state cells")
+
+  ; ---------------------------------------------------------------------------
+  ; 0. Tiny Propositional Equality Helpers (`Prop`, 100% erased in ErasedIr)
+  ; ---------------------------------------------------------------------------
+  (:introduce eq_symm :
+    (:pi ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~h : (:Eq ~A ~x ~y))) (:Eq ~A ~y ~x)) =
+    (:lam ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~h : (:Eq ~A ~x ~y)))
+      (:eq-subst-prop ~A (:lam ((~z : ~A)) (:Eq ~A ~z ~x)) ~x ~y ~h (:refl ~A ~x))))
+
+  (:introduce eq_trans :
+    (:pi ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~z : ~A)
+          (~h1 : (:Eq ~A ~x ~y)) (~h2 : (:Eq ~A ~y ~z))) (:Eq ~A ~x ~z)) =
+    (:lam ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~z : ~A)
+           (~h1 : (:Eq ~A ~x ~y)) (~h2 : (:Eq ~A ~y ~z)))
+      (:eq-subst-prop ~A (:lam ((~w : ~A)) (:Eq ~A ~x ~w)) ~y ~z ~h2 ~h1)))
+
+  ; ===========================================================================
+  ; 1. 4-Tier Algebraic Handler Trait Hierarchy (`effects.*`)
+  ; ===========================================================================
+  (:extend effects
+    ; Tier 1: Read-Only observation over structural borrow `&State`
+    (:extend ReadOnly
+      (:abstract State   : (:Type 0 :linear :unique))
+      (:abstract Obs     : (:Type 0))
+      (:abstract observe : (:-> ($ (:& State)) Obs)))
+
+    ; Tier 2a: Parallel-safe & sequential-safe speculative delta state over `&State`
+    (:extend ParSpeculable
+      (:abstract State        : (:Type 0 :unique))
+      (:abstract Delta        : (:Type 0 :unique))
+      (:abstract FrozenDelta  : (:Type 0))
+      (:abstract delta_empty  : (:-> :Unit Delta))
+      (:abstract delta_freeze : (:-> (! Delta) FrozenDelta))
+      (:abstract delta_drop   : (:-> (! Delta) :Unit))
+      (:abstract delta_apply  : (:-> (! State) ($ FrozenDelta) State))
+      (:abstract frozen_empty : FrozenDelta))
+
+    ; Tier 2b: Sequential-only reversible undo trail (intentionally lacks `ParSpeculable`!)
+    (:extend SeqReversible
+      (:abstract State      : (:Type 0 :unique))
+      (:abstract Mark       : (:Type 0))
+      (:abstract checkpoint : (:-> ($ (:& State)) Mark))
+      (:abstract restore    : (:-> (! State) ($ Mark) State)))
+
+    ; Tier 3: Confluent parallel accumulator (proven commutative monoid!)
+    (:extend ConfluentAccum
+      (:abstract Carrier : (:Type 0))
+      (:abstract empty   : Carrier)
+      (:abstract merge   : (:-> ($ Carrier) ($ Carrier) Carrier))
+      (:abstract law_id_left :
+        (:pi ((~a : Carrier)) (:Eq Carrier (merge empty ~a) ~a)))
+      (:abstract law_id_right :
+        (:pi ((~a : Carrier)) (:Eq Carrier (merge ~a empty) ~a)))
+      (:abstract law_assoc :
+        (:pi ((~a : Carrier) (~b : Carrier) (~c : Carrier))
+          (:Eq Carrier (merge (merge ~a ~b) ~c) (merge ~a (merge ~b ~c)))))
+      (:abstract law_comm :
+        (:pi ((~a : Carrier) (~b : Carrier))
+          (:Eq Carrier (merge ~a ~b) (merge ~b ~a)))))
+
+    ; Generic parallel deterministic best-of-two speculative execution for ANY `ParSpeculable`!
+    ; Borrows `!st` read-only across BOTH parallel workers (`:par_pair`), runs each candidate with
+    ; a fresh branch-local `:unique` `Delta`, picks the lower-cost `FrozenDelta` (tie-break: A),
+    ; and commits the winning delta ONCE into `!st` — zero copies of `State`, zero RC!
+    (:introduce par_speculate_best :
+      (:pi ((:using $ps : ParSpeculable)
+            (!st : $ps.State)
+            ($branch_a : (:-> ($ (:& $ps.State)) (! $ps.Delta) (:prod :U64 $ps.FrozenDelta)))
+            ($branch_b : (:-> ($ (:& $ps.State)) (! $ps.Delta) (:prod :U64 $ps.FrozenDelta))))
+        $ps.State) =
+      (:lam ((:using $ps : ParSpeculable)
+             (!st : $ps.State)
+             ($branch_a : (:-> ($ (:& $ps.State)) (! $ps.Delta) (:prod :U64 $ps.FrozenDelta)))
+             ($branch_b : (:-> ($ (:& $ps.State)) (! $ps.Delta) (:prod :U64 $ps.FrozenDelta))))
+        (:borrow !st as &rs ($win : $ps.FrozenDelta)
+          (:let-pair ($ra $rb)
+            (:par_pair (:prod :U64 $ps.FrozenDelta) (:prod :U64 $ps.FrozenDelta)
+              ($branch_a &rs ($ps.delta_empty ()))
+              ($branch_b &rs ($ps.delta_empty ())))
+            (:let-pair ($ca $da) $ra
+              (:let-pair ($cb $db) $rb
+                (:if (:u64.le $ca $cb) $da $db))))
+          ($ps.delta_apply !st $win))))
+
+    ; Generic sequential reversible transaction for ANY `SeqReversible`!
+    (:introduce try_reversible :
+      (:pi ((:using $rv : SeqReversible)
+            (!st : $rv.State)
+            ($attempt : (:-> (! $rv.State) (:sigma (!s : $rv.State) :Bool))))
+        $rv.State) =
+      (:lam ((:using $rv : SeqReversible)
+             (!st : $rv.State)
+             ($attempt : (:-> (! $rv.State) (:sigma (!s : $rv.State) :Bool))))
+        (:borrow !st as &rs ($mk : $rv.Mark)
+          ($rv.checkpoint &rs)
+          (:let-pair (!st2 $ok) ($attempt !st)
+            (:if $ok !st2 ($rv.restore !st2 $mk))))))
+
+    ; Generic parallel 2,048-element reduction over ANY proven `ConfluentAccum`!
+    (:introduce par_accum_2048 :
+      (:pi ((:using $ca : ConfluentAccum)
+            ($arr : (:Array 2048 $ca.Carrier)))
+        $ca.Carrier) =
+      (:lam ((:using $ca : ConfluentAccum)
+             ($arr : (:Array 2048 $ca.Carrier)))
+        (:array_reduce $ca.Carrier 2048 $ca.empty $ca.merge $arr))))
+
+  ; ===========================================================================
+  ; 2. Tier 4 Reusable Irrevocable `:linear` Obligation
+  ; ===========================================================================
+  (:data :opaque :linear Obligation ()
+    (Mk ($ :U64)))
+
+  (:extend Obligation
+    (:introduce issue : (:-> ($ :U64) .) =
+      (:lam (($tag : :U64)) (:ctor .Mk $tag)))
+    (:introduce peek_tag : (:-> ($ (:& .)) :U64) =
+      (:lam ((&ob : (:& .))) (:match &ob . :U64 (:arm Mk ($t) $t))))
+    (:introduce discharge : (:-> (! .) :U64) =
+      (:lam ((!ob : .)) (:match !ob . :U64 (:arm Mk ($t) $t)))))
+
+  ; ===========================================================================
+  ; 3. Tier 2a Concrete `ParSpeculable` Cell: `BufState` + `BufDelta`
+  ; ===========================================================================
+  (:struct :opaque :unique BufState
+    (bytes : :Bytes)
+    (len   : :U64))
+
+  (:struct FrozenBufDelta
+    (added : :U64)
+    (patch : :Bytes))
+
+  (:extend FrozenBufDelta
+    (:introduce empty : . = (:new . (added 0) (patch #x""))))
+
+  (:struct :opaque :unique BufDelta
+    (added : :U64)
+    (patch : :Bytes))
+
+  (:extend BufDelta
+    (:introduce empty : . = (:new . (added 0) (patch #x"")))
+    (:introduce mk_empty : (:-> :Unit .) = (:lam (($u : :Unit)) (:new . (added 0) (patch #x""))))
+    (:introduce push_u8 : (:-> (! .) ($ :U8) .) =
+      (:lam ((!d : .) ($b : :U8))
+        (:match !d . .
+          (:arm Mk ($added $patch)
+            (:new .
+              (added (:u64.add.wrap $added 1))
+              (patch (:bytes.push-le.u8 $patch $b)))))))
+    (:introduce freeze : (:-> (! .) ^FrozenBufDelta) =
+      (:lam ((!d : .))
+        (:match !d . ^FrozenBufDelta
+          (:arm Mk ($added $patch)
+            (:new ^FrozenBufDelta (added $added) (patch $patch))))))
+    (:introduce drop : (:-> (! .) :Unit) =
+      (:lam ((!d : .))
+        (:match !d . :Unit (:arm Mk ($a $p) ())))))
+
+  (:extend BufState
+    (:introduce empty : . = (:new . (bytes #x"") (len 0)))
+    (:introduce count : (:-> ($ (:& .)) :U64) =
+      (:lam ((&b : (:& .))) (:proj &b len)))
+    (:introduce byte_at : (:-> ($ (:& .)) ($ :U64) :U64) =
+      (:lam ((&b : (:& .)) ($idx : :U64))
+        (:let-pair ($ok $v) (:bytes.get (:proj &b bytes) $idx)
+          (:if $ok (:u8.cast.u64 $v) 0))))
+    (:introduce push_u8 : (:-> (! .) ($ :U8) .) =
+      (:lam ((!b : .) ($v : :U8))
+        (:match !b . .
+          (:arm Mk ($bytes $len)
+            (:new .
+              (bytes (:bytes.push-le.u8 $bytes $v))
+              (len (:u64.add.wrap $len 1)))))))
+    (:introduce apply_delta : (:-> (! .) ($ ^FrozenBufDelta) .) =
+      (:lam ((!b : .) ($d : ^FrozenBufDelta))
+        (:match !b . .
+          (:arm Mk ($bytes $len)
+            (:new .
+              (bytes (:bytes.concat $bytes (:proj $d patch)))
+              (len (:u64.add.wrap $len (:proj $d added))))))))
+    (:introduce freeze_bytes : (:-> (! .) :Bytes) =
+      (:lam ((!b : .)) (:match !b . :Bytes (:arm Mk ($bytes $len) $bytes))))
+    (:introduce freeze_len : (:-> (! .) :U64) =
+      (:lam ((!b : .)) (:match !b . :U64 (:arm Mk ($bytes $len) $len)))))
+
+  (:extend BufParSpec
+    (:add-parent ^effects.ParSpeculable)
+    (:override State        = ^BufState)
+    (:override Delta        = ^BufDelta)
+    (:override FrozenDelta  = ^FrozenBufDelta)
+    (:override delta_empty  = ^BufDelta.mk_empty)
+    (:override delta_freeze = ^BufDelta.freeze)
+    (:override delta_drop   = ^BufDelta.drop)
+    (:override delta_apply  = ^BufState.apply_delta)
+    (:override frozen_empty = ^FrozenBufDelta.empty))
+
+  ; ===========================================================================
+  ; 4. Tier 2b Concrete `SeqReversible` Cell: `TrailState` (Seq-Only Undo Trail!)
+  ; ===========================================================================
+  (:struct :opaque :unique TrailState
+    (cur  : :U64)
+    (log0 : :U64)
+    (log1 : :U64)
+    (tlen : :U64))
+
+  (:extend TrailState
+    (:introduce mk : (:-> ($ :U64) .) =
+      (:lam (($init : :U64))
+        (:new . (cur $init) (log0 0) (log1 0) (tlen 0))))
+    (:introduce read : (:-> ($ (:& .)) :U64) =
+      (:lam ((&t : (:& .))) (:proj &t cur)))
+    (:introduce checkpoint : (:-> ($ (:& .)) :U64) =
+      (:lam ((&t : (:& .))) (:proj &t tlen)))
+    (:introduce write_with_undo : (:-> (! .) ($ :U64) .) =
+      (:lam ((!t : .) ($new_v : :U64))
+        (:match !t . .
+          (:arm Mk ($cur $log0 $log1 $tlen)
+            (:if (:u64.eq $tlen 0)
+              (:new . (cur $new_v) (log0 $cur) (log1 $log1) (tlen 1))
+              (:new . (cur $new_v) (log0 $log0) (log1 $cur) (tlen 2)))))))
+    (:introduce restore : (:-> (! .) ($ :U64) .) =
+      (:lam ((!t : .) ($mark : :U64))
+        (:match !t . .
+          (:arm Mk ($cur $log0 $log1 $tlen)
+            (:if (:u64.le $tlen $mark)
+              (:new . (cur $cur) (log0 $log0) (log1 $log1) (tlen $tlen))
+              (:if (:u64.eq $mark 0)
+                (:new . (cur $log0) (log0 $log0) (log1 $log1) (tlen 0))
+                (:new . (cur $log1) (log0 $log0) (log1 $log1) (tlen 1))))))))
+    (:introduce freeze : (:-> (! .) :U64) =
+      (:lam ((!t : .)) (:match !t . :U64 (:arm Mk ($cur $l0 $l1 $tl) $cur)))))
+
+  (:extend TrailSeqRev
+    (:add-parent ^effects.SeqReversible)
+    (:override State      = ^TrailState)
+    (:override Mark       = :U64)
+    (:override checkpoint = ^TrailState.checkpoint)
+    (:override restore    = ^TrailState.restore))
+
+  ; ===========================================================================
+  ; 5. Tier 3 Concrete `Prop`-Quotiented `ConfluentAccum` CRDT (`StatsBagQ`)
+  ; ===========================================================================
+  (:struct StatsRep (a : :U64) (b : :U64))
+
+  (:introduce StatsEqv : (:pi ((~x : StatsRep) (~y : StatsRep)) :Prop) =
+    (:lam ((~x : StatsRep) (~y : StatsRep))
+      (:Eq :U64
+        (:u64.add.wrap (:proj ~x a) (:proj ~x b))
+        (:u64.add.wrap (:proj ~y a) (:proj ~y b)))))
+
+  (:introduce StatsBagQ : (:Type 0) = (:Quot StatsRep StatsEqv))
+
+  (:introduce stats_mk : (:pi (($a : :U64) ($b : :U64)) StatsBagQ) =
+    (:lam (($a : :U64) ($b : :U64))
+      (:quot.mk StatsRep StatsEqv (:record (a $a) (b $b)))))
+
+  (:introduce stats_empty : StatsBagQ =
+    (:quot.mk StatsRep StatsEqv (:record (a 0) (b 0))))
+
+  (:introduce stats_total : (:pi (($q : StatsBagQ)) :U64) =
+    (:lam (($q : StatsBagQ))
+      (:quot.lift StatsRep StatsEqv :U64
+        (:lam (($p : StatsRep)) (:u64.add.wrap (:proj $p a) (:proj $p b)))
+        (:lam ((~x : StatsRep) (~y : StatsRep) (~h : (StatsEqv ~x ~y))) ~h)
+        $q)))
+
+  (:introduce stats_add_raw : (:pi (($x : StatsRep) ($y : StatsRep)) StatsRep) =
+    (:lam (($x : StatsRep) ($y : StatsRep))
+      (:record
+        (a (:u64.add.wrap (:proj $x a) (:proj $y a)))
+        (b (:u64.add.wrap (:proj $x b) (:proj $y b))))))
+
+  (:introduce stats_hom :
+    (:pi ((~a1 : :U64) (~b1 : :U64) (~a2 : :U64) (~b2 : :U64))
+      (:Eq :U64
+        (:u64.add.wrap (:u64.add.wrap ~a1 ~a2) (:u64.add.wrap ~b1 ~b2))
+        (:u64.add.wrap (:u64.add.wrap ~a1 ~b1) (:u64.add.wrap ~a2 ~b2)))) =
+    (:lam ((~a1 : :U64) (~b1 : :U64) (~a2 : :U64) (~b2 : :U64)) :_))
+
+  (:introduce stats_comm_eq :
+    (:pi ((~a1 : :U64) (~b1 : :U64) (~a2 : :U64) (~b2 : :U64))
+      (:Eq :U64
+        (:u64.add.wrap (:u64.add.wrap ~a1 ~a2) (:u64.add.wrap ~b1 ~b2))
+        (:u64.add.wrap (:u64.add.wrap ~a2 ~a1) (:u64.add.wrap ~b2 ~b1)))) =
+    (:lam ((~a1 : :U64) (~b1 : :U64) (~a2 : :U64) (~b2 : :U64)) :_))
+
+  (:introduce stats_assoc_eq :
+    (:pi ((~a1 : :U64) (~b1 : :U64) (~a2 : :U64) (~b2 : :U64) (~a3 : :U64) (~b3 : :U64))
+      (:Eq :U64
+        (:u64.add.wrap (:u64.add.wrap (:u64.add.wrap ~a1 ~a2) ~a3)
+                       (:u64.add.wrap (:u64.add.wrap ~b1 ~b2) ~b3))
+        (:u64.add.wrap (:u64.add.wrap ~a1 (:u64.add.wrap ~a2 ~a3))
+                       (:u64.add.wrap ~b1 (:u64.add.wrap ~b2 ~b3))))) =
+    (:lam ((~a1 : :U64) (~b1 : :U64) (~a2 : :U64) (~b2 : :U64) (~a3 : :U64) (~b3 : :U64)) :_))
+
+  (:introduce stats_zero_l_eq :
+    (:pi ((~a : :U64) (~b : :U64))
+      (:Eq :U64 (:u64.add.wrap (:u64.add.wrap 0 ~a) (:u64.add.wrap 0 ~b)) (:u64.add.wrap ~a ~b))) =
+    (:lam ((~a : :U64) (~b : :U64)) :_))
+
+  (:introduce stats_zero_r_eq :
+    (:pi ((~a : :U64) (~b : :U64))
+      (:Eq :U64 (:u64.add.wrap (:u64.add.wrap ~a 0) (:u64.add.wrap ~b 0)) (:u64.add.wrap ~a ~b))) =
+    (:lam ((~a : :U64) (~b : :U64)) :_))
+
+  (:introduce stats_left_respect :
+    (:pi ((~x : StatsRep) (~y1 : StatsRep) (~y2 : StatsRep) (~hy : (StatsEqv ~y1 ~y2)))
+      (StatsEqv ((:unfold stats_add_raw) ~x ~y1) ((:unfold stats_add_raw) ~x ~y2))) =
+    (:lam ((~x : StatsRep) (~y1 : StatsRep) (~y2 : StatsRep) (~hy : (StatsEqv ~y1 ~y2)))
+      (eq_trans :U64
+        (:u64.add.wrap (:proj ((:unfold stats_add_raw) ~x ~y1) a)
+                       (:proj ((:unfold stats_add_raw) ~x ~y1) b))
+        (:u64.add.wrap (:u64.add.wrap (:proj ~x a) (:proj ~x b))
+                       (:u64.add.wrap (:proj ~y2 a) (:proj ~y2 b)))
+        (:u64.add.wrap (:proj ((:unfold stats_add_raw) ~x ~y2) a)
+                       (:proj ((:unfold stats_add_raw) ~x ~y2) b))
+        (:eq-subst-prop :U64
+          (:lam ((~v : :U64))
+            (:Eq :U64
+              (:u64.add.wrap (:proj ((:unfold stats_add_raw) ~x ~y1) a)
+                             (:proj ((:unfold stats_add_raw) ~x ~y1) b))
+              (:u64.add.wrap (:u64.add.wrap (:proj ~x a) (:proj ~x b)) ~v)))
+          (:u64.add.wrap (:proj ~y1 a) (:proj ~y1 b))
+          (:u64.add.wrap (:proj ~y2 a) (:proj ~y2 b))
+          ~hy
+          (stats_hom (:proj ~x a) (:proj ~x b) (:proj ~y1 a) (:proj ~y1 b)))
+        (eq_symm :U64
+          (:u64.add.wrap (:proj ((:unfold stats_add_raw) ~x ~y2) a)
+                         (:proj ((:unfold stats_add_raw) ~x ~y2) b))
+          (:u64.add.wrap (:u64.add.wrap (:proj ~x a) (:proj ~x b))
+                         (:u64.add.wrap (:proj ~y2 a) (:proj ~y2 b)))
+          (stats_hom (:proj ~x a) (:proj ~x b) (:proj ~y2 a) (:proj ~y2 b))))))
+
+  (:introduce stats_right_respect :
+    (:pi ((~x1 : StatsRep) (~x2 : StatsRep) (~y : StatsRep) (~hx : (StatsEqv ~x1 ~x2)))
+      (StatsEqv ((:unfold stats_add_raw) ~x1 ~y) ((:unfold stats_add_raw) ~x2 ~y))) =
+    (:lam ((~x1 : StatsRep) (~x2 : StatsRep) (~y : StatsRep) (~hx : (StatsEqv ~x1 ~x2)))
+      (eq_trans :U64
+        (:u64.add.wrap (:proj ((:unfold stats_add_raw) ~x1 ~y) a)
+                       (:proj ((:unfold stats_add_raw) ~x1 ~y) b))
+        (:u64.add.wrap (:u64.add.wrap (:proj ~x2 a) (:proj ~x2 b))
+                       (:u64.add.wrap (:proj ~y a) (:proj ~y b)))
+        (:u64.add.wrap (:proj ((:unfold stats_add_raw) ~x2 ~y) a)
+                       (:proj ((:unfold stats_add_raw) ~x2 ~y) b))
+        (:eq-subst-prop :U64
+          (:lam ((~v : :U64))
+            (:Eq :U64
+              (:u64.add.wrap (:proj ((:unfold stats_add_raw) ~x1 ~y) a)
+                             (:proj ((:unfold stats_add_raw) ~x1 ~y) b))
+              (:u64.add.wrap ~v (:u64.add.wrap (:proj ~y a) (:proj ~y b)))))
+          (:u64.add.wrap (:proj ~x1 a) (:proj ~x1 b))
+          (:u64.add.wrap (:proj ~x2 a) (:proj ~x2 b))
+          ~hx
+          (stats_hom (:proj ~x1 a) (:proj ~x1 b) (:proj ~y a) (:proj ~y b)))
+        (eq_symm :U64
+          (:u64.add.wrap (:proj ((:unfold stats_add_raw) ~x2 ~y) a)
+                         (:proj ((:unfold stats_add_raw) ~x2 ~y) b))
+          (:u64.add.wrap (:u64.add.wrap (:proj ~x2 a) (:proj ~x2 b))
+                         (:u64.add.wrap (:proj ~y a) (:proj ~y b)))
+          (stats_hom (:proj ~x2 a) (:proj ~x2 b) (:proj ~y a) (:proj ~y b))))))
+
+  (:introduce stats_merge_left : (:pi (($x : StatsRep) ($q2 : StatsBagQ)) StatsBagQ) =
+    (:lam (($x : StatsRep) ($q2 : StatsBagQ))
+      (:quot.lift StatsRep StatsEqv StatsBagQ
+        (:lam (($y : StatsRep)) (:quot.mk StatsRep StatsEqv ((:unfold stats_add_raw) $x $y)))
+        (:lam ((~y1 : StatsRep) (~y2 : StatsRep) (~hy : (StatsEqv ~y1 ~y2)))
+          (:quot.sound StatsRep StatsEqv
+            ((:unfold stats_add_raw) $x ~y1) ((:unfold stats_add_raw) $x ~y2)
+            (stats_left_respect $x ~y1 ~y2 ~hy)))
+        $q2)))
+
+  (:introduce stats_merge : (:pi (($q1 : StatsBagQ) ($q2 : StatsBagQ)) StatsBagQ) =
+    (:lam (($q1 : StatsBagQ) ($q2 : StatsBagQ))
+      ((:quot.lift StatsRep StatsEqv (:pi (($r : StatsBagQ)) StatsBagQ)
+         (:lam (($x : StatsRep)) (:lam (($r : StatsBagQ)) ((:unfold stats_merge_left) $x $r)))
+         (:lam ((~x1 : StatsRep) (~x2 : StatsRep) (~hx : (StatsEqv ~x1 ~x2)))
+           (:funext StatsBagQ (:lam ((~r : StatsBagQ)) StatsBagQ)
+             (:lam (($r : StatsBagQ)) ((:unfold stats_merge_left) ~x1 $r))
+             (:lam (($r : StatsBagQ)) ((:unfold stats_merge_left) ~x2 $r))
+             (:lam ((~r : StatsBagQ))
+               (:quot.ind StatsRep StatsEqv
+                 (:lam ((~rq : StatsBagQ))
+                   (:Eq StatsBagQ ((:unfold stats_merge_left) ~x1 ~rq) ((:unfold stats_merge_left) ~x2 ~rq)))
+                 (:lam ((~y : StatsRep))
+                   (:quot.sound StatsRep StatsEqv
+                     ((:unfold stats_add_raw) ~x1 ~y) ((:unfold stats_add_raw) ~x2 ~y)
+                     (stats_right_respect ~x1 ~x2 ~y ~hx)))
+                 ~r))))
+         $q1)
+       $q2)))
+
+  (:introduce thm_stats_id_left :
+    (:pi ((~a : StatsBagQ))
+      (:Eq StatsBagQ ((:unfold stats_merge) (:unfold stats_empty) ~a) ~a)) =
+    (:lam ((~a : StatsBagQ))
+      (:quot.ind StatsRep StatsEqv
+        (:lam ((~aq : StatsBagQ))
+          (:Eq StatsBagQ ((:unfold stats_merge) (:unfold stats_empty) ~aq) ~aq))
+        (:lam ((~x : StatsRep))
+          (:quot.sound StatsRep StatsEqv
+            ((:unfold stats_add_raw) (:record (a 0) (b 0)) ~x)
+            ~x
+            (stats_zero_l_eq (:proj ~x a) (:proj ~x b))))
+        ~a)))
+
+  (:introduce thm_stats_id_right :
+    (:pi ((~a : StatsBagQ))
+      (:Eq StatsBagQ ((:unfold stats_merge) ~a (:unfold stats_empty)) ~a)) =
+    (:lam ((~a : StatsBagQ))
+      (:quot.ind StatsRep StatsEqv
+        (:lam ((~aq : StatsBagQ))
+          (:Eq StatsBagQ ((:unfold stats_merge) ~aq (:unfold stats_empty)) ~aq))
+        (:lam ((~x : StatsRep))
+          (:quot.sound StatsRep StatsEqv
+            ((:unfold stats_add_raw) ~x (:record (a 0) (b 0)))
+            ~x
+            (stats_zero_r_eq (:proj ~x a) (:proj ~x b))))
+        ~a)))
+
+  (:introduce thm_stats_assoc :
+    (:pi ((~a : StatsBagQ) (~b : StatsBagQ) (~c : StatsBagQ))
+      (:Eq StatsBagQ
+        ((:unfold stats_merge) ((:unfold stats_merge) ~a ~b) ~c)
+        ((:unfold stats_merge) ~a ((:unfold stats_merge) ~b ~c)))) =
+    (:lam ((~a : StatsBagQ) (~b : StatsBagQ) (~c : StatsBagQ))
+      (:quot.ind StatsRep StatsEqv
+        (:lam ((~aq : StatsBagQ))
+          (:Eq StatsBagQ
+            ((:unfold stats_merge) ((:unfold stats_merge) ~aq ~b) ~c)
+            ((:unfold stats_merge) ~aq ((:unfold stats_merge) ~b ~c))))
+        (:lam ((~x : StatsRep))
+          (:quot.ind StatsRep StatsEqv
+            (:lam ((~bq : StatsBagQ))
+              (:Eq StatsBagQ
+                ((:unfold stats_merge) ((:unfold stats_merge) (:quot.mk StatsRep StatsEqv ~x) ~bq) ~c)
+                ((:unfold stats_merge) (:quot.mk StatsRep StatsEqv ~x) ((:unfold stats_merge) ~bq ~c))))
+            (:lam ((~y : StatsRep))
+              (:quot.ind StatsRep StatsEqv
+                (:lam ((~cq : StatsBagQ))
+                  (:Eq StatsBagQ
+                    ((:unfold stats_merge)
+                      ((:unfold stats_merge) (:quot.mk StatsRep StatsEqv ~x) (:quot.mk StatsRep StatsEqv ~y))
+                      ~cq)
+                    ((:unfold stats_merge)
+                      (:quot.mk StatsRep StatsEqv ~x)
+                      ((:unfold stats_merge) (:quot.mk StatsRep StatsEqv ~y) ~cq))))
+                (:lam ((~z : StatsRep))
+                  (:quot.sound StatsRep StatsEqv
+                    ((:unfold stats_add_raw) ((:unfold stats_add_raw) ~x ~y) ~z)
+                    ((:unfold stats_add_raw) ~x ((:unfold stats_add_raw) ~y ~z))
+                    (stats_assoc_eq (:proj ~x a) (:proj ~x b)
+                                    (:proj ~y a) (:proj ~y b)
+                                    (:proj ~z a) (:proj ~z b))))
+                ~c))
+            ~b))
+        ~a)))
+
+  (:introduce thm_stats_comm :
+    (:pi ((~a : StatsBagQ) (~b : StatsBagQ))
+      (:Eq StatsBagQ ((:unfold stats_merge) ~a ~b) ((:unfold stats_merge) ~b ~a))) =
+    (:lam ((~a : StatsBagQ) (~b : StatsBagQ))
+      (:quot.ind StatsRep StatsEqv
+        (:lam ((~aq : StatsBagQ))
+          (:Eq StatsBagQ ((:unfold stats_merge) ~aq ~b) ((:unfold stats_merge) ~b ~aq)))
+        (:lam ((~x : StatsRep))
+          (:quot.ind StatsRep StatsEqv
+            (:lam ((~bq : StatsBagQ))
+              (:Eq StatsBagQ
+                ((:unfold stats_merge) (:quot.mk StatsRep StatsEqv ~x) ~bq)
+                ((:unfold stats_merge) ~bq (:quot.mk StatsRep StatsEqv ~x))))
+            (:lam ((~y : StatsRep))
+              (:quot.sound StatsRep StatsEqv
+                ((:unfold stats_add_raw) ~x ~y)
+                ((:unfold stats_add_raw) ~y ~x)
+                (stats_comm_eq (:proj ~x a) (:proj ~x b) (:proj ~y a) (:proj ~y b))))
+            ~b))
+        ~a)))
+
+  (:extend StatsBagConfluent
+    (:add-parent ^effects.ConfluentAccum)
+    (:override Carrier = ^StatsBagQ)
+    (:override empty   = ^stats_empty)
+    (:override merge   = ^stats_merge)
+    (:override law_id_left =
+      (:lam ((~a : ^StatsBagQ))
+        (:let (~u : ^StatsBagQ) ((:unfold merge) (:unfold empty) ~a)
+          (^thm_stats_id_left ~a))))
+    (:override law_id_right =
+      (:lam ((~a : ^StatsBagQ))
+        (:let (~u : ^StatsBagQ) ((:unfold merge) ~a (:unfold empty))
+          (^thm_stats_id_right ~a))))
+    (:override law_assoc =
+      (:lam ((~a : ^StatsBagQ) (~b : ^StatsBagQ) (~c : ^StatsBagQ))
+        (:let (~u : ^StatsBagQ) ((:unfold merge) ~a ~b)
+          (^thm_stats_assoc ~a ~b ~c))))
+    (:override law_comm =
+      (:lam ((~a : ^StatsBagQ) (~b : ^StatsBagQ))
+        (:let (~u : ^StatsBagQ) ((:unfold merge) ~a ~b)
+          (^thm_stats_comm ~a ~b)))))
+
+  (:introduce META.doc.summary : :Str =
+    "Core 4-tier algebraic effect handler traits (ReadOnly, ParSpeculable, SeqReversible, ConfluentAccum) and reusable state cells"))

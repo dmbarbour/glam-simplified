@@ -3582,9 +3582,19 @@ mod tests {
             vec![crate::ParentEdge::static_parent(logic_h.clone())],
             &mut store,
         );
+        let effects_h = load("effects.glam", vec![], &mut store);
         let mut targets = vec![
             ("logic.glam", logic_h.clone()),
             ("elf64.glam", elf_h.clone()),
+            ("effects.glam", effects_h.clone()),
+            (
+                "effects_state_stress.glam",
+                load(
+                    "effects_state_stress.glam",
+                    vec![crate::ParentEdge::static_parent(effects_h)],
+                    &mut store,
+                ),
+            ),
             ("arith.glam", load("arith.glam", vec![], &mut store)),
             ("wf.glam", load("wf.glam", vec![], &mut store)),
             (

@@ -1035,9 +1035,27 @@ pub(crate) fn synthesize_object_implicits(
                             out.insert(path.clone());
                         }
                     }
-                    ObjTerm::NewStruct { schema, .. } | ObjTerm::WithStruct { schema, .. } => {
+                    ObjTerm::NewStruct { schema, .. }
+                    | ObjTerm::WithStruct { schema, .. }
+                    | ObjTerm::FocusField { schema, .. } => {
                         if let crate::ast::SchemaRef::Final { depth: 0, path } = schema {
                             out.insert(path.clone());
+                        }
+                    }
+                    ObjTerm::ZoomStruct { outer, sub, .. } => {
+                        for s in [outer, sub] {
+                            if let crate::ast::SchemaRef::Final { depth: 0, path } = s {
+                                out.insert(path.clone());
+                            }
+                        }
+                    }
+                    ObjTerm::SplitState {
+                        outer, left, right, ..
+                    } => {
+                        for s in [outer, left, right] {
+                            if let crate::ast::SchemaRef::Final { depth: 0, path } = s {
+                                out.insert(path.clone());
+                            }
                         }
                     }
                     _ => {}
@@ -3533,7 +3551,28 @@ pub(crate) fn builtin_synth_env() -> Env {
             ),
         ),
     );
-    let _ = any_val0;
+    // `:par_pair_lin : (0 A : Val(0, LINEAR_UNIQUE)) -> (0 B : Val(0, LINEAR_UNIQUE)) -> (! A) -> (! B) -> (:sigma (! A) B)`
+    env.insert_opaque(
+        BuiltinId::ParPairLin,
+        Term::pi(
+            Usage::Zero,
+            any_val0.clone(),
+            Term::pi(
+                Usage::Zero,
+                any_val0,
+                Term::arrow(
+                    Usage::One,
+                    Term::Var(1),
+                    Term::arrow_mode(
+                        Usage::One,
+                        ResourceMode::LINEAR_UNIQUE,
+                        Term::Var(0),
+                        Term::sigma(Usage::One, Term::Var(1), Term::Var(1)),
+                    ),
+                ),
+            ),
+        ),
+    );
     env
 }
 

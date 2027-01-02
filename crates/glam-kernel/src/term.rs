@@ -41,6 +41,7 @@ pub enum BuiltinId {
     ForRangeLin,
     IterateUntil,
     ParPair,
+    ParPairLin,
     EqSubst,
     EqSubstProp,
     Quot,
@@ -129,6 +130,7 @@ define_fixed_builtins! {
         DirInsertDir = 6, DirInsertLazyBlob = 7, DirTabulateLazy = 8, ArrayTabulate = 9,
         ArrayMap = 10, ArrayGet = 11, ArraySet = 12, ArrayReduce = 13, ArrayScan = 14,
         ArrayU32ToBytesLe = 15, ForRange = 16, ForRangeLin = 17, IterateUntil = 18, ParPair = 19,
+        ParPairLin = 29,
     }
     proof {
         EqSubst = 20,

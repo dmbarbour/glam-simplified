@@ -1,0 +1,232 @@
+; Phase E3 Stressor 13 (`stdlib/effects_state_stress.glam`):
+; Composable Aggregate Linear Stack State + Sub-Row Lenses (`:focus`, `:zoom`, `:zoom-pair`,
+; `:split-state ... :borrow`) + `:state` Threading Sugar + 4-Tier Backtracking x Parallelism
+; Matrix + Extensible OOP Effect API Mixins!
+;
+; Inherits `stdlib/effects.glam`.
+(:tx (:author "glam-stdlib")
+     (:message "Author Stressor 13 aggregate linear stack state lenses, 4-tier handlers, and OOP effect mixins")
+
+  ; ===========================================================================
+  ; 1. 4-Tier Aggregate Stack State Row & Sub-Row Projections
+  ; ===========================================================================
+  ; Combines ALL 4 algebraic tiers in ONE unboxed `:linear` stack record:
+  ;   - `ro_cfg`    : Tier 1  (`:unique` cell borrowed read-only via `&ro` across parallel workers!)
+  ;   - `left_buf`  : Tier 2a (`:unique` `ParSpeculable` buffer owned exclusively by worker L)
+  ;   - `right_buf` : Tier 2a (`:unique` `ParSpeculable` buffer owned exclusively by worker R)
+  ;   - `stats`     : Tier 3  (`Prop`-quotiented `ConfluentAccum` CRDT!)
+  ;   - `ob`        : Tier 4  (irrevocable `:linear` `Obligation` framed untouched!)
+  ;   - `fuel`      : plain stack scalar (`:U64`)
+  (:struct :linear PipelineState
+    (fuel      : :U64)
+    (left_buf  : ^BufState)
+    (ob        : ^Obligation)
+    (right_buf : ^BufState)
+    (ro_cfg    : ^BufState)
+    (stats     : ^StatsBagQ))
+
+  (:struct :unique LeftFuelRow
+    (fuel     : :U64)
+    (left_buf : ^BufState))
+
+  (:struct :unique LeftWorkerRow  (left_buf  : ^BufState))
+  (:struct :unique RightWorkerRow (right_buf : ^BufState))
+
+  (:struct PipelineSummary
+    (fuel_out  : :U64)
+    (left_len  : :U64)
+    (ob_tag    : :U64)
+    (right_len : :U64)
+    (ro_len    : :U64)
+    (stats_sum : :U64))
+
+  (:introduce mk_init_state : (:-> ($ :U64) PipelineState) =
+    (:lam (($fuel0 : :U64))
+      (:let* (((!ro0 : BufState) (BufState.push_u8 (BufState.push_u8 BufState.empty 3u8) 7u8)))
+        (:new PipelineState
+          (fuel $fuel0)
+          (left_buf BufState.empty)
+          (ob (Obligation.issue 42))
+          (right_buf BufState.empty)
+          (ro_cfg !ro0)
+          (stats stats_empty)))))
+
+  (:introduce finish_state : (:-> (! PipelineState) PipelineSummary) =
+    (:lam ((!st : PipelineState))
+      (:match !st PipelineState PipelineSummary
+        (:arm Mk ($fuel !lb !ob !rb !ro $stats)
+          (:new PipelineSummary
+            (fuel_out $fuel)
+            (left_len (BufState.freeze_len !lb))
+            (ob_tag (Obligation.discharge !ob))
+            (right_len (BufState.freeze_len !rb))
+            (ro_len (BufState.freeze_len !ro))
+            (stats_sum (stats_total $stats)))))))
+
+  ; Callees that ONLY know their narrow sub-rows (ZERO knowledge of `ob`, `right_buf`, `ro_cfg`, `stats`!)
+  (:introduce emit_header_sub : (:-> (! LeftFuelRow) LeftFuelRow) =
+    (:lam ((!sub : LeftFuelRow))
+      (:match !sub LeftFuelRow LeftFuelRow
+        (:arm Mk ($fuel !lb)
+          (:new LeftFuelRow
+            (fuel (:u64.sub.wrap $fuel 1))
+            (left_buf (BufState.push_u8 (BufState.push_u8 !lb 0x7fu8) 0x45u8)))))))
+
+  (:introduce emit_and_count_sub : (:-> (! LeftFuelRow) (:sigma (!s : LeftFuelRow) :U64)) =
+    (:lam ((!sub : LeftFuelRow))
+      (:match !sub LeftFuelRow (:sigma (!s : LeftFuelRow) :U64)
+        (:arm Mk ($fuel !lb)
+          (:let (!lb2 : BufState) (BufState.push_u8 !lb 0x4cu8)
+            (:let ($len_now : :U64) (BufState.count &!lb2)
+              (:pair (! (:new LeftFuelRow (fuel (:u64.sub.wrap $fuel 1)) (left_buf !lb2)))
+                     $len_now
+                     : (:sigma (!s : LeftFuelRow) :U64))))))))
+
+  ; Disjoint parallel workers sharing read-only `&ro : (:& BufState)`!
+  (:introduce par_worker_left : (:-> ($ (:& BufState)) (! LeftWorkerRow) LeftWorkerRow) =
+    (:lam ((&ro : (:& BufState)) (!l : LeftWorkerRow))
+      (:let ($b0 : :U64) (BufState.byte_at &ro 0)
+        (:focus LeftWorkerRow !l left_buf (!lb)
+          (BufState.push_u8 (BufState.push_u8 !lb (:u64.cast.u8 $b0)) 0x11u8)))))
+
+  (:introduce par_worker_right : (:-> ($ (:& BufState)) (! RightWorkerRow) RightWorkerRow) =
+    (:lam ((&ro : (:& BufState)) (!r : RightWorkerRow))
+      (:let ($b1 : :U64) (BufState.byte_at &ro 1)
+        (:focus RightWorkerRow !r right_buf (!rb)
+          (BufState.push_u8 (BufState.push_u8 (BufState.push_u8 !rb (:u64.cast.u8 $b1)) 0x22u8) 0x33u8)))))
+
+  ; ===========================================================================
+  ; 2. Extensible OOP Effect API + Mixin Instrumentation (No First-Class Monads!)
+  ; ===========================================================================
+  (:extend emit_api
+    (:introduce write_left : (:-> (! ^PipelineState) ($ :U8) ^PipelineState) =
+      (:lam ((!st : ^PipelineState) ($byte : :U8))
+        (:focus ^PipelineState !st left_buf (!lb)
+          (^BufState.push_u8 !lb $byte))))
+
+    (:introduce charge_fuel : (:-> (! ^PipelineState) ($ :U64) (:sigma (!s : ^PipelineState) :U64)) =
+      (:lam ((!st : ^PipelineState) ($cost : :U64))
+        (:borrow !st as &s ($rem : :U64)
+          (:u64.sub.wrap (:proj &s fuel) $cost)
+          (:let (!st2 : ^PipelineState) (:focus ^PipelineState !st fuel ($f) (:u64.sub.wrap $f $cost))
+            (:pair (! !st2) $rem : (:sigma (!s : ^PipelineState) :U64))))))
+
+    ; Unmodified subprogram using `:state` threading sugar, `:peek`, `:focus`, `:zoom`,
+    ; `:zoom-pair`, `:split :borrow` with `:par_pair_lin`, and late-bound `write_left`!
+    (:introduce run_pass : (:-> (! ^PipelineState) (:sigma (!s : ^PipelineState) :U64)) =
+      (:lam ((!st : ^PipelineState))
+        (:state (!st : ^PipelineState)
+          (:peek ($f_start : :U64) (&s) (:proj &s fuel))
+          (write_left 0xAAu8)
+          (write_left 0xBBu8)
+          (:zoom ^LeftFuelRow (!sub) (^emit_header_sub !sub))
+          (($l_len : :U64) <- (:zoom-pair ^LeftFuelRow (!sub) :U64 (^emit_and_count_sub !sub)))
+          (($f_rem : :U64) <- (charge_fuel 3))
+          (:split ^LeftWorkerRow ^RightWorkerRow ((!l) (!r)) :borrow ro_cfg &ro
+            (:par_pair_lin ^LeftWorkerRow ^RightWorkerRow
+              (^par_worker_left &ro !l)
+              (^par_worker_right &ro !r)))
+          (:pair (! !st)
+                 (:u64.add.wrap $f_start (:u64.add.wrap $l_len $f_rem))
+                 : (:sigma (!s : ^PipelineState) :U64))))))
+
+  ; Downstream OOP Effect Mixin: overrides `write_left` via `prior` (`_write_left`) to
+  ; transparently log every write's byte value & op count into confluent `stats : StatsBagQ`
+  ; WITHOUT modifying `run_pass`!
+  (:extend audited_emit_api
+    (:add-parent ^emit_api)
+    (:override write_left =
+      (:lam ((!st : ^PipelineState) ($byte : :U8))
+        (:let (!st1 : ^PipelineState) (_write_left !st $byte)
+          (:focus ^PipelineState !st1 stats ($s)
+            (^stats_merge $s (^stats_mk 1 (:u8.cast.u64 $byte))))))))
+
+  (:introduce demo_base_pipeline : (:Record (ret :U64) (sum PipelineSummary)) =
+    (:let-pair (!st $ret) (emit_api.run_pass (mk_init_state 100))
+      (:record (ret $ret) (sum (finish_state !st)))))
+
+  (:introduce demo_audited_pipeline : (:Record (ret :U64) (sum PipelineSummary)) =
+    (:let-pair (!st $ret) (audited_emit_api.run_pass (mk_init_state 100))
+      (:record (ret $ret) (sum (finish_state !st)))))
+
+  ; ===========================================================================
+  ; 3. 4-Tier Backtracking x Parallelism Matrix Demos
+  ; ===========================================================================
+  ; Tier 2a (Sequential): `(:speculate ...)` over `BufState` + `BufDelta` with arena rewind!
+  (:introduce demo_seq_speculate_buf : :Bytes =
+    (:let* (((!b : BufState) (BufState.push_u8 BufState.empty 0x10u8))
+            ((!b : BufState)
+              (:speculate !b as &rb with (!d : BufDelta) BufDelta.empty
+                ; Primary fails: builds junk + drops `!d` -> O(1) bump-arena rewind!
+                (:let* ((($n : :U64) (BufState.count &rb))
+                        (($j1 : (:prod :U64 :U64)) (:pair ($ $n) 999 : (:prod :U64 :U64)))
+                        (($j2 : (:prod (:prod :U64 :U64) :U64)) (:pair ($ $j1) 888 : (:prod (:prod :U64 :U64) :U64)))
+                        ((!d : BufDelta) (BufDelta.push_u8 !d 0xFFu8))
+                        (($u : :Unit) (BufDelta.drop !d)))
+                  (:pair ($ :false) FrozenBufDelta.empty : (:prod :Bool FrozenBufDelta)))
+                ; Fallback succeeds: reads `&rb`, emits `[0x20 + len, 0x30]`, freezes `!d`!
+                (:let* ((($n : :U64) (BufState.count &rb))
+                        ((!d : BufDelta) (BufDelta.push_u8 !d (:u64.cast.u8 (:u64.add.wrap 0x20 $n))))
+                        ((!d : BufDelta) (BufDelta.push_u8 !d 0x30u8)))
+                  (:pair ($ :true) (BufDelta.freeze !d) : (:prod :Bool FrozenBufDelta)))
+                ($ok $win)
+                (:if $ok (BufState.apply_delta !b $win) !b))))
+      (BufState.freeze_bytes !b)))
+
+  ; Tier 2a (Parallel): deterministic `effects.par_speculate_best` (`1T == 4T` bit-exact!)
+  ; Branch A proposes a 3-byte sequence (cost = 30); Branch B proposes a 2-byte sequence (cost = 12).
+  ; Both execute in parallel over `&BufState`; Branch B wins and commits ONCE!
+  (:introduce demo_par_speculate_best : :Bytes =
+    (:let* (((!b : BufState) (BufState.push_u8 BufState.empty 0x01u8))
+            ((!b : BufState)
+              (effects.par_speculate_best
+                (:bundle effects.ParSpeculable BufParSpec)
+                !b
+                (:lam ((&rb : (:& BufState)) (!d : BufDelta))
+                  (:let* ((($base : :U64) (BufState.count &rb))
+                          ((!d : BufDelta) (BufDelta.push_u8 !d 0xA1u8))
+                          ((!d : BufDelta) (BufDelta.push_u8 !d 0xA2u8))
+                          ((!d : BufDelta) (BufDelta.push_u8 !d (:u64.cast.u8 $base))))
+                    (:pair ($ 30) (BufDelta.freeze !d) : (:prod :U64 FrozenBufDelta))))
+                (:lam ((&rb : (:& BufState)) (!d : BufDelta))
+                  (:let* ((($base : :U64) (BufState.count &rb))
+                          ((!d : BufDelta) (BufDelta.push_u8 !d 0xB1u8))
+                          ((!d : BufDelta) (BufDelta.push_u8 !d (:u64.cast.u8 (:u64.add.wrap $base 0xB0)))))
+                    (:pair ($ 12) (BufDelta.freeze !d) : (:prod :U64 FrozenBufDelta)))))))
+      (BufState.freeze_bytes !b)))
+
+  ; Tier 2b (Sequential-Only): `effects.try_reversible` rolls back failed attempt, commits second!
+  (:introduce demo_seq_reversible : (:prod :U64 :U64) =
+    (:let* (((!t1 : TrailState) (TrailState.mk 77))
+            ((!t1 : TrailState)
+              (effects.try_reversible
+                (:bundle effects.SeqReversible TrailSeqRev)
+                !t1
+                (:lam ((!t : TrailState))
+                  (:let (!t2 : TrailState) (TrailState.write_with_undo !t 999)
+                    (:pair (! !t2) :false : (:sigma (!s : TrailState) :Bool))))))
+            (($v_rolled_back : :U64) (TrailState.freeze !t1))
+            ((!t2 : TrailState) (TrailState.mk 77))
+            ((!t2 : TrailState)
+              (effects.try_reversible
+                (:bundle effects.SeqReversible TrailSeqRev)
+                !t2
+                (:lam ((!t : TrailState))
+                  (:let (!t3 : TrailState) (TrailState.write_with_undo !t 88)
+                    (:pair (! !t3) :true : (:sigma (!s : TrailState) :Bool))))))
+            (($v_committed : :U64) (TrailState.freeze !t2)))
+      (:pair ($ $v_rolled_back) $v_committed : (:prod :U64 :U64))))
+
+  ; Tier 3 (Parallel Confluent CRDT): 2,048-element `effects.par_accum_2048` (`1T == 4T`!)
+  (:introduce demo_par_confluent_2048 : :U64 =
+    (:let ($arr : (:Array 2048 StatsBagQ))
+      (:array_tabulate StatsBagQ 2048
+        (:lam (($i : :U64))
+          (stats_mk $i (:u64.add.wrap (:u64.mul.wrap $i 2) 1))))
+      (stats_total
+        (effects.par_accum_2048
+          (:bundle effects.ConfluentAccum StatsBagConfluent)
+          $arr))))
+
+  (:override META.doc.summary =
+    "Stressor 13: Aggregate linear stack state lenses, :state sugar, 4-tier backtracking/parallelism, and OOP effect mixins"))
