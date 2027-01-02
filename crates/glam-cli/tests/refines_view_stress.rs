@@ -163,6 +163,26 @@ fn stress_test_7_refines_aos_soa_and_packed_views() {
     //   checksum = rd(10)*1_000_000 + rs1(11)*10_000 + (2712 + 10_000) = 10_122_712!
     assert_eq!(aos_1.as_u64(), Some(10_122_712));
 
+    // 3b. End-to-end Phase F1 FlatSlab verification: `sample_spec : (:Array 64 InsnRec)`
+    //     where `InsnRec` is `(op: U8, rd: U8, rs1: U8, imm: I32)` MUST pack into a
+    //     64 * 7 = 448 B contiguous FlatSlab with tag_bytes = 0 and 0 symbolic nodes!
+    let spec_arr = ev_1t
+        .eval_slot(&SlotPath::single("sample_spec"))
+        .expect("eval sample_spec");
+    assert_eq!(
+        glam_eval::arena::symbolic_node_count(&spec_arr),
+        0,
+        "AoS InsnRec array must pack into FlatSlab with 0 symbolic heap nodes"
+    );
+    match spec_arr.into_array().as_deref() {
+        Some(glam_eval::ArrayBuf::Flat(slab)) => {
+            assert_eq!(slab.len, 64);
+            assert_eq!(slab.codec.stride(), 7);
+            assert_eq!(slab.data.len(), 64 * 7);
+        }
+        other => panic!("expected FlatSlab for Array 64 InsnRec, got {other:?}"),
+    }
+
     // 4. Kill ALL 6/6 scoped QTT + LRAT law mutants!
     let mrep = run_glam(
         &home,

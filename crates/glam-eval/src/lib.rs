@@ -17,7 +17,7 @@ pub use artifact::{Artifact, BlobRope, Dir, LazyArtifact, validate_dir_entry_nam
 pub use asm::{FragmentBuf, FragmentItem, LabelId, LayoutError, LinkedBinary, layout_and_relax};
 pub use builder::{LinearBuilder, par_emit, reduce_balanced};
 pub use eval::{EvalConfig, EvalError, ObjectEvaluator, eval_prim_value, std_eval_env};
-pub use value::{ArrayBuf, LazyHandle, Value};
+pub use value::{ArrayBuf, BytesCodec, FlatCodec, FlatLayout, FlatSlab, LazyHandle, Value};
 
 #[cfg(test)]
 mod tests {
@@ -932,7 +932,7 @@ mod tests {
         use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
 
         // AUD-067: Representation-independent ArrayBuf equality & content_hash, plus LazyHandle.slot hash!
-        let a_u8 = Value::Array(ArrayBuf::U8(vec![7, 8]).into());
+        let a_u8 = Value::Array(ArrayBuf::from_u8(vec![7, 8]).into());
         let a_gen = Value::Array(
             ArrayBuf::generic(vec![Value::Int(IntKind::U8, 7), Value::Int(IntKind::U8, 8)]).into(),
         );
@@ -1363,7 +1363,7 @@ mod tests {
                 .expect("R2-S3-01: TryAlt fallback must see uncorrupted linear Array");
             assert_eq!(
                 v,
-                Value::Array(Arc::new(ArrayBuf::U64(vec![10, 77, 10, 10]))),
+                Value::Array(Arc::new(ArrayBuf::from_u64(vec![10, 77, 10, 10]))),
                 "R2-S3-01: fallback array must NOT be mutated by failed primary branch"
             );
         }
@@ -1407,7 +1407,7 @@ mod tests {
             assert_eq!(
                 ev.eval_slot(&SlotPath::single("test_let_fn"))
                     .expect("R2-S3-03: Let-bound function producer with linear array_set prefix must not wipe env"),
-                Value::Array(Arc::new(ArrayBuf::U64(vec![99, 77, 0, 0])))
+                Value::Array(Arc::new(ArrayBuf::from_u64(vec![99, 77, 0, 0])))
             );
         }
 
@@ -1458,7 +1458,7 @@ mod tests {
             assert_eq!(
                 ev.eval_slot(&SlotPath::single("test_partial_builtin_map"))
                     .expect("R2-S3-05a"),
-                Value::Array(Arc::new(ArrayBuf::U64(vec![30, 20, 10, 0])))
+                Value::Array(Arc::new(ArrayBuf::from_u64(vec![30, 20, 10, 0])))
             );
             assert_eq!(
                 ev.eval_slot(&SlotPath::single("test_partial_builtin_call"))
@@ -2550,8 +2550,9 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R5-S3-05: Cheney ping-pong MUST amortize over `scanned` work on
-        //           nested `ArrayBuf::Generic` (`Array N (Array 1 Bool)`)!
+        // R5-S3-05: Cheney ping-pong MUST amortize over `scanned` work on both
+        //           flat nested arrays (`Array N (Array 1 Bool)`) AND nested
+        //           `ArrayBuf::Generic` (`Array N (Array 1 Str)`)!
         // ------------------------------------------------------------------
         {
             let src = r#"(:tx
@@ -2560,15 +2561,30 @@ mod tests {
                     (:array-tabulate (:Array 1 :Bool) 10000
                       (:lam ($i : :U64) (:array-tabulate :Bool 1 (:lam ($j : :U64) :true))))
                     (:for-range (:Array 10000 (:Array 1 :Bool)) 5000 $init
-                      (:lam (($i : :U64) ($s : (:Array 10000 (:Array 1 :Bool)))) $s)))))"#;
+                      (:lam (($i : :U64) ($s : (:Array 10000 (:Array 1 :Bool)))) $s))))
+                (:introduce fast_nested_gen : (:Array 10000 (:Array 1 :Str)) =
+                  (:let ($init : (:Array 10000 (:Array 1 :Str)))
+                    (:array-tabulate (:Array 1 :Str) 10000
+                      (:lam ($i : :U64) (:array-tabulate :Str 1 (:lam ($j : :U64) "x"))))
+                    (:for-range (:Array 10000 (:Array 1 :Str)) 5000 $init
+                      (:lam (($i : :U64) ($s : (:Array 10000 (:Array 1 :Str)))) $s)))))"#;
             let t0 = std::time::Instant::now();
             let v = run_slot(src, "fast_nested", EvalConfig::default())
-                .expect("R5-S3-05 nested generic array loop");
+                .expect("R5-S3-05 nested flat array loop");
             assert!(matches!(v, Value::Array(_)));
             assert!(
                 t0.elapsed().as_millis() < 2000,
-                "R5-S3-05: nested ArrayBuf::Generic loop must be amortized O(N), took {:?}",
+                "R5-S3-05: nested flat array loop must be O(N), took {:?}",
                 t0.elapsed()
+            );
+            let t1 = std::time::Instant::now();
+            let vg = run_slot(src, "fast_nested_gen", EvalConfig::default())
+                .expect("R5-S3-05 nested generic array loop");
+            assert!(matches!(vg, Value::Array(_)));
+            assert!(
+                t1.elapsed().as_millis() < 2000,
+                "R5-S3-05: nested ArrayBuf::Generic loop must be amortized O(N), took {:?}",
+                t1.elapsed()
             );
         }
 
@@ -2970,20 +2986,22 @@ mod tests {
 
         // ------------------------------------------------------------------
         // R6-S3-04: Nested 1-iter `for_range` Cheney scans over a big generic array
-        //           MUST be metered against `max_steps`!
+        //           (`Array 4000 (Array 1 Str)`) MUST be metered against `max_steps`,
+        //           while flat `Array 4000 (Array 1 Bool)` packs into a 4 KiB FlatSlab
+        //           with 0 symbolic nodes and finishes cleanly!
         // ------------------------------------------------------------------
         {
-            let src = r#"(:tx
-                (:introduce nested_scan : (:Array 4000 (:Array 1 :Bool)) =
-                  (:let ($init : (:Array 4000 (:Array 1 :Bool)))
-                    (:array-tabulate (:Array 1 :Bool) 4000
-                      (:lam ($i : :U64) (:array-tabulate :Bool 1 (:lam ($j : :U64) :true))))
-                    (:for-range (:Array 4000 (:Array 1 :Bool)) 2000 $init
-                      (:lam (($i : :U64) ($s : (:Array 4000 (:Array 1 :Bool))))
-                        (:for-range (:Array 4000 (:Array 1 :Bool)) 1 $s
-                          (:lam (($j : :U64) ($inner : (:Array 4000 (:Array 1 :Bool)))) $inner)))))))"#;
+            let src_gen = r#"(:tx
+                (:introduce nested_scan : (:Array 4000 (:Array 1 :Str)) =
+                  (:let ($init : (:Array 4000 (:Array 1 :Str)))
+                    (:array-tabulate (:Array 1 :Str) 4000
+                      (:lam ($i : :U64) (:array-tabulate :Str 1 (:lam ($j : :U64) "x"))))
+                    (:for-range (:Array 4000 (:Array 1 :Str)) 2000 $init
+                      (:lam (($i : :U64) ($s : (:Array 4000 (:Array 1 :Str))))
+                        (:for-range (:Array 4000 (:Array 1 :Str)) 1 $s
+                          (:lam (($j : :U64) ($inner : (:Array 4000 (:Array 1 :Str)))) $inner)))))))"#;
             let res = run_slot(
-                src,
+                src_gen,
                 "nested_scan",
                 EvalConfig {
                     max_steps: 100_000,
@@ -2993,8 +3011,32 @@ mod tests {
             );
             assert!(
                 matches!(res, Err(EvalError::StepBudgetExhausted(_))),
-                "R6-S3-04: nested 1-iter Cheney scans must charge steps and hit StepBudgetExhausted, got {res:?}"
+                "R6-S3-04: nested 1-iter Cheney scans over Generic array must charge steps and hit StepBudgetExhausted, got {res:?}"
             );
+
+            let src_flat = r#"(:tx
+                (:introduce nested_flat : (:Array 4000 (:Array 1 :Bool)) =
+                  (:let ($init : (:Array 4000 (:Array 1 :Bool)))
+                    (:array-tabulate (:Array 1 :Bool) 4000
+                      (:lam ($i : :U64) (:array-tabulate :Bool 1 (:lam ($j : :U64) :true))))
+                    (:for-range (:Array 4000 (:Array 1 :Bool)) 2000 $init
+                      (:lam (($i : :U64) ($s : (:Array 4000 (:Array 1 :Bool))))
+                        (:for-range (:Array 4000 (:Array 1 :Bool)) 1 $s
+                          (:lam (($j : :U64) ($inner : (:Array 4000 (:Array 1 :Bool)))) $inner)))))))"#;
+            let v_flat = run_slot(
+                src_flat,
+                "nested_flat",
+                EvalConfig {
+                    max_steps: 100_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .expect("Phase F1: flat nested Bool array scans in O(1) with 0 symbolic nodes");
+            assert!(matches!(
+                v_flat.into_array().as_deref(),
+                Some(ArrayBuf::Flat(_))
+            ));
         }
     }
 
@@ -3354,11 +3396,21 @@ mod tests {
 
         // ------------------------------------------------------------------
         // R7-S3-L1: `ArrayBuf::set_in_place` overwriting one copy of a shared
-        //           `Arc` pair MUST preserve exact `symbolic_node_count == 1`!
+        //           `Arc` pair in `ArrayBuf::Generic` MUST preserve exact
+        //           `symbolic_node_count == 1`, while `ArrayBuf::from_values`
+        //           now packs `Pair(U64, U64)` flat with 0 symbolic nodes!
         // ------------------------------------------------------------------
         {
             let shared = Value::pair(Value::Int(IntKind::U64, 1), Value::Int(IntKind::U64, 2));
-            let mut buf = ArrayBuf::from_values(vec![shared.clone(), shared]);
+            let flat_buf = ArrayBuf::from_values(vec![shared.clone(), shared.clone()]);
+            assert!(matches!(flat_buf, ArrayBuf::Flat(_)));
+            assert_eq!(
+                crate::arena::symbolic_node_count(&Value::Array(Arc::new(flat_buf))),
+                0,
+                "Phase F1: Pair(U64, U64) array must pack into FlatSlab with 0 symbolic nodes"
+            );
+
+            let mut buf = ArrayBuf::generic(vec![shared.clone(), shared]);
             assert_eq!(
                 crate::arena::symbolic_node_count(&Value::Array(Arc::new(buf.clone()))),
                 1
@@ -7382,5 +7434,264 @@ mod tests {
                 .unwrap();
             assert_eq!(na_v, Value::Int(IntKind::U64, na_expected));
         }
+    }
+
+    #[test]
+    fn phase_f1_flatslab_bytes_codec_all_types_hash_parity_and_custom_codec() {
+        use glam_kernel::IntKind;
+
+        let check_flat_parity = |label: &str, vals: Vec<Value>, expected_stride: usize| {
+            let flat = ArrayBuf::from_values(vals.clone());
+            let generic = ArrayBuf::generic(vals.clone());
+            match &flat {
+                ArrayBuf::Flat(slab) => {
+                    assert_eq!(
+                        slab.codec.stride(),
+                        expected_stride,
+                        "{label}: unexpected FlatSlab stride"
+                    );
+                    assert_eq!(
+                        slab.data.len(),
+                        vals.len() * expected_stride,
+                        "{label}: slab byte length mismatch"
+                    );
+                }
+                ArrayBuf::Generic { .. } => panic!("{label}: expected ArrayBuf::Flat"),
+            }
+            let v_flat = Value::Array(Arc::new(flat));
+            let v_gen = Value::Array(Arc::new(generic));
+            assert_eq!(
+                crate::arena::symbolic_node_count(&v_flat),
+                0,
+                "{label}: FlatSlab must hold 0 symbolic nodes"
+            );
+            assert_eq!(v_flat, v_gen, "{label}: Flat == Generic PartialEq");
+            assert_eq!(v_gen, v_flat, "{label}: Generic == Flat PartialEq");
+            assert_eq!(
+                v_flat.content_hash(),
+                v_gen.content_hash(),
+                "{label}: AUD-067 Flat vs Generic content_hash parity"
+            );
+            for (i, orig) in vals.iter().enumerate() {
+                assert_eq!(
+                    v_flat.clone().into_array().unwrap().get(i).as_ref(),
+                    Some(orig),
+                    "{label}: roundtrip get({i})"
+                );
+            }
+        };
+
+        // 1. Erased, Unit, Bool
+        check_flat_parity("Erased", vec![Value::Erased; 5], 0);
+        check_flat_parity("Unit", vec![Value::Unit; 4], 0);
+        check_flat_parity(
+            "Bool",
+            vec![Value::Bool(false), Value::Bool(true), Value::Bool(false)],
+            1,
+        );
+
+        // 2. All 8 IntKinds (including negative signed edge values)
+        for (k, stride, samples) in [
+            (IntKind::U8, 1, vec![0u64, 1, 127, 255]),
+            (IntKind::U16, 2, vec![0, 1, 0x1234, 0xFFFF]),
+            (IntKind::U32, 4, vec![0, 42, 0xDEAD_BEEF, u32::MAX as u64]),
+            (IntKind::U64, 8, vec![0, 7, 0x0123_4567_89AB_CDEF, u64::MAX]),
+            (
+                IntKind::I8,
+                1,
+                vec![0, 127, (-1i8 as u8) as u64, (i8::MIN as u8) as u64],
+            ),
+            (
+                IntKind::I16,
+                2,
+                vec![0, 32767, (-1i16 as u16) as u64, (i16::MIN as u16) as u64],
+            ),
+            (
+                IntKind::I32,
+                4,
+                vec![
+                    0,
+                    i32::MAX as u64,
+                    (-1i32 as u32) as u64,
+                    (i32::MIN as u32) as u64,
+                ],
+            ),
+            (
+                IntKind::I64,
+                8,
+                vec![0, i64::MAX as u64, (-1i64) as u64, i64::MIN as u64],
+            ),
+        ] {
+            let vals = samples
+                .into_iter()
+                .map(|n| Value::Int(k, k.normalize(n)))
+                .collect();
+            check_flat_parity(&format!("{k:?}"), vals, stride);
+        }
+
+        // 3. Fin / Range representation: Pair(U64, Erased) packs to 8 B/elem with 0 symbolic nodes!
+        check_flat_parity(
+            "Fin/Range Pair(U64, Erased)",
+            vec![
+                Value::pair(Value::Int(IntKind::U64, 0), Value::Erased),
+                Value::pair(Value::Int(IntKind::U64, 7), Value::Erased),
+                Value::pair(Value::Int(IntKind::U64, 42), Value::Erased),
+            ],
+            8,
+        );
+
+        // 4. Single-ctor desugared struct Data (AoS3: 3x U64 -> tag_bytes = 0, stride = 24 B!)
+        check_flat_parity(
+            "AoS3 single-ctor Data",
+            vec![
+                Value::data(
+                    "AoS3",
+                    0,
+                    vec![
+                        Value::Int(IntKind::U64, 1),
+                        Value::Int(IntKind::U64, 2),
+                        Value::Int(IntKind::U64, 3),
+                    ],
+                ),
+                Value::data(
+                    "AoS3",
+                    0,
+                    vec![
+                        Value::Int(IntKind::U64, 10),
+                        Value::Int(IntKind::U64, 20),
+                        Value::Int(IntKind::U64, 30),
+                    ],
+                ),
+            ],
+            24,
+        );
+
+        // 5. Multi-ctor enum Data (Option-like + larger variant -> tag_bytes = 1, stride = 1 + 8 = 9 B)
+        let opt_some_big = Value::data(
+            "OptU64",
+            1,
+            vec![Value::Int(IntKind::U64, 0xCAFE_BABE_1234_5678)],
+        );
+        let opt_none = Value::data("OptU64", 0, vec![]);
+        check_flat_parity(
+            "Multi-ctor OptU64",
+            vec![opt_none.clone(), opt_some_big.clone(), opt_none.clone()],
+            9,
+        );
+
+        // Verify set_in_place overwriting larger variant with smaller variant zeroes tail bytes
+        // so Flat == Flat byte fast-path matches a freshly built slab!
+        {
+            let mut buf = ArrayBuf::from_values(vec![opt_some_big.clone(), opt_none.clone()]);
+            buf.set_in_place(0, opt_none.clone()).unwrap();
+            let fresh = ArrayBuf::from_values(vec![opt_none.clone(), opt_none.clone()]);
+            assert_eq!(
+                buf, fresh,
+                "multi-ctor shrink overwrite must stay canonical"
+            );
+            if let ArrayBuf::Flat(slab) = &buf {
+                assert!(
+                    slab.data[1..9].iter().all(|&b| b == 0),
+                    "shorter variant overwrite must zero trailing payload bytes"
+                );
+            } else {
+                panic!("expected Flat");
+            }
+            // Promoting on unknown ctor tag must NOT corrupt slab before promotion
+            let mut promo = ArrayBuf::from_values(vec![opt_some_big.clone(), opt_none.clone()]);
+            let new_ctor = Value::data("OptU64", 2, vec![Value::Bool(true)]);
+            promo.set_in_place(0, new_ctor.clone()).unwrap();
+            assert!(matches!(promo, ArrayBuf::Generic { .. }));
+            assert_eq!(promo.get(0), Some(new_ctor));
+            assert_eq!(promo.get(1), Some(opt_none.clone()));
+        }
+
+        // 6. Nested FixedArray (Array 3 (Array 2 U16) -> stride = 4 B, total 12 B)
+        let row0 = Value::Array(Arc::new(ArrayBuf::from_values(vec![
+            Value::Int(IntKind::U16, 1),
+            Value::Int(IntKind::U16, 2),
+        ])));
+        let row1 = Value::Array(Arc::new(ArrayBuf::from_values(vec![
+            Value::Int(IntKind::U16, 3),
+            Value::Int(IntKind::U16, 4),
+        ])));
+        check_flat_parity("Nested FixedArray", vec![row0, row1], 4);
+
+        // 7. Non-flat (Str), empty array, and zero-stride compression bombs stay Generic!
+        assert!(matches!(
+            ArrayBuf::from_values(vec![Value::str("hi")]),
+            ArrayBuf::Generic { .. }
+        ));
+        assert!(matches!(
+            ArrayBuf::from_values(vec![]),
+            ArrayBuf::Generic { .. }
+        ));
+        let inner_units = Value::Array(Arc::new(ArrayBuf::from_values(vec![Value::Unit; 2000])));
+        let outer_units = ArrayBuf::from_values(vec![inner_units; 2000]);
+        assert!(
+            matches!(outer_units, ArrayBuf::Generic { .. }),
+            "nested Array 2000 (Array 2000 Unit) must stay Generic to preserve Arc DAG sharing"
+        );
+        let t_bomb = std::time::Instant::now();
+        let _ = Value::Array(Arc::new(outer_units)).content_hash();
+        assert!(
+            t_bomb.elapsed().as_millis() < 200,
+            "zero-stride nested array content_hash must remain O(N) via Arc memoization"
+        );
+
+        // 8. Pluggable custom BytesCodec (big-endian U32): zero unsafe, exact AUD-067 equality & hash parity!
+        #[derive(Debug)]
+        struct BigEndianU32Codec;
+        impl BytesCodec for BigEndianU32Codec {
+            fn stride(&self) -> usize {
+                4
+            }
+            fn encode_into(&self, val: &Value, dst: &mut [u8]) -> bool {
+                match val {
+                    Value::Int(IntKind::U32, v) => {
+                        dst.copy_from_slice(&(*v as u32).to_be_bytes());
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            fn decode_from(&self, src: &[u8]) -> Value {
+                let n = u32::from_be_bytes([src[0], src[1], src[2], src[3]]);
+                Value::Int(IntKind::U32, n as u64)
+            }
+        }
+
+        let u32_vals = vec![
+            Value::Int(IntKind::U32, 0x0102_0304),
+            Value::Int(IntKind::U32, 0xAABB_CCDD),
+        ];
+        let custom_buf = ArrayBuf::from_custom_codec(Arc::new(BigEndianU32Codec), &u32_vals)
+            .expect("custom BigEndianU32Codec slab");
+        let canon_buf = ArrayBuf::from_values(u32_vals.clone());
+        let gen_buf = ArrayBuf::generic(u32_vals);
+        if let ArrayBuf::Flat(slab) = &custom_buf {
+            assert_eq!(
+                slab.data,
+                vec![0x01, 0x02, 0x03, 0x04, 0xAA, 0xBB, 0xCC, 0xDD]
+            );
+            assert!(slab.codec.canonical_layout().is_none());
+        } else {
+            panic!("expected Flat custom slab");
+        }
+        let v_custom = Value::Array(Arc::new(custom_buf));
+        let v_canon = Value::Array(Arc::new(canon_buf));
+        let v_gen = Value::Array(Arc::new(gen_buf));
+        assert_eq!(v_custom, v_canon, "custom BytesCodec == canonical FlatSlab");
+        assert_eq!(v_custom, v_gen, "custom BytesCodec == Generic");
+        assert_eq!(
+            v_custom.content_hash(),
+            v_canon.content_hash(),
+            "custom BytesCodec content_hash must equal canonical FlatSlab"
+        );
+        assert_eq!(
+            v_custom.content_hash(),
+            v_gen.content_hash(),
+            "custom BytesCodec content_hash must equal Generic"
+        );
     }
 }

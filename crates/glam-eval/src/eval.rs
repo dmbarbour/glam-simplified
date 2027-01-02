@@ -1610,22 +1610,19 @@ impl ObjectEvaluator {
                 };
                 let byte_len = buf.len().saturating_mul(4);
                 self.charge_steps(byte_len / 64)?;
-                let mut bytes = Vec::with_capacity(byte_len);
-                match buf.as_ref() {
-                    ArrayBuf::U32(v) => {
-                        for &x in v {
-                            bytes.extend_from_slice(&x.to_le_bytes());
-                        }
+                let u32_layout = crate::value::FlatLayout::Int(IntKind::U32);
+                let bytes = if let Some(raw) = buf.as_flat_bytes(&u32_layout) {
+                    raw.to_vec()
+                } else {
+                    let mut out = Vec::with_capacity(byte_len);
+                    for i in 0..buf.len() {
+                        let Value::Int(IntKind::U32, x) = buf.get(i).unwrap() else {
+                            return Err(EvalError::TypeError("expected U32 element".into()));
+                        };
+                        out.extend_from_slice(&(x as u32).to_le_bytes());
                     }
-                    other => {
-                        for i in 0..other.len() {
-                            let Value::Int(IntKind::U32, x) = other.get(i).unwrap() else {
-                                return Err(EvalError::TypeError("expected U32 element".into()));
-                            };
-                            bytes.extend_from_slice(&(x as u32).to_le_bytes());
-                        }
-                    }
-                }
+                    out
+                };
                 Value::bytes(bytes)
             }
             BuiltinId::ForRange | BuiltinId::ForRangeLin => {
