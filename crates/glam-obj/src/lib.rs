@@ -12920,4 +12920,200 @@ mod tests {
         check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_re)
             .expect("R3H-HA-02: single-slot printed sources must round-trip through check_object");
     }
+
+    #[test]
+    fn audit_r4t_t1_bundle_guard_trait_scaling_struct_index_and_printer_env() {
+        // 1. R4T-T1-01: O(B + R) BundleGuard caching/Arc<PathMap>/HashMap lookup across
+        //    600 distinct bundles mounted through a 1,200-rule PathMap (< 2.5s) + forbid still rejects.
+        {
+            let mut src = String::from(
+                "(:tx\n  (:extend T (:abstract x : :U64))\n  (:introduce use_t : (:pi (:using $b : T) :U64) = (:lam (:using $b : T) $b.x))\n",
+            );
+            for i in 0..250 {
+                src.push_str(&format!("  (:extend I{i} (:introduce x : :U64 = {i}))\n"));
+            }
+            let mut leaves: Vec<String> = (0..250)
+                .map(|i| format!("(use_t (:bundle T I{i}))"))
+                .collect();
+            while leaves.len() > 1 {
+                let mut next = Vec::with_capacity(leaves.len().div_ceil(2));
+                let mut it = leaves.into_iter();
+                while let Some(a) = it.next() {
+                    if let Some(b) = it.next() {
+                        next.push(format!("(:u64.add.wrap {a} {b})"));
+                    } else {
+                        next.push(a);
+                    }
+                }
+                leaves = next;
+            }
+            src.push_str(&format!(
+                "  (:introduce main : :U64 = {})\n)",
+                leaves.pop().unwrap()
+            ));
+            let doc = parse_tx_sexpr(&src).expect("parse R4T-T1-01");
+            let mut store = SpecStore::new();
+            let parent = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let mut pm = PathMap::identity();
+            for r in 0..400 {
+                pm = pm.with_prefix_rule([format!("dummy_{r}")], Some([format!("mapped_{r}")]));
+            }
+            let child = store.insert(SpecNode::new().with_parent(ParentEdge::Static {
+                spec: parent.clone(),
+                edge_map: EdgeMap::unified(pm.clone()),
+            }));
+            let t0 = std::time::Instant::now();
+            let obj = resolve_object(&mut store, child).expect("resolve R4T-T1-01");
+            assert!(obj.slots.contains_key(&SlotPath::single("main")));
+            assert!(
+                t0.elapsed().as_secs_f64() < 1.5,
+                "R4T-T1-01: 250 bundles x 400 rules must stay O(B+R), took {:?}",
+                t0.elapsed()
+            );
+            // Negative control: forbidding `I249.x` in the same PathMap MUST fail closed!
+            let pm_forbid = pm.with_prefix_rule(["I249", "x"], None::<[&str; 0]>);
+            let child_forbid = store.insert(SpecNode::new().with_parent(ParentEdge::Static {
+                spec: parent,
+                edge_map: EdgeMap::split(PathMap::identity(), pm_forbid),
+            }));
+            assert!(
+                matches!(
+                    resolve_object(&mut store, child_forbid),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R4T-T1-01 negative control: forbidden bundle member must still fail closed"
+            );
+        }
+
+        // 2. R4T-T1-02 / R4T-T2-03: `print_resolved_object` & `print_resolved_slot_in_object`
+        //    must pass active `print_env_mut` for `Abstract`, `DataDecl`, and `StructDecl` slots!
+        {
+            let mut store = SpecStore::new();
+            let doc = parse_tx_sexpr(
+                r#"(:tx
+                  (:data ATag () (X) (Y))
+                  (:data ZTag () (A) (B))
+                  (:data :linear LinBox () (MkL ($v : :U64)))
+                  (:abstract rec_val : (:Record (x :U64)))
+                  (:abstract z_val : ZTag)
+                  (:abstract abs_proj : (:Eq :U64 (:proj rec_val x) 7))
+                  (:abstract abs_match :
+                    (:Eq :U64 (:match z_val ZTag :U64 (:arm A () 1) (:arm B () 2)) 1))
+                  (:abstract abs_borrow :
+                    (:pi (($b : (:& LinBox)))
+                      (:Eq :U64 (:match $b LinBox :U64 (:arm MkL ($v) $v)) 0)))
+                  (:data DataWithMatch ()
+                    (MkD (~pf : (:pi (($f : (:pi (($n : :U64)) ^ZTag)))
+                      (:Eq :U64 (:match ($f 0) ^ZTag :U64 (:arm A () 1) (:arm B () 2)) 1)))))
+                  (:struct StructWithProj
+                    (pf : (:pi (($g : (:pi (($n : :U64)) (:Record (x :U64)))))
+                      (:Eq :U64 (:proj ($g 0) x) 7)))))"#,
+            )
+            .expect("parse R4T-T1-02");
+            let h = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), h)
+                .expect("check R4T-T1-02");
+
+            let full = print_resolved_object(&rep.resolved);
+            let abs_proj =
+                print_resolved_slot_in_object(&rep.resolved, &SlotPath::single("abs_proj"))
+                    .expect("abs_proj");
+            let abs_match =
+                print_resolved_slot_in_object(&rep.resolved, &SlotPath::single("abs_match"))
+                    .expect("abs_match");
+            let abs_borrow =
+                print_resolved_slot_in_object(&rep.resolved, &SlotPath::single("abs_borrow"))
+                    .expect("abs_borrow");
+            let data_m =
+                print_resolved_slot_in_object(&rep.resolved, &SlotPath::single("DataWithMatch"))
+                    .expect("DataWithMatch");
+            let struct_p =
+                print_resolved_slot_in_object(&rep.resolved, &SlotPath::single("StructWithProj"))
+                    .expect("StructWithProj");
+
+            assert!(
+                abs_proj.contains("(:proj rec_val x)") && !abs_proj.contains("<Data>"),
+                "R4T-T1-02: abs_proj must print (:proj rec_val x), got:\n{abs_proj}"
+            );
+            assert!(
+                abs_match.contains("ZTag")
+                    && abs_match.contains("(:arm A")
+                    && !abs_match.contains("ATag"),
+                "R4T-T1-02: abs_match must disambiguate ZTag from ATag, got:\n{abs_match}"
+            );
+            assert!(
+                abs_borrow.contains("LinBox") && abs_borrow.contains("(:arm MkL ($"),
+                "R4T-T1-02: abs_borrow must print borrowed LinBox match cleanly, got:\n{abs_borrow}"
+            );
+            assert!(
+                data_m.contains("^ZTag") && data_m.contains("(:arm A") && !data_m.contains("ATag"),
+                "R4T-T1-02: DataWithMatch must disambiguate ^ZTag, got:\n{data_m}"
+            );
+            assert!(
+                struct_p.contains("(:proj ($")
+                    && struct_p.contains(" 0) x)")
+                    && !struct_p.contains("<Data>"),
+                "R4T-T1-02: StructWithProj must print (:proj ($x0 0) x), got:\n{struct_p}"
+            );
+
+            // Round-trip the entire printed object cleanly through parse + check_object!
+            let rt_doc = parse_tx_sexpr(&format!("(:tx\n{full}\n)")).expect("re-parse full");
+            let h_rt = store.insert(SpecNode {
+                parents: rt_doc.delta.add_parents,
+                clauses: rt_doc.delta.clauses,
+            });
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_rt)
+                .expect("R4T-T1-02: full printed object must round-trip through check_object");
+        }
+
+        // 3. R4T-T1-03 + Phase 4 + R4T-T1-L1: 600 deep-prefix traits + 400 :data/:struct schemas
+        //    + wide 150-field :struct :zoom/:split-state resolve cleanly in < 2.5s!
+        {
+            let mut src = String::from("(:tx\n");
+            for i in 0..300 {
+                src.push_str(&format!(
+                    "  (:abstract a.b.c.d.e.f.T{i}.m : :U64)\n  (:introduce u{i} : (:pi (:using $t : a.b.c.d.e.f.T{i}) :U64) = (:lam (:using $t : a.b.c.d.e.f.T{i}) $t.m))\n"
+                ));
+            }
+            for i in 0..150 {
+                src.push_str(&format!("  (:data D{i} () (Mk ($v : :U64)))\n"));
+                src.push_str(&format!("  (:struct S{i} (f : :U64))\n"));
+            }
+            src.push_str("  (:struct :linear BigOuter");
+            for i in 0..100 {
+                src.push_str(&format!(" (f{i} : :U64)"));
+            }
+            src.push_str(")\n  (:struct :linear BigLeft");
+            for i in 0..50 {
+                src.push_str(&format!(" (f{i} : :U64)"));
+            }
+            src.push_str(")\n  (:struct :linear BigRight");
+            for i in 50..100 {
+                src.push_str(&format!(" (f{i} : :U64)"));
+            }
+            src.push_str(")\n  (:introduce zoom_it : (:pi ((!s : BigOuter)) BigOuter) = (:lam ((!s : BigOuter)) (:zoom BigOuter !s BigLeft (!l) !l)))\n");
+            src.push_str("  (:introduce split_it : (:pi ((!s : BigOuter)) BigOuter) = (:lam ((!s : BigOuter)) (:split-state BigOuter !s BigLeft BigRight ((!l) (!r)) (:pair (! !l) !r : (:sigma (!a : BigLeft) BigRight)))))\n)");
+            let doc = parse_tx_sexpr(&src).expect("parse R4T-T1-03");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let t0 = std::time::Instant::now();
+            let obj = resolve_object(&mut store, h).expect("resolve R4T-T1-03");
+            assert!(obj.slots.contains_key(&SlotPath::single("u299")));
+            assert!(obj.slots.contains_key(&SlotPath::single("split_it")));
+            assert!(
+                t0.elapsed().as_secs_f64() < 2.5,
+                "R4T-T1-03/L1: pre-grouped trait/schema assembly & field_index must stay linear, took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
 }

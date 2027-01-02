@@ -2043,12 +2043,20 @@ mod tests {
                   (:match $o Opt :U64
                     (:arm None () 0)
                     (:arm Some ($x) $x))))
+              (:data ATag () (X) (Y))
+              (:data ZTag () (A) (B))
+              (:introduce rec_val : (:Record (x :U64)) = (:record (x 7)))
+              (:introduce z_val : ZTag = (:ctor ZTag.A))
+              (:abstract abs_proj : (:Eq :U64 (:proj rec_val x) 7))
+              (:abstract abs_match :
+                (:Eq :U64 (:match z_val ZTag :U64 (:arm A () 1) (:arm B () 2)) 1))
               (:introduce . : :U64 = 42))"#,
         )
         .unwrap();
         dispatch(&ctx, &["tx".into(), tx_file.to_string_lossy().into_owned()]).expect("tx");
 
-        // Verify `print_resolved_slot_in_object` on the DB-resolved object produces lossless output.
+        // Verify `print_resolved_slot_in_object` on the DB-resolved object produces lossless output
+        // for Term AND Abstract slots (`R3H-HA-02`, `R4T-T1-02`/`R4T-T2-03`).
         let db = GlamDb::open(&home).unwrap();
         let head = db.get_ref("main", "head").unwrap().unwrap();
         let commit = db.get_commit(&head.commit_hash).unwrap();
@@ -2063,10 +2071,40 @@ mod tests {
                 && !f_src.contains("(:arm Arm"),
             "R3H-HA-02: CLI view --src f must print lossless arms/schema, got:\n{f_src}"
         );
+        let ap_src = glam_obj::print_resolved_slot_in_object(
+            &obj,
+            &glam_obj::SlotPath::from_dotted("abs_proj"),
+        )
+        .expect("print abs_proj");
+        assert!(
+            ap_src.contains("(:proj rec_val x)") && !ap_src.contains("<Data>"),
+            "R4T-T1-02: CLI view --src abs_proj must print lossless :proj, got:\n{ap_src}"
+        );
+        let am_src = glam_obj::print_resolved_slot_in_object(
+            &obj,
+            &glam_obj::SlotPath::from_dotted("abs_match"),
+        )
+        .expect("print abs_match");
+        assert!(
+            am_src.contains("ZTag") && am_src.contains("(:arm A") && !am_src.contains("ATag"),
+            "R4T-T1-02: CLI view --src abs_match must disambiguate ZTag, got:\n{am_src}"
+        );
 
         // Verify CLI commands accept both normal slots and root slot `.` cleanly!
         for argv in [
             vec!["view".into(), "--src".into(), "head".into(), "f".into()],
+            vec![
+                "view".into(),
+                "--src".into(),
+                "head".into(),
+                "abs_proj".into(),
+            ],
+            vec![
+                "view".into(),
+                "--src".into(),
+                "head".into(),
+                "abs_match".into(),
+            ],
             vec!["view".into(), "--src".into(), "head".into(), ".".into()],
             vec!["view".into(), "head".into(), ".".into()],
             vec!["eval".into(), ".".into()],
