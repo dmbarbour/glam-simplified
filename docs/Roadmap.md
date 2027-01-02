@@ -18,7 +18,7 @@ This file is a concise living index of **active reviews**, **active/queued plans
 
 ## Active & Queued Plans
 
-*(All post-R20 foundation plans — `ErasedIr`, `TypeTheoryExpressiveness`, `EffectsAndLinearState`, `FlatSlabArrayBuf` Phase F1, and `OpportunisticAutoPar` — are now completed and retired below! Next up: choose between Phase 5 scale/ergonomics plans or resuming Pre-Phase-5 Audit convergence over the simplified `ErasedIr` architecture.)*
+- **[Deterministic Concurrency Testing, Interleaving Fuzzing & Formal Non-Interference](plans/DeterministicConcurrencyTesting-2027-01-02.md)** *(Active — Draft / Ready for Review)* — Harden all pre-existing and recent multithreaded surfaces (`glam-eval`, `glam-obj::autopar`, `glam-verify`, `glam-db`, `glam-cli`) with red-green deterministic concurrency testing: zero-dep forced branch permutations / skewed chunk splits / `autopar` differential fuzzing (C1), deterministic `glam-db` OCC & `mutate` rendezvous barriers replacing `sleep` flakiness (C2), feature-gated `shuttle` PCT randomized interleaving with base64 seed replay (C3), `loom` exhaustive DPOR for core lock/atomic primitives (C4), and Lean 4.37.1 non-interference proofs for `autopar` (C5). (`0` kernel LOC, `0` default deps.)
 
 ---
 
