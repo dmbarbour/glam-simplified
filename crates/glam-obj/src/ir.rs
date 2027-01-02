@@ -108,8 +108,10 @@ pub enum IrStatic {
 pub enum StateRetShape {
     /// Returns the updated state `S` directly.
     Direct,
-    /// Returns a 2-tuple `(S, R)` where `fst` is the updated state and `snd` is a side result.
+    /// Returns a 2-tuple `(S, R)` where `fst` is the updated state and `snd` is a runtime side result.
     PairFst,
+    /// Returns a 2-tuple `(S, Value::Erased)` where `fst` is the updated state and `snd` is erased (`R2H-HB-03`/`HA-01`).
+    PairFstErased,
 }
 
 /// Symbolic bound expression referencing outer runtime variables (for §2.6 disjoint array ranges).

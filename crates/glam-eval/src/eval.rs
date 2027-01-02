@@ -3274,6 +3274,14 @@ impl ObjectEvaluator {
                     branch_states_out.push(Some(st));
                     side_rets.push(side);
                 }
+                StateRetShape::PairFstErased => {
+                    let Some((st, _)) = val.into_pair() else {
+                        return Err(EvalError::TypeError(
+                            "ParState PairFstErased branch did not return Pair".into(),
+                        ));
+                    };
+                    branch_states_out.push(Some(st));
+                }
             }
         }
 
@@ -3979,6 +3987,7 @@ impl ObjectEvaluator {
                         h.write_u8(match br.ret_shape {
                             StateRetShape::Direct => 0,
                             StateRetShape::PairFst => 1,
+                            StateRetShape::PairFstErased => 2,
                         });
                         encode_own(&mut h, br.branch_state_own);
                         encode_proj_plan(arena, &mut h, &br.input_proj);
