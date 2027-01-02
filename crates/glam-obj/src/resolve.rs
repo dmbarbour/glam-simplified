@@ -7994,6 +7994,23 @@ fn wrap_outer_destruct(
     }
 }
 
+fn charge_non_nominal_struct(
+    spath: &SlotPath,
+    sinfo: &RawStructInfo,
+    copies: usize,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<(), ObjError> {
+    if !sinfo.is_nominal() && copies > 0 {
+        let cost = ctx
+            .struct_node_counts
+            .get(spath)
+            .copied()
+            .unwrap_or_else(|| sinfo.fields.len().max(1));
+        ctx.charge(cost.saturating_mul(copies))?;
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn lower_focus_field(
     schema: &SchemaRef,
@@ -8018,6 +8035,7 @@ fn lower_focus_field(
     let body = lower_obj_term(body_raw, ctx)?;
     let m = sinfo.fields.len();
     ctx.charge(m.saturating_add(4))?;
+    charge_non_nominal_struct(&spath, &sinfo, 2, ctx)?;
     if sinfo.is_nominal() {
         let focused_body = body.remap_var0_and_shift(m - 1 - t_idx, m);
         let mut ctor_fields = Vec::with_capacity(m);
@@ -8109,11 +8127,22 @@ fn lower_zoom_struct(
 
     let base = lower_obj_term(base_raw, ctx)?;
     let body = lower_obj_term(body_raw, ctx)?;
-    let res_ty = match result_ty_raw {
-        Some(rt) => Some(lower_obj_term(rt, ctx)?),
-        None => None,
+    let (res_ty, rty_cost) = match result_ty_raw {
+        Some(rt) => {
+            let before = *ctx.lowered_nodes;
+            let lowered = lower_obj_term(rt, ctx)?;
+            let cost = ctx.lowered_nodes.saturating_sub(before).max(1);
+            (Some(lowered), cost)
+        }
+        None => (None, 0),
     };
     ctx.charge(m.saturating_add(k).saturating_add(8))?;
+    // `R1V-S2-12`: charge extra cloned `rty` copies AND every emitted non-nominal `RecordTy`!
+    if rty_cost > 0 {
+        ctx.charge(rty_cost.saturating_mul(2))?;
+    }
+    charge_non_nominal_struct(&opath, &oinfo, if res_ty.is_some() { 4 } else { 2 }, ctx)?;
+    charge_non_nominal_struct(&spath, &sinfo, 2, ctx)?;
 
     let outer_binders = if oinfo.is_nominal() { m } else { 1 };
     let sub_mult = if sinfo.mode.is_substructural() {
@@ -8337,6 +8366,9 @@ fn lower_split_state(
     let base = lower_obj_term(base_raw, ctx)?;
     let body = lower_obj_term(body_raw, ctx)?;
     ctx.charge(m.saturating_add(k1).saturating_add(k2).saturating_add(12))?;
+    charge_non_nominal_struct(&opath, &oinfo, 3, ctx)?;
+    charge_non_nominal_struct(&lpath, &linfo, 1, ctx)?;
+    charge_non_nominal_struct(&rpath, &rinfo, 1, ctx)?;
 
     let outer_binders = if oinfo.is_nominal() { m } else { 1 };
     let left_mult = if linfo.mode.is_substructural() {
@@ -8376,8 +8408,9 @@ fn lower_split_state(
                     if rinfo.is_nominal() {
                         ObjTerm::Var(k2 - 1 - j)
                     } else {
+                        // `R1V-S2-10`: `r_new` sits at `Var(extra_l)` after unpacking nominal `l_new`.
                         ObjTerm::Proj {
-                            expr: Box::new(ObjTerm::Var(0)),
+                            expr: Box::new(ObjTerm::Var(extra_l)),
                             field: rinfo.fields[j].0.clone(),
                         }
                     }
