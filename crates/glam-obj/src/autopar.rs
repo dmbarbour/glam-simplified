@@ -981,6 +981,9 @@ fn verify_confluent_op_laws(obj: &ResolvedObject, base_env: &Env, cop: &Confluen
         return false;
     };
     let mut ind_cache = base_env.clone();
+    for path in obj.slots.keys() {
+        ind_cache.remove(&GlobalKey::slot(path.env_symbol()));
+    }
     for (sp, li) in cone {
         let Ok((kenv, term, contract, _)) = build_layer_kernel_env(obj, &ind_cache, &sp, Some(li))
         else {
@@ -989,7 +992,9 @@ fn verify_confluent_op_laws(obj: &ResolvedObject, base_env: &Env, cop: &Confluen
         if glam_kernel::check(&kenv, &term, &contract).is_err() {
             return false;
         }
-        ind_cache.merge_inductives_from(&kenv);
+        if ind_cache.merge_inductives_from(&kenv).is_err() {
+            return false;
+        }
     }
     true
 }
@@ -1111,6 +1116,9 @@ pub fn compile_cone_layers_to_ir(
         .collect();
     let mut arena = IrArena::new();
     let mut ind_cache = base_env.clone();
+    for path in obj.slots.keys() {
+        ind_cache.remove(&GlobalKey::slot(path.env_symbol()));
+    }
     let mut compiled: BTreeMap<(SlotPath, usize), IrId> = BTreeMap::new();
     let mut queued: HashSet<(SlotPath, usize)> = HashSet::new();
     let mut worklist: Vec<(SlotPath, usize)> = Vec::new();
@@ -1150,7 +1158,12 @@ pub fn compile_cone_layers_to_ir(
         else {
             continue;
         };
-        ind_cache.merge_inductives_from(&new_inds);
+        ind_cache
+            .merge_inductives_from(&new_inds)
+            .map_err(|(name, err)| ObjError::KernelCheckFailed {
+                slot: SlotPath::from_dotted(&name),
+                err,
+            })?;
         compiled.insert((sp.clone(), lidx), root);
 
         // Discover transitive `Slot` and `Layer` references inside `root`.

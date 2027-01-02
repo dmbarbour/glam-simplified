@@ -503,10 +503,20 @@ fn check_resolved(
             }
         }
     }
-    env_with_data.merge_inductives_from(reg_env);
+    env_with_data
+        .merge_inductives_from(reg_env)
+        .map_err(|(name, err)| ObjError::KernelCheckFailed {
+            slot: SlotPath::from_dotted(&name),
+            err,
+        })?;
     if has_data && !schema_explicit_impls.is_empty() {
         let reg_snapshot = reg_env.clone();
-        schema_env.merge_inductives_from(&reg_snapshot);
+        schema_env
+            .merge_inductives_from(&reg_snapshot)
+            .map_err(|(name, err)| ObjError::KernelCheckFailed {
+                slot: SlotPath::from_dotted(&name),
+                err,
+            })?;
     }
     let data_digest = has_data.then(|| data_digest_h.finish());
     let base_env_digest = hash_base_env(base_env);

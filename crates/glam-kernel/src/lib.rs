@@ -10187,8 +10187,420 @@ mod tests {
 
         // 3. R1H-HB-04: `merge_inductives_from` preserves existing inductives even when `other` is empty!
         let empty = Env::new();
-        derived.merge_inductives_from(&empty);
+        derived.merge_inductives_from(&empty).unwrap();
         assert!(derived.get_inductive("BoxSProp").is_some());
         assert!(derived.get_inductive("EqUnit").is_some());
+    }
+
+    #[test]
+    fn audit_r2v_1_erased_capture_absurd_join_and_merge_inductives() {
+        let data_ty = |name: &str, args: Vec<Term>| Term::DataTy {
+            name: name.into(),
+            args,
+        };
+        let ctor_val =
+            |data_name: &str, ctor_idx: usize, type_args: Vec<Term>, fields: Vec<Term>| {
+                Term::Ctor {
+                    data_name: data_name.into(),
+                    ctor_idx,
+                    type_args,
+                    fields,
+                }
+            };
+        let match_data =
+            |scrutinee: Term, motive_arity: usize, ret_ty: Term, arms: Vec<MatchArm>| Term::Match {
+                scrutinee: Box::new(scrutinee),
+                motive_arity,
+                ret_ty: Box::new(ret_ty),
+                arms,
+            };
+
+        // 1. `R2V-S1-01`: Erased `Match` arm / `Let` returning `Sort(Prop)` / `Type 0` MUST NOT
+        //    silently consume a `Usage::One` linear resource (preventing runtime drop in `ErasedIr`).
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "MyBool",
+                vec![],
+                vec![
+                    CtorDecl::new("MyTrue", vec![]),
+                    CtorDecl::new("MyFalse", vec![]),
+                ],
+            )
+            .unwrap();
+            env.register_inductive_group(vec![InductiveSpec {
+                name: "TrueProp".into(),
+                params: vec![],
+                indices: vec![],
+                ctors: vec![CtorDecl::new("TrueVal", vec![])],
+                mode: ResourceMode::UNRESTRICTED,
+                is_prop: true,
+            }])
+            .unwrap();
+            env.register_inductive_with_mode(
+                "LinTok",
+                vec![],
+                vec![CtorDecl::new("MkLin", vec![])],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let my_bool = data_ty("MyBool", vec![]);
+            let lin_tok = data_ty("LinTok", vec![]);
+            let true_prop = data_ty("TrueProp", vec![]);
+            env.insert_opaque(
+                GlobalKey::slot("discharge"),
+                Term::pi(Usage::One, lin_tok.clone(), Term::UnitTy),
+            );
+            env.insert_opaque(
+                GlobalKey::slot("mk_lin"),
+                Term::pi(Usage::Many, Term::UnitTy, lin_tok.clone()),
+            );
+            let t_body = Term::lam(
+                Usage::Many,
+                my_bool.clone(),
+                match_data(
+                    Term::Var(0),
+                    0,
+                    Term::type_u(0),
+                    vec![
+                        MatchArm {
+                            ctor_idx: 0,
+                            field_count: 0,
+                            body: Term::prop(),
+                        },
+                        MatchArm {
+                            ctor_idx: 1,
+                            field_count: 0,
+                            body: Term::UnitTy,
+                        },
+                    ],
+                ),
+            );
+            let t_ty = Term::pi(Usage::Many, my_bool.clone(), Term::type_u(0));
+            check(&env, &t_body, &t_ty).unwrap();
+            env.insert_transparent(GlobalKey::slot("T"), t_ty, t_body);
+
+            // `f : (1 x : LinTok) -> (ω b : MyBool) -> T(b)`:
+            // arm `MyTrue` runs `let _ = discharge x in TrueProp` (type `Sort(Prop)`, erased!).
+            let evil_f = Term::lam(
+                Usage::One,
+                lin_tok.clone(),
+                Term::lam(
+                    Usage::Many,
+                    my_bool.clone(),
+                    match_data(
+                        Term::Var(0),
+                        1,
+                        Term::app(Term::Global(GlobalKey::slot("T")), Term::Var(0)),
+                        vec![
+                            MatchArm {
+                                ctor_idx: 0,
+                                field_count: 0,
+                                body: Term::let_in(
+                                    Usage::Many,
+                                    Term::UnitTy,
+                                    Term::app(
+                                        Term::Global(GlobalKey::slot("discharge")),
+                                        Term::Var(1),
+                                    ),
+                                    true_prop,
+                                ),
+                            },
+                            MatchArm {
+                                ctor_idx: 1,
+                                field_count: 0,
+                                body: Term::app(
+                                    Term::Global(GlobalKey::slot("discharge")),
+                                    Term::Var(1),
+                                ),
+                            },
+                        ],
+                    ),
+                ),
+            );
+            let err = infer_closed(&env, &evil_f).unwrap_err();
+            assert!(
+                matches!(err, KernelError::MultiplicityViolation { .. }),
+                "R2V-S1-01: erased Match arm returning Sort(Prop) must NOT consume LinTok: {err:?}"
+            );
+
+            // Top-level `Let` returning `Type 0` must also reject consuming `LinTok`!
+            let evil_top = Term::let_in(
+                Usage::One,
+                lin_tok,
+                Term::app(Term::Global(GlobalKey::slot("mk_lin")), Term::UnitVal),
+                Term::let_in(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::app(Term::Global(GlobalKey::slot("discharge")), Term::Var(0)),
+                    Term::UnitTy,
+                ),
+            );
+            let err_top = check(&env, &evil_top, &Term::type_u(0)).unwrap_err();
+            assert!(
+                matches!(err_top, KernelError::MultiplicityViolation { .. }),
+                "R2V-S1-01: top-level Let returning Type 0 must NOT consume LinTok: {err_top:?}"
+            );
+        }
+
+        // 2. `R2V-S1-02`: `join_branch_usages` MUST NOT drop `&T` borrow capture, hidden linear
+        //    capture, or `Usage::Zero` runtime usage from an absurd branch!
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "MyBool",
+                vec![],
+                vec![
+                    CtorDecl::new("MyTrue", vec![]),
+                    CtorDecl::new("MyFalse", vec![]),
+                ],
+            )
+            .unwrap();
+            let my_bool = data_ty("MyBool", vec![]);
+            let my_true = ctor_val("MyBool", 0, vec![], vec![]);
+            let my_false = ctor_val("MyBool", 1, vec![], vec![]);
+            env.register_inductive_group(vec![InductiveSpec {
+                name: "IsTrue".into(),
+                params: vec![],
+                indices: vec![(Usage::Zero, my_bool.clone())],
+                ctors: vec![CtorDecl::indexed("IsTrueMk", vec![], vec![my_true.clone()])],
+                mode: ResourceMode::UNRESTRICTED,
+                is_prop: true,
+            }])
+            .unwrap();
+            env.register_inductive_group(vec![InductiveSpec {
+                name: "MaybeFalse".into(),
+                params: vec![],
+                indices: vec![(Usage::Zero, my_bool.clone())],
+                ctors: vec![
+                    CtorDecl::indexed("MkT", vec![], vec![my_true]),
+                    CtorDecl::indexed(
+                        "MkF",
+                        vec![(Usage::Zero, data_ty("IsTrue", vec![my_false.clone()]))],
+                        vec![my_false],
+                    ),
+                ],
+                mode: ResourceMode::UNRESTRICTED,
+                is_prop: false,
+            }])
+            .unwrap();
+            env.register_inductive_with_mode(
+                "UniqBuf",
+                vec![],
+                vec![CtorDecl::new("MkBuf", vec![])],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            let uniq_buf = data_ty("UniqBuf", vec![]);
+            env.insert_opaque(
+                GlobalKey::slot("read_buf"),
+                Term::pi(
+                    Usage::Many,
+                    Term::borrow_ty(uniq_buf.clone()),
+                    Term::u64_ty(),
+                ),
+            );
+            env.insert_opaque(
+                GlobalKey::slot("use_uniq"),
+                Term::pi(Usage::One, uniq_buf.clone(), Term::UnitTy),
+            );
+
+            // (a) `&UniqBuf` borrow escape out of `Borrow.obs` via `LazyVal`!
+            let borrow_escape = Term::lam(
+                Usage::One,
+                uniq_buf.clone(),
+                Term::lam(
+                    Usage::Many,
+                    my_bool.clone(),
+                    Term::lam(
+                        Usage::Many,
+                        data_ty("MaybeFalse", vec![Term::Var(0)]),
+                        Term::borrow(
+                            Term::Var(2),
+                            Term::lazy_val(match_data(
+                                Term::Var(1),
+                                0,
+                                Term::UnitTy,
+                                vec![
+                                    MatchArm {
+                                        ctor_idx: 0,
+                                        field_count: 0,
+                                        body: Term::UnitVal,
+                                    },
+                                    MatchArm {
+                                        ctor_idx: 1,
+                                        field_count: 1,
+                                        body: Term::let_in(
+                                            Usage::Many,
+                                            Term::u64_ty(),
+                                            Term::app(
+                                                Term::Global(GlobalKey::slot("read_buf")),
+                                                Term::Var(1),
+                                            ),
+                                            match_data(Term::Var(1), 0, Term::UnitTy, vec![]),
+                                        ),
+                                    },
+                                ],
+                            )),
+                            Term::pair(
+                                Usage::One,
+                                Term::Var(1),
+                                Term::Var(0),
+                                Term::sigma(
+                                    Usage::One,
+                                    uniq_buf.clone(),
+                                    Term::lazy_ty(Term::UnitTy),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            );
+            let err_bor = infer_closed(&env, &borrow_escape).unwrap_err();
+            assert!(
+                matches!(err_bor, KernelError::SecondClassBorrowEscaped(..)),
+                "R2V-S1-02a: LazyVal capturing &UniqBuf in absurd arm must be rejected: {err_bor:?}"
+            );
+
+            // (b) Hidden `Unique` capture inside absurd arm of `Lam` (trying to stay `UNRESTRICTED`)!
+            let hidden_uniq = Term::lam(
+                Usage::One,
+                uniq_buf.clone(),
+                Term::lam(
+                    Usage::Many,
+                    my_bool.clone(),
+                    Term::lam(
+                        Usage::Many,
+                        data_ty("MaybeFalse", vec![Term::Var(0)]),
+                        Term::let_in(
+                            Usage::Many,
+                            Term::pi(Usage::Many, Term::UnitTy, Term::UnitTy),
+                            Term::lam(
+                                Usage::Many,
+                                Term::UnitTy,
+                                match_data(
+                                    Term::Var(1),
+                                    0,
+                                    Term::UnitTy,
+                                    vec![
+                                        MatchArm {
+                                            ctor_idx: 0,
+                                            field_count: 0,
+                                            body: Term::UnitVal,
+                                        },
+                                        MatchArm {
+                                            ctor_idx: 1,
+                                            field_count: 1,
+                                            body: Term::let_in(
+                                                Usage::Many,
+                                                Term::UnitTy,
+                                                Term::app(
+                                                    Term::Global(GlobalKey::slot("use_uniq")),
+                                                    Term::Var(4),
+                                                ),
+                                                match_data(Term::Var(1), 0, Term::UnitTy, vec![]),
+                                            ),
+                                        },
+                                    ],
+                                ),
+                            ),
+                            Term::app(Term::Global(GlobalKey::slot("use_uniq")), Term::Var(3)),
+                        ),
+                    ),
+                ),
+            );
+            let err_uniq = infer_closed(&env, &hidden_uniq).unwrap_err();
+            assert!(
+                matches!(err_uniq, KernelError::BranchMultiplicityMismatch { .. }),
+                "R2V-S1-02b: absurd arm consuming linear/unique unused in live sibling must fail: {err_uniq:?}"
+            );
+
+            // (c) Runtime use of `Usage::Zero` local inside absurd arm!
+            let zero_use = Term::lam(
+                Usage::Zero,
+                Term::BoolTy,
+                Term::lam(
+                    Usage::Many,
+                    my_bool,
+                    Term::lam(
+                        Usage::Many,
+                        data_ty("MaybeFalse", vec![Term::Var(0)]),
+                        match_data(
+                            Term::Var(0),
+                            0,
+                            Term::UnitTy,
+                            vec![
+                                MatchArm {
+                                    ctor_idx: 0,
+                                    field_count: 0,
+                                    body: Term::UnitVal,
+                                },
+                                MatchArm {
+                                    ctor_idx: 1,
+                                    field_count: 1,
+                                    body: Term::let_in(
+                                        Usage::Many,
+                                        Term::BoolTy,
+                                        Term::prim(PrimOp::BoolNot, vec![Term::Var(3)]),
+                                        match_data(Term::Var(1), 0, Term::UnitTy, vec![]),
+                                    ),
+                                },
+                            ],
+                        ),
+                    ),
+                ),
+            );
+            let err_zero = infer_closed(&env, &zero_use).unwrap_err();
+            assert!(
+                matches!(err_zero, KernelError::MultiplicityViolation { .. }),
+                "R2V-S1-02c: runtime use of Usage::Zero local in absurd arm must fail: {err_zero:?}"
+            );
+        }
+
+        // 3. `R2V-S1-03`: `Env::merge_inductives_from` MUST reject conflicting inductive overwrites
+        //    AND incompatible declaration environments (frozen `allows_large_elim` cross-env smuggling)!
+        {
+            let mut env1 = Env::new();
+            env1.register_inductive(
+                "Inner",
+                vec![],
+                vec![CtorDecl::new("MkI", vec![(Usage::Many, Term::u64_ty())])],
+            )
+            .unwrap();
+            let mut env2 = Env::new();
+            env2.register_inductive_with_mode(
+                "Inner",
+                vec![],
+                vec![CtorDecl::new("MkI", vec![(Usage::Many, Term::u64_ty())])],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            assert!(
+                env1.merge_inductives_from(&env2).is_err(),
+                "R2V-S1-03a: conflicting inductive overwrite MUST be rejected"
+            );
+
+            let mut e_bool = Env::new();
+            e_bool.insert_transparent(GlobalKey::slot("S"), Term::type_u(0), Term::BoolTy);
+            let mut e_prop = Env::new();
+            e_prop.insert_opaque(GlobalKey::slot("S"), Term::prop());
+            e_prop
+                .register_inductive_group(vec![InductiveSpec {
+                    name: "BoxS".into(),
+                    params: vec![],
+                    indices: vec![],
+                    ctors: vec![CtorDecl::new(
+                        "Mk",
+                        vec![(Usage::Zero, Term::Global(GlobalKey::slot("S")))],
+                    )],
+                    mode: ResourceMode::UNRESTRICTED,
+                    is_prop: true,
+                }])
+                .unwrap();
+            assert!(
+                e_bool.merge_inductives_from(&e_prop).is_err(),
+                "R2V-S1-03b: incompatible decl env MUST NOT import frozen allows_large_elim inductive"
+            );
+        }
     }
 }

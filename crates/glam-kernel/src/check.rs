@@ -131,6 +131,13 @@ pub struct InductiveDecl {
     pub allows_large_elim: bool,
 }
 
+fn non_pos_err(name: &str, msg: &str) -> (String, KernelError) {
+    (
+        name.to_string(),
+        KernelError::NonPositiveInductive(name.to_string(), msg.into()),
+    )
+}
+
 fn large_elim_ok(env: &Env, d: &InductiveDecl) -> bool {
     let [ctor] = d.ctors.as_slice() else {
         return !d.is_prop || d.ctors.is_empty();
@@ -207,9 +214,31 @@ impl Env {
     ) -> Result<(), KernelError> {
         self.register_inductive_with_mode(name, params, ctors, ResourceMode::UNRESTRICTED)
     }
-    pub fn merge_inductives_from(&mut self, other: &Env) {
-        self.inductives
-            .extend(other.inductives.iter().map(|(k, v)| (k.clone(), v.clone())));
+    /// Monotonically merge inductives from `other` into `self` (`R1H-HB-04`, `R2V-S1-03`).
+    pub fn merge_inductives_from(&mut self, other: &Env) -> Result<(), (String, KernelError)> {
+        let mut to_add = Vec::new();
+        for (k, v) in &other.inductives {
+            match self.inductives.get(k) {
+                Some(e) if e == v => {}
+                Some(_) => return Err(non_pos_err(k, "conflicting inductive merge")),
+                None => to_add.push((k, v)),
+            }
+        }
+        if to_add.is_empty() {
+            return Ok(());
+        }
+        if !self.decls.iter().all(|(g, sd)| {
+            other
+                .decls
+                .get(g)
+                .is_some_and(|od| sd.ty == od.ty && (sd.body.is_none() || sd.body == od.body))
+        }) {
+            return Err(non_pos_err(to_add[0].0, "incompatible decl env in merge"));
+        }
+        for (k, v) in to_add {
+            self.inductives.insert(k.clone(), v.clone());
+        }
+        Ok(())
     }
 
     /// Atomically replace an already-registered inductive SCC (`R16-HC-05`); rejects if any
@@ -224,7 +253,7 @@ impl Env {
             return Ok(());
         }
         let gnames: BTreeSet<&str> = group.iter().map(|s| s.name.as_str()).collect();
-        let term_mentions_group = |t: &Term| -> bool {
+        let mentions = |t: &Term| {
             term_any(
                 t,
                 0,
@@ -232,14 +261,10 @@ impl Env {
             )
         };
         for (k, dl) in &self.decls {
-            if term_mentions_group(&dl.ty) || dl.body.as_ref().is_some_and(term_mentions_group) {
-                let name = format!("{k:?}");
-                return Err((
-                    name.clone(),
-                    KernelError::NonPositiveInductive(
-                        name,
-                        "inductive has existing declaration dependents".into(),
-                    ),
+            if mentions(&dl.ty) || dl.body.as_ref().is_some_and(mentions) {
+                return Err(non_pos_err(
+                    &format!("{k:?}"),
+                    "inductive has existing declaration dependents",
                 ));
             }
         }
@@ -257,16 +282,8 @@ impl Env {
                         .iter()
                         .flat_map(|c| c.fields.iter().map(|(_, f)| f).chain(&c.ret_indices)),
                 );
-            for t in terms {
-                if term_mentions_group(t) {
-                    return Err((
-                        other.clone(),
-                        KernelError::NonPositiveInductive(
-                            other.clone(),
-                            "inductive has existing dependents".into(),
-                        ),
-                    ));
-                }
+            if terms.into_iter().any(mentions) {
+                return Err(non_pos_err(other, "inductive has existing dependents"));
             }
         }
         let saved: Vec<(String, InductiveDecl)> = group
@@ -2331,6 +2348,24 @@ impl Drop for DepthGuard {
     }
 }
 
+fn check_erased_node_capture(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    mode: Usage,
+    ty: &Term,
+    u: &UsageVec,
+    label: &str,
+) -> Result<(), KernelError> {
+    if mode == Usage::Zero || !u.uses.iter().any(|&x| x != Usage::Zero) {
+        return Ok(());
+    }
+    let s = match whnf(env, ty, DEFAULT_FUEL)? {
+        Term::Sort(_) => Sort::TYPE0,
+        _ => ensure_sort(env, ctx, ty)?,
+    };
+    forbid_prop_runtime_capture(env, ctx, mode, ty, s, u, label)
+}
+
 /// Core bidirectional/synthesis QTT judgment with stratified sorts:
 /// `Γ ⊢ term : ty` consuming `UsageVec` when evaluated at ambient usage `mode`.
 fn infer(
@@ -2340,6 +2375,9 @@ fn infer(
     mode: Usage,
 ) -> Result<(Term, UsageVec), KernelError> {
     let res = infer_dispatch(env, ctx, term, mode)?;
+    // `R2V-S1-01`: centrally reject runtime linear/unique/second-class captures on EVERY
+    // erased (`Prop`/`Type u`/`... -> Type u`) node before `classify_and_record_node`.
+    check_erased_node_capture(env, ctx, mode, &res.0, &res.1, "Erased")?;
     classify_and_record_node(env, ctx, term, &res.0, mode)?;
     Ok(res)
 }
@@ -2431,9 +2469,6 @@ fn infer_dispatch(
                 let (bt, bu) = infer(env, ctx, body, mode)?;
                 let s2 = ensure_sort(env, ctx, &bt)?;
                 ensure_no_borrow(s2, "Lam.return", &bt)?;
-                // `BUG-K1`: forbid runtime capture of non-Prop linear/unique vars (both outer vars
-                // under `Borrow -> Prop` `Comp(0)` lambdas and the param itself) inside a `Prop` body.
-                forbid_prop_runtime_capture(env, ctx, mode, &bt, s2, &bu, "Prop.Lam")?;
                 Ok((bt, s2, bu))
             })?;
             let param_used = body_u.pop_last();
@@ -2631,6 +2666,7 @@ fn infer_let_chain(
                 body_ty = next_ty;
                 body_ty_closed = closed || is_base_closed(&body_ty);
             }
+            check_erased_node_capture(env, ctx, mode, &body_ty, &acc_u, "Erased.Let")?;
             classify_and_record_node(env, ctx, let_node, &body_ty, mode)?;
         }
         Ok((body_ty, acc_u))
@@ -2684,7 +2720,6 @@ fn infer_complex(
         Term::LetPair { pair, body } => {
             let (pair_ty, pair_u) = infer(env, ctx, pair, mode)?;
             let pair_s = ensure_sort(env, ctx, &pair_ty)?;
-            forbid_prop_runtime_capture(env, ctx, mode, &pair_ty, pair_s, &pair_u, "LetPair.pair")?;
             let (fst_mult, fst_ty, snd_ty) = expect_sigma(env, &pair_ty)?;
             let s1 = ensure_sort(env, ctx, &fst_ty)?;
             ensure_binding_mult(fst_mult, &fst_ty, s1)?;
@@ -2767,7 +2802,6 @@ fn infer_complex(
             let (ty, mut u) = infer(env, ctx, expr, mode)?;
             let s = ensure_sort(env, ctx, &ty)?;
             ensure_first_order(s, "LazyVal", &ty)?;
-            forbid_prop_runtime_capture(env, ctx, mode, &ty, s, &u, "LazyVal.Prop")?;
             check_captured_ctx_entries(env, ctx, &u, false, "LazyVal.capture")?;
             u.absurd = false;
             Ok((Term::lazy_ty(ty), u))
@@ -2858,9 +2892,12 @@ fn infer_data_and_effects(
             // Allow matching on `Usage::Zero` `Prop`-sorted inductives (e.g. `~acc : Acc`, `~e : Empty`).
             let (scrut_ty, mut scrut_u) = match infer(env, ctx, scrutinee, mode) {
                 Ok(pair) => pair,
-                Err(orig_err @ KernelError::MultiplicityViolation { .. })
-                    if mode != Usage::Zero =>
-                {
+                Err(
+                    orig_err @ KernelError::MultiplicityViolation {
+                        declared: Usage::Zero,
+                        ..
+                    },
+                ) if mode != Usage::Zero => {
                     let (zt, _) = infer(env, ctx, scrutinee, Usage::Zero)?;
                     let (_, inner_z) = unwrap_borrow(env, &zt)?;
                     if let Term::DataTy { name, .. } = &inner_z
@@ -3046,7 +3083,7 @@ fn infer_data_and_effects(
         } => {
             let q = index_params.len();
             let fn_ty = build_rec_fn_ty(index_params, *mult, arg_ty, ret_ty);
-            let fn_s = ensure_sort(env, ctx, &fn_ty)?;
+            let _ = ensure_sort(env, ctx, &fn_ty)?;
             let (rec_ind_name, arg_s) = with_ctx_rollback(ctx, |ctx| {
                 for (im, ity) in index_params {
                     ctx.push(LocalEntry {
@@ -3064,10 +3101,6 @@ fn infer_data_and_effects(
             let mut body_u =
                 with_rec_locals(ctx, index_params, *mult, mode, arg_ty, ret_ty, |ctx| {
                     let (body_ty, mut body_u) = infer(env, ctx, body, mode)?;
-                    let body_s = ensure_sort(env, ctx, &body_ty)?;
-                    forbid_prop_runtime_capture(
-                        env, ctx, mode, &body_ty, body_s, &body_u, "Prop.Rec",
-                    )?;
                     check_mult_absurd(n + 1 + q, mode * *mult, body_u.pop_last(), body_u.absurd)?;
                     for (j, (im, _)) in index_params.iter().enumerate().rev() {
                         check_mult_absurd(n + 1 + j, mode * *im, body_u.pop_last(), body_u.absurd)?;
@@ -3088,7 +3121,6 @@ fn infer_data_and_effects(
                     check_mult(i, e.mult, Usage::Many)?;
                 }
             }
-            forbid_prop_runtime_capture(env, ctx, mode, &fn_ty, fn_s, &body_u, "Prop.Rec")?;
             record_arg_flags(term, *mult == Usage::Zero, *mult == Usage::One, arg_s);
             Ok((fn_ty, body_u))
         }
@@ -3096,15 +3128,6 @@ fn infer_data_and_effects(
         Term::Borrow { target, obs, cont } => {
             let (target_ty, target_u) = infer(env, ctx, target, mode)?;
             let target_s = ensure_sort(env, ctx, &target_ty)?;
-            forbid_prop_runtime_capture(
-                env,
-                ctx,
-                mode,
-                &target_ty,
-                target_s,
-                &target_u,
-                "Borrow.target",
-            )?;
             let borrow_ty = borrow_wrap(whnf(env, &target_ty, DEFAULT_FUEL)?);
             let (obs_ty, mut obs_u) = with_local(ctx, mode * Usage::Many, borrow_ty, |ctx| {
                 infer(env, ctx, obs, mode)
@@ -3119,15 +3142,6 @@ fn infer_data_and_effects(
             let obs_ty_outer = shift_bounded(&obs_ty, -1, 0)?;
             let obs_s = ensure_sort(env, ctx, &obs_ty_outer)?;
             ensure_first_order(obs_s, "Borrow.obs", &obs_ty_outer)?;
-            forbid_prop_runtime_capture(
-                env,
-                ctx,
-                mode,
-                &obs_ty_outer,
-                obs_s,
-                &obs_u,
-                "Borrow.obs",
-            )?;
             let target_use = if copy_status(env, ctx, &target_ty, target_s)?.is_copyable() {
                 mode * Usage::Many
             } else {
@@ -3210,60 +3224,50 @@ fn sigma_snd_usage(
     }
 }
 
-fn ensure_no_absurd_linear_dup(ctx: &[LocalEntry], u: &UsageVec) -> Result<(), KernelError> {
-    for (i, e) in ctx.iter().enumerate() {
-        if e.mult == Usage::One && u.uses[i] == Usage::Many {
-            return check_mult(i, Usage::One, Usage::Many);
-        }
-    }
-    Ok(())
-}
-
 fn join_branch_usages(
     ctx: &[LocalEntry],
     u1: &UsageVec,
     u2: &UsageVec,
 ) -> Result<UsageVec, KernelError> {
-    match (u1.absurd, u2.absurd) {
-        (true, false) => {
-            ensure_no_absurd_linear_dup(ctx, u1)?;
-            Ok(u2.clone())
-        }
-        (false, true) => {
-            ensure_no_absurd_linear_dup(ctx, u2)?;
-            Ok(u1.clone())
-        }
-        (true, true) => Ok(UsageVec {
-            uses: u1
-                .uses
-                .iter()
-                .zip(&u2.uses)
-                .map(|(&a, &b)| a.max(b))
-                .collect(),
-            absurd: true,
-        }),
-        (false, false) => {
-            let joined = ctx
-                .iter()
+    let uses = match (u1.absurd, u2.absurd) {
+        (true, true) => u1
+            .uses
+            .iter()
+            .zip(&u2.uses)
+            .map(|(&a, &b)| a.max(b))
+            .collect(),
+        (a1, a2) => {
+            let mismatch = || KernelError::BranchMultiplicityMismatch {
+                then_usage: u1.uses.clone(),
+                else_usage: u2.uses.clone(),
+            };
+            ctx.iter()
                 .enumerate()
                 .map(|(i, e)| {
                     let (a, b) = (u1.uses[i], u2.uses[i]);
-                    if e.mult == Usage::One && a != b {
-                        Err(KernelError::BranchMultiplicityMismatch {
-                            then_usage: u1.uses.clone(),
-                            else_usage: u2.uses.clone(),
-                        })
+                    if !a1 && !a2 {
+                        if e.mult == Usage::One && a != b {
+                            return Err(mismatch());
+                        }
                     } else {
-                        Ok(a.max(b))
+                        let (ua, ul) = if a1 { (a, b) } else { (b, a) };
+                        if e.mult == Usage::Zero && ua != Usage::Zero {
+                            check_mult(i, Usage::Zero, ua)?;
+                        } else if e.mult == Usage::One && ua == Usage::Many {
+                            check_mult(i, Usage::One, Usage::Many)?;
+                        } else if e.mult == Usage::One && ul == Usage::Zero && ua != Usage::Zero {
+                            return Err(mismatch());
+                        }
                     }
+                    Ok(a.max(b))
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(UsageVec {
-                uses: joined,
-                absurd: false,
-            })
+                .collect::<Result<Vec<_>, _>>()?
         }
-    }
+    };
+    Ok(UsageVec {
+        uses,
+        absurd: u1.absurd && u2.absurd,
+    })
 }
 
 fn charge_fuel_and_step(fuel: &mut usize, cost: usize) -> Result<(), KernelError> {
