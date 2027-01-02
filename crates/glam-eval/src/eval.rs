@@ -27,9 +27,11 @@ use glam_kernel::{
     eval_mul_wide, eval_sub_borrow,
 };
 use glam_obj::{
-    IrArena, IrId, IrNode, IrOwn, IrStatic, ResolvedObject, ResolvedSlot, SlotPath,
-    build_term_kernel_env, compile_layer_to_ir_with_ind_cache, compile_term_to_ir,
-    is_statically_erased_contract, lower_untyped_layer_to_ir, lower_untyped_term_to_ir,
+    ArrayPatchSpec, AutoParConfig, AutoParProgram, AutoParStats, IrArena, IrId, IrNode, IrOwn,
+    IrStatic, JoinPlan, ProjPlan, ResolvedObject, ResolvedSlot, SlotPath, StateRetShape, SymBound,
+    build_term_kernel_env, compile_and_autopar_slot, compile_layer_to_ir_with_ind_cache,
+    compile_term_to_ir, is_statically_erased_contract, lower_untyped_layer_to_ir,
+    lower_untyped_term_to_ir,
 };
 
 use crate::arena::{ArenaStats, ArenaTracker, symbolic_node_count_with_work};
@@ -94,13 +96,29 @@ pub fn std_eval_env() -> Env {
 #[derive(Debug)]
 pub struct CompiledIr {
     pub arena: IrArena,
+    /// Optional local slot/layer roots rewritten inside this arena (e.g., whole-cone `autopar`).
+    local_slots: HashMap<String, IrId>,
+    local_layers: HashMap<(String, u32), IrId>,
     statics: Vec<OnceLock<Value>>,
 }
 
 impl CompiledIr {
     pub fn new(arena: IrArena) -> Arc<Self> {
+        Self::with_local_roots(arena, HashMap::new(), HashMap::new())
+    }
+
+    pub fn with_local_roots(
+        arena: IrArena,
+        local_slots: HashMap<String, IrId>,
+        local_layers: HashMap<(String, u32), IrId>,
+    ) -> Arc<Self> {
         let statics = (0..arena.statics.len()).map(|_| OnceLock::new()).collect();
-        Arc::new(Self { arena, statics })
+        Arc::new(Self {
+            arena,
+            local_slots,
+            local_layers,
+            statics,
+        })
     }
 
     /// Materialize an immutable constant entry from `arena.statics` (memoized via `OnceLock`).
@@ -530,6 +548,109 @@ impl ObjectEvaluator {
         self.eval_ir_apply(arena, root, Vec::new())
     }
 
+    /// Execute a whole-cone `AutoParProgram` (with local rewritten `Slot`/`Layer` roots),
+    /// optionally applying first-order `args`.
+    pub fn eval_autopar_program(
+        self: &Arc<Self>,
+        prog: AutoParProgram,
+        args: Vec<Value>,
+    ) -> Result<Value, EvalError> {
+        let unit = CompiledIr::with_local_roots(prog.arena, prog.slot_roots, prog.layer_roots);
+        let mut task_live = 0usize;
+        let mut frame = Vec::new();
+        let slot = self.eval_trampoline(
+            unit,
+            prog.entry_root,
+            &mut frame,
+            0,
+            true,
+            0,
+            &mut task_live,
+        )?;
+        if args.is_empty() {
+            slot.into_value()
+        } else {
+            self.invoke_sc(&slot, args, 0, &mut task_live)
+        }
+    }
+
+    /// Compile `path`'s reachable cone with static opportunistic auto-parallelism (`glam-obj::autopar`)
+    /// and execute the resulting `IrNode::ParState`-scheduled IR, returning `(value, AutoParStats)`.
+    pub fn eval_slot_autopar(
+        self: &Arc<Self>,
+        path: &SlotPath,
+        cfg: AutoParConfig,
+    ) -> Result<(Value, AutoParStats), EvalError> {
+        let base_snap = self
+            .base_env
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let prog = compile_and_autopar_slot(&self.object, &base_snap, path, cfg)
+            .map_err(|e| EvalError::TypeError(format!("autopar compile failed: {e}")))?;
+        let stats = prog.stats.clone();
+        let val = self.eval_autopar_program(prog, Vec::new())?;
+        Ok((val, stats))
+    }
+
+    /// Evaluate a slot or explicit layer, preferring locally rewritten roots inside `unit`
+    /// (for whole-cone `AutoParProgram`s) before falling back to `self.eval_slot_or_layer`.
+    fn eval_unit_slot_or_layer(
+        self: &Arc<Self>,
+        unit: &Arc<CompiledIr>,
+        slot_name: &str,
+        layer: Option<u32>,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<EnvSlot, EvalError> {
+        let local_hit = match layer {
+            None => unit.local_slots.get(slot_name).copied(),
+            Some(l) => unit.local_layers.get(&(slot_name.to_string(), l)).copied(),
+        };
+        if let Some(root) = local_hit {
+            if depth >= MAX_EVAL_DEPTH {
+                return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+            }
+            match unit.arena.node(root) {
+                IrNode::Erased => return Ok(EnvSlot::val(Value::Erased)),
+                IrNode::Lam { .. } | IrNode::Rec { .. } => {
+                    return Ok(EnvSlot::Closure {
+                        unit: Arc::clone(unit),
+                        node: root,
+                        env: Arc::from([]),
+                        applied: Vec::new(),
+                    });
+                }
+                IrNode::Builtin(BuiltinId::DirEmpty) => {
+                    return Ok(EnvSlot::val(Value::dir(Dir::new())));
+                }
+                IrNode::Builtin(b) => {
+                    if is_erased_proof_builtin(b) || b == BuiltinId::Quot {
+                        return Ok(EnvSlot::val(Value::Erased));
+                    }
+                    return Ok(EnvSlot::PartialBuiltin {
+                        builtin: b,
+                        args: Vec::new(),
+                    });
+                }
+                _ => {
+                    let mut frame = Vec::new();
+                    return self.eval_trampoline(
+                        Arc::clone(unit),
+                        root,
+                        &mut frame,
+                        0,
+                        true,
+                        depth + 1,
+                        task_live,
+                    );
+                }
+            }
+        }
+        let sp = SlotPath::from_dotted(slot_name);
+        self.eval_slot_or_layer(&sp, layer, depth, task_live)
+    }
+
     /// Evaluate a slot (or explicit cooperative layer `Some(idx)`) returning an `EnvSlot`
     /// (so function slots return `EnvSlot::Closure` in `O(1)` without escaping as `Value`).
     fn eval_slot_or_layer(
@@ -848,12 +969,22 @@ impl ObjectEvaluator {
                         return Self::read_env_var(env, frame_base, idx as usize);
                     }
                     IrNode::Slot(sid) => {
-                        let sp = SlotPath::from_dotted(unit.arena.string(sid));
-                        return self.eval_slot_or_layer(&sp, None, depth, task_live);
+                        return self.eval_unit_slot_or_layer(
+                            &unit,
+                            unit.arena.string(sid),
+                            None,
+                            depth,
+                            task_live,
+                        );
                     }
                     IrNode::Layer { slot, layer } => {
-                        let sp = SlotPath::from_dotted(unit.arena.string(slot));
-                        return self.eval_slot_or_layer(&sp, Some(layer), depth, task_live);
+                        return self.eval_unit_slot_or_layer(
+                            &unit,
+                            unit.arena.string(slot),
+                            Some(layer),
+                            depth,
+                            task_live,
+                        );
                     }
                     IrNode::Builtin(BuiltinId::DirEmpty) => {
                         return Ok(EnvSlot::val(Value::dir(Dir::new())));
@@ -1125,6 +1256,21 @@ impl ObjectEvaluator {
                         }
                         self.arena.rewind(task_live, mark);
                         node = fallback;
+                    }
+                    IrNode::ParState { plan } => {
+                        let (merged_state, side_rets, state_own, side_owns, cont) =
+                            self.eval_par_state(&unit, plan, env, frame_base, depth, task_live)?;
+                        env.push(EnvSlot::Val {
+                            val: merged_state,
+                            linear: state_own == IrOwn::Move,
+                        });
+                        for (sv, sown) in side_rets.into_iter().zip(side_owns) {
+                            env.push(EnvSlot::Val {
+                                val: sv,
+                                linear: sown == IrOwn::Move,
+                            });
+                        }
+                        node = cont;
                     }
                     IrNode::App { fun, args, is_tail } => {
                         let arg_ids: Vec<IrId> = unit.arena.id_slice(args).to_vec();
@@ -2259,6 +2405,490 @@ impl ObjectEvaluator {
         }
         Ok((out, total))
     }
+
+    /// Execute one statically inferred opportunistic parallel wave (`IrNode::ParState`):
+    /// 1. Destructively project the incoming state into per-branch placeholder states
+    ///    (`Value::Erased` in untouched fields — zero `Arc` sharing of exclusive unique fields —
+    ///    and confluent identity `empty` in non-first confluent fields).
+    /// 2. Execute all branches via `std::thread::scope` (or sequentially under `threads == 1`).
+    /// 3. Deterministically stitch the joined state left-to-right (`KeepInput`, `TakeBranch`,
+    ///    `ConfluentFold`, `ArrayDisjointMerge`, `StitchCtor`) and return `(merged_state, side_rets)`.
+    #[allow(clippy::type_complexity)]
+    fn eval_par_state(
+        self: &Arc<Self>,
+        unit: &Arc<CompiledIr>,
+        plan_id: u32,
+        env: &mut Vec<EnvSlot>,
+        frame_base: usize,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<(Value, Vec<Value>, IrOwn, Vec<IrOwn>, IrId), EvalError> {
+        let plan = unit.arena.par_plan(plan_id).clone();
+        let state_in = self.eval_sub_val(unit, plan.state_in, env, frame_base, depth, task_live)?;
+
+        // Evaluate confluent identity elements once before branching.
+        let mut empties = Vec::with_capacity(plan.empty_slots.len());
+        for &esid in &plan.empty_slots {
+            let ev = self
+                .eval_unit_slot_or_layer(unit, unit.arena.string(esid), None, depth + 1, task_live)?
+                .into_value()?;
+            empties.push(ev);
+        }
+
+        let proj_refs: Vec<&ProjPlan> = plan.branches.iter().map(|b| &b.input_proj).collect();
+        let (preserved, branch_states) =
+            project_all_branches(&unit.arena, state_in, &proj_refs, &empties, &plan.join)?;
+
+        // Build pruned worker environments (`[pruned_outer..., projected_state]`).
+        let outer_slice = &env[frame_base..];
+        let outer_len = outer_slice.len();
+        let mut tasks: Vec<(IrId, Vec<EnvSlot>, StateRetShape)> =
+            Vec::with_capacity(plan.branches.len());
+        for (br, br_state) in plan.branches.iter().zip(branch_states) {
+            let mut br_env = vec![EnvSlot::val(Value::Erased); outer_len];
+            for &db in &br.free_outer_vars {
+                if let Ok(pos) = db_pos(outer_len, db as usize) {
+                    br_env[pos] = outer_slice[pos].clone();
+                }
+            }
+            if outer_len >= 16 {
+                self.charge_steps(outer_len / 16)?;
+            }
+            br_env.push(EnvSlot::Val {
+                val: br_state,
+                linear: br.branch_state_own == IrOwn::Move,
+            });
+            tasks.push((br.expr, br_env, br.ret_shape));
+        }
+
+        let k = tasks.len();
+        let guard = self.acquire_worker_slots(k.saturating_sub(1));
+        let raw_results: Vec<Value> = if guard.reserved > 0 && k >= 2 {
+            let mut it = tasks.into_iter();
+            let (e0, mut env0, _) = it.next().unwrap();
+            let rest: Vec<(IrId, Vec<EnvSlot>, StateRetShape)> = it.collect();
+            let (r0, rest_res) = thread::scope(|s| {
+                let mut handles = Vec::with_capacity(rest.len());
+                for (expr, mut br_env, _) in rest {
+                    let me = Arc::clone(self);
+                    let u = Arc::clone(unit);
+                    handles.push(s.spawn(move || {
+                        let mut wl = 0usize;
+                        let r = me
+                            .eval_trampoline(u, expr, &mut br_env, 0, true, depth + 1, &mut wl)
+                            .and_then(EnvSlot::into_value);
+                        (r, wl)
+                    }));
+                }
+                let r0 = self
+                    .eval_trampoline(
+                        Arc::clone(unit),
+                        e0,
+                        &mut env0,
+                        0,
+                        true,
+                        depth + 1,
+                        task_live,
+                    )
+                    .and_then(EnvSlot::into_value);
+                let mut rest_out = Vec::with_capacity(handles.len());
+                for h in handles {
+                    rest_out.push(h.join().unwrap_or_else(|_| {
+                        (
+                            Err(EvalError::PrimOpError("par_state worker panicked".into())),
+                            0,
+                        )
+                    }));
+                }
+                (r0, rest_out)
+            });
+            let mut out = Vec::with_capacity(k);
+            out.push(r0?);
+            for (r, wl) in rest_res {
+                *task_live = task_live.saturating_add(wl);
+                out.push(r?);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(k);
+            for (expr, mut br_env, _) in tasks {
+                let v = self
+                    .eval_trampoline(
+                        Arc::clone(unit),
+                        expr,
+                        &mut br_env,
+                        0,
+                        true,
+                        depth + 1,
+                        task_live,
+                    )?
+                    .into_value()?;
+                out.push(v);
+            }
+            out
+        };
+
+        let mut branch_states_out: Vec<Option<Value>> = Vec::with_capacity(k);
+        let mut side_rets: Vec<Value> = Vec::with_capacity(plan.side_owns.len());
+        for (val, br) in raw_results.into_iter().zip(plan.branches.iter()) {
+            match br.ret_shape {
+                StateRetShape::Direct => branch_states_out.push(Some(val)),
+                StateRetShape::PairFst => {
+                    let Some((st, side)) = val.into_pair() else {
+                        return Err(EvalError::TypeError(
+                            "ParState PairFst branch did not return Pair".into(),
+                        ));
+                    };
+                    branch_states_out.push(Some(st));
+                    side_rets.push(side);
+                }
+            }
+        }
+
+        let merged = self.stitch_joined_state(
+            unit,
+            &plan.join,
+            preserved,
+            &mut branch_states_out,
+            &env[frame_base..],
+            depth + 1,
+            task_live,
+        )?;
+        Ok((merged, side_rets, plan.state_own, plan.side_owns, plan.cont))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stitch_joined_state(
+        self: &Arc<Self>,
+        unit: &Arc<CompiledIr>,
+        join: &JoinPlan,
+        preserved: Option<Value>,
+        branch_outs: &mut [Option<Value>],
+        outer_env: &[EnvSlot],
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<Value, EvalError> {
+        match join {
+            JoinPlan::KeepInput => Ok(preserved.unwrap_or(Value::Erased)),
+            JoinPlan::TakeBranch(bi) => Ok(branch_outs[*bi].take().unwrap_or(Value::Erased)),
+            JoinPlan::ConfluentFold { op_slot, branches } => {
+                let op_fn = self.eval_unit_slot_or_layer(
+                    unit,
+                    unit.arena.string(*op_slot),
+                    None,
+                    depth,
+                    task_live,
+                )?;
+                let mut iter = branches.iter();
+                let first_bi = *iter
+                    .next()
+                    .ok_or_else(|| EvalError::TypeError("empty ConfluentFold join".into()))?;
+                let mut acc = branch_outs[first_bi].take().unwrap_or(Value::Erased);
+                for &bi in iter {
+                    let rhs = branch_outs[bi].take().unwrap_or(Value::Erased);
+                    acc = self.invoke_sc(&op_fn, vec![acc, rhs], depth, task_live)?;
+                }
+                Ok(acc)
+            }
+            JoinPlan::ArrayDisjointMerge {
+                base_branch,
+                patches,
+            } => {
+                let base_v = branch_outs[*base_branch].take().ok_or_else(|| {
+                    EvalError::TypeError("missing base branch in ArrayDisjointMerge".into())
+                })?;
+                let Some(mut base_arc) = base_v.into_array() else {
+                    return Err(EvalError::TypeError(
+                        "ArrayDisjointMerge expected Array base".into(),
+                    ));
+                };
+                let dst_buf = Arc::make_mut(&mut base_arc);
+                for (bi, spec) in patches {
+                    let src_v = branch_outs[*bi].take().ok_or_else(|| {
+                        EvalError::TypeError("missing patch branch in ArrayDisjointMerge".into())
+                    })?;
+                    let Some(src_arc) = src_v.into_array() else {
+                        return Err(EvalError::TypeError(
+                            "ArrayDisjointMerge expected Array patch".into(),
+                        ));
+                    };
+                    apply_array_patch(dst_buf, &src_arc, spec, outer_env)?;
+                }
+                Ok(Value::Array(base_arc))
+            }
+            JoinPlan::StitchCtor {
+                data,
+                ctor_idx,
+                fields,
+            } => {
+                let arity = fields.len();
+                let mut pres_fields: Vec<Option<Value>> = match preserved {
+                    Some(v) if !v.is_erased() => {
+                        let Some((_, _, fs)) = v.into_data() else {
+                            return Err(EvalError::TypeError(
+                                "StitchCtor preserved input expected Data".into(),
+                            ));
+                        };
+                        fs.into_iter().map(Some).collect()
+                    }
+                    _ => vec![None; arity],
+                };
+                let k = branch_outs.len();
+                let mut br_fields: Vec<Vec<Option<Value>>> = vec![vec![None; k]; arity];
+                for (bi, opt_v) in branch_outs.iter_mut().enumerate() {
+                    if let Some(v) = opt_v.take()
+                        && !v.is_erased()
+                    {
+                        let Some((_, _, fs)) = v.into_data() else {
+                            return Err(EvalError::TypeError(
+                                "StitchCtor branch output expected Data".into(),
+                            ));
+                        };
+                        if fs.len() != arity {
+                            return Err(EvalError::TypeError(format!(
+                                "StitchCtor field arity mismatch: got {}, expected {arity}",
+                                fs.len()
+                            )));
+                        }
+                        for (fi, fv) in fs.into_iter().enumerate() {
+                            br_fields[fi][bi] = Some(fv);
+                        }
+                    }
+                }
+                let mut out_fields = Vec::with_capacity(arity);
+                for (fi, fjoin) in fields.iter().enumerate() {
+                    let pf = pres_fields.get_mut(fi).and_then(Option::take);
+                    out_fields.push(self.stitch_joined_state(
+                        unit,
+                        fjoin,
+                        pf,
+                        &mut br_fields[fi],
+                        outer_env,
+                        depth,
+                        task_live,
+                    )?);
+                }
+                self.arena.alloc_symbolic(task_live, 1);
+                Ok(Value::data(
+                    unit.arena.string(*data).as_ref(),
+                    *ctor_idx as usize,
+                    out_fields,
+                ))
+            }
+        }
+    }
+}
+
+/// Destructively project an incoming `Value` across all parallel branches in one pass:
+/// moves uniquely owned `ExclusiveWrite` fields with `Arc::strong_count == 1` (zero copies!),
+/// inserts `Value::Erased` in `Untouched` slots, and inserts confluent identity `empty` in
+/// non-first `ConfluentWrite` slots.
+fn project_all_branches(
+    arena: &IrArena,
+    input: Value,
+    plans: &[&ProjPlan],
+    empties: &[Value],
+    join: &JoinPlan,
+) -> Result<(Option<Value>, Vec<Value>), EvalError> {
+    let k = plans.len();
+    let keep_input = join.needs_input();
+    if plans.iter().all(|p| matches!(p, ProjPlan::Erase)) {
+        return Ok((keep_input.then_some(input), vec![Value::Erased; k]));
+    }
+    if let Some((data, ctor_idx, arity)) = plans.iter().find_map(|p| match p {
+        ProjPlan::Ctor {
+            data,
+            ctor_idx,
+            fields,
+        } => Some((*data, *ctor_idx, fields.len())),
+        _ => None,
+    }) {
+        let Some((_, _, in_fields)) = input.into_data() else {
+            return Err(EvalError::TypeError(
+                "ParState Ctor projection expected Data".into(),
+            ));
+        };
+        if in_fields.len() != arity {
+            return Err(EvalError::TypeError(format!(
+                "ParState Ctor projection arity mismatch: got {}, expected {arity}",
+                in_fields.len()
+            )));
+        }
+        let join_fields = match join {
+            JoinPlan::StitchCtor { fields, .. } if fields.len() == arity => Some(fields.as_slice()),
+            _ => None,
+        };
+        let mut pres_fields: Option<Vec<Value>> = keep_input.then(|| Vec::with_capacity(arity));
+        let mut per_branch_fields: Vec<Option<Vec<Value>>> = plans
+            .iter()
+            .map(|p| match p {
+                ProjPlan::Erase => None,
+                _ => Some(Vec::with_capacity(arity)),
+            })
+            .collect();
+        for (fi, fv) in in_fields.into_iter().enumerate() {
+            let sub_plans: Vec<&ProjPlan> = plans
+                .iter()
+                .map(|p| match p {
+                    ProjPlan::Ctor { fields, .. } => &fields[fi],
+                    ProjPlan::Erase => &ProjPlan::Erase,
+                    other => other,
+                })
+                .collect();
+            let sub_join = join_fields.map_or(join, |fs| &fs[fi]);
+            let (pf, bfs) = project_all_branches(arena, fv, &sub_plans, empties, sub_join)?;
+            if let Some(ref mut pvec) = pres_fields {
+                pvec.push(pf.unwrap_or(Value::Erased));
+            }
+            for (bi, bv) in bfs.into_iter().enumerate() {
+                if let Some(ref mut bvec) = per_branch_fields[bi] {
+                    bvec.push(bv);
+                }
+            }
+        }
+        let name = arena.string(data).as_ref();
+        let preserved = pres_fields.map(|fs| Value::data(name, ctor_idx as usize, fs));
+        let br_vals: Vec<Value> = per_branch_fields
+            .into_iter()
+            .map(|opt| match opt {
+                None => Value::Erased,
+                Some(fs) => Value::data(name, ctor_idx as usize, fs),
+            })
+            .collect();
+        return Ok((preserved, br_vals));
+    }
+
+    // Leaf projection: count how many consumers actually need the incoming `input` value!
+    let mut need_input = usize::from(keep_input);
+    for p in plans {
+        if matches!(p, ProjPlan::MoveOrClone) {
+            need_input += 1;
+        }
+    }
+    let mut input_opt = Some(input);
+    let mut take_or_clone = |rem: &mut usize| -> Value {
+        *rem -= 1;
+        if *rem == 0 {
+            input_opt.take().unwrap_or(Value::Erased)
+        } else {
+            input_opt.as_ref().cloned().unwrap_or(Value::Erased)
+        }
+    };
+    let preserved = if keep_input {
+        Some(take_or_clone(&mut need_input))
+    } else {
+        None
+    };
+    let mut br_vals = Vec::with_capacity(k);
+    for p in plans {
+        match p {
+            ProjPlan::Erase => br_vals.push(Value::Erased),
+            ProjPlan::ConfluentEmpty(idx) => br_vals.push(empties[*idx].clone()),
+            ProjPlan::MoveOrClone => br_vals.push(take_or_clone(&mut need_input)),
+            ProjPlan::Ctor { .. } => unreachable!(),
+        }
+    }
+    Ok((preserved, br_vals))
+}
+
+fn eval_sym_bound(bound: SymBound, outer_env: &[EnvSlot]) -> Result<usize, EvalError> {
+    let read_u64 = |db: u32| -> Result<i128, EvalError> {
+        let pos = db_pos(outer_env.len(), db as usize)?;
+        match &outer_env[pos] {
+            EnvSlot::Val {
+                val: Value::Int(k, v),
+                ..
+            } => Ok(if k.is_signed() {
+                k.as_i64(*v) as i128
+            } else {
+                k.normalize(*v) as i128
+            }),
+            _ => Err(EvalError::TypeError(
+                "ArrayDisjointMerge symbolic bound expected Int".into(),
+            )),
+        }
+    };
+    let val = match bound {
+        SymBound::Const(c) => c,
+        SymBound::VarPlus { outer_db, off } => read_u64(outer_db)?.saturating_add(off),
+        SymBound::HalfVar { outer_db } => read_u64(outer_db)? / 2,
+    };
+    Ok(if val <= 0 {
+        0
+    } else {
+        usize::try_from(val).unwrap_or(usize::MAX)
+    })
+}
+
+fn apply_array_patch(
+    dst: &mut ArrayBuf,
+    src: &ArrayBuf,
+    spec: &ArrayPatchSpec,
+    outer_env: &[EnvSlot],
+) -> Result<(), EvalError> {
+    let len = dst.len();
+    if src.len() != len {
+        return Err(EvalError::TypeError(format!(
+            "ArrayDisjointMerge length mismatch: {} vs {}",
+            len,
+            src.len()
+        )));
+    }
+    match spec {
+        ArrayPatchSpec::Range { lo, hi } => {
+            let lo_u = eval_sym_bound(*lo, outer_env)?.min(len);
+            let hi_u = eval_sym_bound(*hi, outer_env)?.min(len);
+            if lo_u >= hi_u {
+                return Ok(());
+            }
+            if let (ArrayBuf::Flat(ds), ArrayBuf::Flat(ss)) = (&mut *dst, src)
+                && ds.codec.canonical_layout().is_some()
+                && ds.codec.canonical_layout() == ss.codec.canonical_layout()
+            {
+                let stride = ds.codec.stride();
+                ds.data[lo_u * stride..hi_u * stride]
+                    .copy_from_slice(&ss.data[lo_u * stride..hi_u * stride]);
+                return Ok(());
+            }
+            for i in lo_u..hi_u {
+                let v = src.get(i).ok_or_else(|| {
+                    EvalError::PrimOpError(format!("ArrayDisjointMerge OOB read at {i}"))
+                })?;
+                dst.set_in_place(i, v).map_err(EvalError::PrimOpError)?;
+            }
+            Ok(())
+        }
+        ArrayPatchSpec::Stride { stride, rem } => {
+            let step = usize::try_from(*stride).unwrap_or(1).max(1);
+            let mut i = usize::try_from(*rem).unwrap_or(len);
+            if let (ArrayBuf::Flat(ds), ArrayBuf::Flat(ss)) = (&mut *dst, src)
+                && ds.codec.canonical_layout().is_some()
+                && ds.codec.canonical_layout() == ss.codec.canonical_layout()
+            {
+                let es = ds.codec.stride();
+                while i < len {
+                    let off = i * es;
+                    ds.data[off..off + es].copy_from_slice(&ss.data[off..off + es]);
+                    i = i.saturating_add(step);
+                }
+                return Ok(());
+            }
+            while i < len {
+                let v = src.get(i).ok_or_else(|| {
+                    EvalError::PrimOpError(format!("ArrayDisjointMerge OOB read at {i}"))
+                })?;
+                dst.set_in_place(i, v).map_err(EvalError::PrimOpError)?;
+                i = i.saturating_add(step);
+            }
+            Ok(())
+        }
+        ArrayPatchSpec::Multi(specs) => {
+            for s in specs {
+                apply_array_patch(dst, src, s, outer_env)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Iteratively collect free runtime `Var` indices referenced inside `root` in `arena`.
@@ -2367,6 +2997,21 @@ fn ir_free_vars(arena: &IrArena, root: IrId) -> (HashSet<usize>, usize) {
             IrNode::TryAlt { primary, fallback } => {
                 stack.push((primary, d));
                 stack.push((fallback, d));
+            }
+            IrNode::ParState { plan } => {
+                let p = arena.par_plan(plan);
+                stack.push((p.state_in, d));
+                let mut ov = Vec::new();
+                p.join.collect_outer_vars(&mut ov);
+                for v in ov {
+                    if let Some(f) = (v as usize).checked_sub(d) {
+                        free.insert(f);
+                    }
+                }
+                for br in &p.branches {
+                    stack.push((br.expr, d + 1));
+                }
+                stack.push((p.cont, d + 1 + p.side_owns.len()));
             }
         }
     }
@@ -2566,6 +3211,29 @@ fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
                     encode_own(&mut h, p);
                 }
                 stack.push(body);
+            }
+            IrNode::ParState { plan } => {
+                let p = arena.par_plan(plan);
+                h.write_u8(24)
+                    .write_bool(p.state_in_linear)
+                    .write_usize(p.branches.len());
+                encode_own(&mut h, p.state_own);
+                for &so in &p.side_owns {
+                    encode_own(&mut h, so);
+                }
+                for &es in &p.empty_slots {
+                    h.write_str(arena.string(es));
+                }
+                stack.push(p.cont);
+                for br in p.branches.iter().rev() {
+                    h.write_u8(match br.ret_shape {
+                        StateRetShape::Direct => 0,
+                        StateRetShape::PairFst => 1,
+                    });
+                    encode_own(&mut h, br.branch_state_own);
+                    stack.push(br.expr);
+                }
+                stack.push(p.state_in);
             }
         }
     }

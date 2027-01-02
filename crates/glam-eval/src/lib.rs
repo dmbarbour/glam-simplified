@@ -7694,4 +7694,461 @@ mod tests {
             "custom BytesCodec content_hash must equal Generic"
         );
     }
+
+    #[test]
+    fn phase_p1_p2_opportunistic_autopar_invariance_confluent_and_disjoint_arrays() {
+        use glam_kernel::IntKind;
+        use glam_obj::{
+            AutoParConfig, CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr,
+        };
+
+        let check_src = |src: &str| {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            check_object(&mut store, &mut cache, &std_eval_env(), h)
+                .unwrap_or_else(|e| panic!("check failed: {e:?}\n{src}"))
+                .resolved
+        };
+
+        let run_parity = |resolved: &glam_obj::ResolvedObject,
+                          slot: &str,
+                          cfg: AutoParConfig|
+         -> (Value, glam_obj::AutoParStats) {
+            let sp = SlotPath::from_dotted(slot);
+            let ev_seq = ObjectEvaluator::new(
+                resolved.clone(),
+                EvalConfig {
+                    threads: 1,
+                    par_threshold: 8,
+                    ..Default::default()
+                },
+            );
+            let ev_1t = ObjectEvaluator::new(
+                resolved.clone(),
+                EvalConfig {
+                    threads: 1,
+                    par_threshold: 8,
+                    ..Default::default()
+                },
+            );
+            let ev_4t = ObjectEvaluator::new(
+                resolved.clone(),
+                EvalConfig {
+                    threads: 4,
+                    par_threshold: 8,
+                    ..Default::default()
+                },
+            );
+            let v_seq = ev_seq.eval_slot(&sp).expect("seq eval");
+            let (v_p1, st_1) = ev_1t.eval_slot_autopar(&sp, cfg).expect("autopar 1T");
+            let (v_p4, st_4) = ev_4t.eval_slot_autopar(&sp, cfg).expect("autopar 4T");
+            assert_eq!(v_p1, v_seq, "{slot}: autopar 1T must match seq bit-for-bit");
+            assert_eq!(v_p4, v_seq, "{slot}: autopar 4T must match seq bit-for-bit");
+            assert_eq!(st_1, st_4, "{slot}: AutoParStats must be deterministic");
+            (v_p4, st_4)
+        };
+
+        // 1. Pillars 1-5: Flat vs. Nested structs, inline vs. extracted helpers, :state vs. :let,
+        //    OOP `prior` mixin with proven `ConfluentAccum` (both operand orders!), cost threshold
+        //    gating, self-dependent non-confluent negative control, and ExclusiveWrite conflict!
+        let src = r#"(:tx
+            (:struct :linear FlatSt (a : :U64) (b : :U64) (ro : :U64) (acc : :U64))
+            (:struct :linear IoPair (a : :U64) (b : :U64))
+            (:struct :linear NestSt (io : ^IoPair) (ro : :U64) (acc : :U64))
+
+            (:introduce spin : (:-> ($ :U64) ($ :U64) :U64) =
+              (:lam (($n : :U64) ($seed : :U64))
+                (:for-range :U64 $n $seed
+                  (:lam (($i : :U64) ($s : :U64)) (:u64.add.wrap $s (:u64.add.wrap $i 1))))))
+
+            (:introduce finish_flat : (:-> (! FlatSt) :U64) =
+              (:lam ((!s : FlatSt))
+                (:match !s FlatSt :U64
+                  (:arm Mk ($a $acc $b $ro)
+                    (:u64.add.wrap $a (:u64.add.wrap $b $acc))))))
+
+            (:introduce finish_nest : (:-> (! NestSt) :U64) =
+              (:lam ((!s : NestSt))
+                (:match !s NestSt :U64
+                  (:arm Mk ($acc !io $ro)
+                    (:match !io IoPair :U64
+                      (:arm Mk ($a $b)
+                        (:u64.add.wrap $a (:u64.add.wrap $b $acc))))))))
+
+            ; Kernel-proven `ConfluentAccum` over U64 wrapping addition!
+            (:introduce sum_empty : :U64 = 0)
+            (:introduce sum_merge : (:-> ($ :U64) ($ :U64) :U64) =
+              (:lam (($x : :U64) ($y : :U64)) (:u64.add.wrap $x $y)))
+            (:extend SumConfluent
+              (:introduce Carrier : (:Type 0) = :U64)
+              (:introduce empty   : :U64 = ^sum_empty)
+              (:introduce merge   : (:-> ($ :U64) ($ :U64) :U64) = ^sum_merge)
+              (:introduce law_id_left : (:pi ((~a : :U64)) (:Eq :U64 (merge empty ~a) ~a)) =
+                (:lam ((~a : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) (:unfold empty) ~a)
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) (:unfold ^sum_empty) ~a)
+                      (:u64.add.zero ~a)))))
+              (:introduce law_id_right : (:pi ((~a : :U64)) (:Eq :U64 (merge ~a empty) ~a)) =
+                (:lam ((~a : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) ~a (:unfold empty))
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) ~a (:unfold ^sum_empty))
+                      (:eq-subst-prop :U64 (:lam ((~z : :U64)) (:Eq :U64 ~z ~a))
+                        (:u64.add.wrap 0 ~a) (:u64.add.wrap ~a 0)
+                        (:u64.add.comm 0 ~a)
+                        (:u64.add.zero ~a))))))
+              (:introduce law_assoc :
+                (:pi ((~a : :U64) (~b : :U64) (~c : :U64))
+                  (:Eq :U64 (merge (merge ~a ~b) ~c) (merge ~a (merge ~b ~c)))) =
+                (:lam ((~a : :U64) (~b : :U64) (~c : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) ~a ~b)
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) ~a ~b)
+                      (:u64.add.assoc ~a ~b ~c)))))
+              (:introduce law_comm :
+                (:pi ((~a : :U64) (~b : :U64)) (:Eq :U64 (merge ~a ~b) (merge ~b ~a))) =
+                (:lam ((~a : :U64) (~b : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) ~a ~b)
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) ~a ~b)
+                      (:u64.add.comm ~a ~b))))))
+
+            ; Unverified fake merge (NO laws!) -> must NEVER be treated as confluent!
+            (:introduce fake_merge : (:-> ($ :U64) ($ :U64) :U64) =
+              (:lam (($x : :U64) ($y : :U64)) (:u64.add.wrap $x $y)))
+
+            ; Base OOP API on linear FlatSt
+            (:extend flat_api
+              (:introduce step_a : (:-> (! ^FlatSt) ^FlatSt) =
+                (:lam ((!st : ^FlatSt))
+                  (:borrow !st as &s ($k : :U64)
+                    (:proj &s ro)
+                    (:focus ^FlatSt !st a ($va) (^spin 64 (:u64.add.wrap $va $k))))))
+              (:introduce step_b : (:-> (! ^FlatSt) ^FlatSt) =
+                (:lam ((!st : ^FlatSt))
+                  (:borrow !st as &s ($k : :U64)
+                    (:proj &s ro)
+                    (:focus ^FlatSt !st b ($vb) (^spin 64 (:u64.add.wrap $vb $k))))))
+              (:introduce tiny_a : (:-> (! ^FlatSt) ^FlatSt) =
+                (:lam ((!st : ^FlatSt)) (:focus ^FlatSt !st a ($va) (:u64.add.wrap $va 1))))
+              (:introduce tiny_b : (:-> (! ^FlatSt) ^FlatSt) =
+                (:lam ((!st : ^FlatSt)) (:focus ^FlatSt !st b ($vb) (:u64.add.wrap $vb 2))))
+              (:introduce run_extracted : :U64 =
+                (:let (!s0 : ^FlatSt) (:new ^FlatSt (a 1) (b 2) (ro 10) (acc 5))
+                  (:let (!s1 : ^FlatSt) (step_a !s0)
+                    (:let (!s2 : ^FlatSt) (step_b !s1)
+                      (^finish_flat !s2)))))
+              (:introduce run_state_sugar : :U64 =
+                (:let (!s0 : ^FlatSt) (:new ^FlatSt (a 1) (b 2) (ro 10) (acc 5))
+                  (:state (!s0 : ^FlatSt)
+                    (step_a)
+                    (step_b)
+                    (^finish_flat !s0))))
+              (:introduce run_inlined : :U64 =
+                (:let (!s0 : ^FlatSt) (:new ^FlatSt (a 1) (b 2) (ro 10) (acc 5))
+                  (:let (!s1 : ^FlatSt)
+                    (:borrow !s0 as &s ($k : :U64)
+                      (:proj &s ro)
+                      (:focus ^FlatSt !s0 a ($va) (^spin 64 (:u64.add.wrap $va $k))))
+                    (:let (!s2 : ^FlatSt)
+                      (:borrow !s1 as &s ($k : :U64)
+                        (:proj &s ro)
+                        (:focus ^FlatSt !s1 b ($vb) (^spin 64 (:u64.add.wrap $vb $k))))
+                      (^finish_flat !s2)))))
+              (:introduce run_tiny_skipped : :U64 =
+                (:let (!s0 : ^FlatSt) (:new ^FlatSt (a 1) (b 2) (ro 10) (acc 5))
+                  (:let (!s1 : ^FlatSt) (tiny_a !s0)
+                    (:let (!s2 : ^FlatSt) (tiny_b !s1)
+                      (^finish_flat !s2))))))
+
+            ; Confluent OOP `prior` mixin (reversed operand order on step_b: `sum_merge delta acc`!)
+            (:extend audited_flat_api
+              (:add-parent ^flat_api)
+              (:override step_a =
+                (:lam ((!st : ^FlatSt))
+                  (:let (!s1 : ^FlatSt) (_step_a !st)
+                    (:focus ^FlatSt !s1 acc ($cur) (^sum_merge $cur 100)))))
+              (:override step_b =
+                (:lam ((!st : ^FlatSt))
+                  (:let (!s1 : ^FlatSt) (_step_b !st)
+                    (:focus ^FlatSt !s1 acc ($cur) (^sum_merge 200 $cur))))))
+
+            ; Negative control 1: mixin introducing genuine ExclusiveWrite conflict (`step_b` writes `a`!)
+            (:extend conflicting_api
+              (:add-parent ^flat_api)
+              (:override step_b =
+                (:lam ((!st : ^FlatSt))
+                  (:let (!s1 : ^FlatSt) (_step_b !st)
+                    (:focus ^FlatSt !s1 a ($va) (:u64.add.wrap $va 7))))))
+
+            ; Negative control 2: self-dependent `sum_merge $cur $cur` -> NOT confluent (must serialize!)
+            (:extend nonconfluent_double_api
+              (:add-parent ^flat_api)
+              (:override step_a =
+                (:lam ((!st : ^FlatSt))
+                  (:let (!s1 : ^FlatSt) (_step_a !st)
+                    (:focus ^FlatSt !s1 acc ($cur) (^sum_merge $cur $cur)))))
+              (:override step_b =
+                (:lam ((!st : ^FlatSt))
+                  (:let (!s1 : ^FlatSt) (_step_b !st)
+                    (:focus ^FlatSt !s1 acc ($cur) (^sum_merge $cur 1))))))
+
+            ; Negative control 3: unverified `fake_merge` -> NOT proven confluent (must serialize!)
+            (:extend unverified_fake_api
+              (:add-parent ^flat_api)
+              (:override step_a =
+                (:lam ((!st : ^FlatSt))
+                  (:let (!s1 : ^FlatSt) (_step_a !st)
+                    (:focus ^FlatSt !s1 acc ($cur) (^fake_merge $cur 100)))))
+              (:override step_b =
+                (:lam ((!st : ^FlatSt))
+                  (:let (!s1 : ^FlatSt) (_step_b !st)
+                    (:focus ^FlatSt !s1 acc ($cur) (^fake_merge $cur 200))))))
+
+            ; Pillar 3: Nested linear struct refactoring (`NestSt { acc, io: IoPair { a, b }, ro }`)
+            (:introduce nest_step_a : (:-> (! NestSt) NestSt) =
+              (:lam ((!st : NestSt))
+                (:borrow !st as &s ($k : :U64)
+                  (:proj &s ro)
+                  (:match !st NestSt NestSt
+                    (:arm Mk ($acc !io $ro)
+                      (:match !io IoPair NestSt
+                        (:arm Mk ($va $vb)
+                          (:new NestSt
+                            (io (:new IoPair (a (spin 64 (:u64.add.wrap $va $k))) (b $vb)))
+                            (ro $ro)
+                            (acc $acc)))))))))
+            (:introduce nest_step_b : (:-> (! NestSt) NestSt) =
+              (:lam ((!st : NestSt))
+                (:borrow !st as &s ($k : :U64)
+                  (:proj &s ro)
+                  (:match !st NestSt NestSt
+                    (:arm Mk ($acc !io $ro)
+                      (:match !io IoPair NestSt
+                        (:arm Mk ($va $vb)
+                          (:new NestSt
+                            (io (:new IoPair (a $va) (b (spin 64 (:u64.add.wrap $vb $k)))))
+                            (ro $ro)
+                            (acc $acc)))))))))
+            (:introduce run_nested : :U64 =
+              (:let (!s0 : NestSt)
+                (:new NestSt (io (:new IoPair (a 1) (b 2))) (ro 10) (acc 5))
+                (:let (!s1 : NestSt) (nest_step_a !s0)
+                  (:let (!s2 : NestSt) (nest_step_b !s1)
+                    (finish_nest !s2))))))"#;
+
+        let resolved = check_src(src);
+        let cfg = AutoParConfig::default();
+
+        let (v_ext, st_ext) = run_parity(&resolved, "flat_api.run_extracted", cfg);
+        let (v_sug, st_sug) = run_parity(&resolved, "flat_api.run_state_sugar", cfg);
+        let (v_inl, st_inl) = run_parity(&resolved, "flat_api.run_inlined", cfg);
+        let (v_nst, st_nst) = run_parity(&resolved, "run_nested", cfg);
+
+        assert_eq!(v_ext, v_sug);
+        assert_eq!(v_ext, v_inl);
+        assert_eq!(v_ext, v_nst);
+        assert_eq!(
+            st_ext.inferred_forks, 1,
+            "extracted helpers must infer 1 fork: {st_ext:?}"
+        );
+        assert_eq!(
+            st_sug.inferred_forks, 1,
+            ":state sugar must infer 1 fork: {st_sug:?}"
+        );
+        assert_eq!(
+            st_inl.inferred_forks, 1,
+            "inlined steps must infer 1 fork: {st_inl:?}"
+        );
+        assert_eq!(
+            st_nst.inferred_forks, 1,
+            "nested struct must infer 1 fork: {st_nst:?}"
+        );
+
+        // Tiny steps stay sequential (cost heuristic skips below threshold)!
+        let (_, st_tiny) = run_parity(&resolved, "flat_api.run_tiny_skipped", cfg);
+        assert_eq!(
+            st_tiny.inferred_forks, 0,
+            "tiny steps must not fork: {st_tiny:?}"
+        );
+        assert_eq!(st_tiny.skipped_below_cost_threshold, 1);
+
+        // Confluent `prior` mixin (with reversed operand order!) STILL infers 1 fork + 1 confluent join!
+        let (v_aud, st_aud) = run_parity(&resolved, "audited_flat_api.run_extracted", cfg);
+        assert_eq!(
+            v_aud,
+            Value::Int(IntKind::U64, v_ext.as_u64().unwrap() + 300)
+        );
+        assert_eq!(
+            st_aud.inferred_forks, 1,
+            "confluent mixin must infer 1 fork: {st_aud:?}"
+        );
+        assert_eq!(
+            st_aud.confluent_joins, 1,
+            "confluent mixin must emit 1 ConfluentFold: {st_aud:?}"
+        );
+
+        // All 3 negative controls MUST serialize safely (`inferred_forks == 0`, conflict logged)!
+        for neg_slot in [
+            "conflicting_api.run_extracted",
+            "nonconfluent_double_api.run_extracted",
+            "unverified_fake_api.run_extracted",
+        ] {
+            let (_, st_neg) = run_parity(&resolved, neg_slot, cfg);
+            assert_eq!(
+                st_neg.inferred_forks, 0,
+                "{neg_slot} must serialize (0 forks): {st_neg:?}"
+            );
+            assert!(
+                !st_neg.serialized_conflicts.is_empty(),
+                "{neg_slot} must record conflict diagnostic: {st_neg:?}"
+            );
+        }
+
+        // 2. Pillar 6 (§2.6): Statically proven disjoint array sub-ranges `[0, 32)` vs `[32, 64)`
+        //    AND even/odd strided residue classes `2*k` vs `2*k + 1` (with FlatSlab byte merge!),
+        //    plus a conflicting stencil negative control (`R1 ∩ W2 != ∅`)!
+        let arr_src = r#"(:tx
+            (:introduce write_lo_half : (:-> ($ (:Array 64 :U64)) (:Array 64 :U64)) =
+              (:lam (($a : (:Array 64 :U64)))
+                (:for-range (:Array 64 :U64) 32 $a
+                  (:lam (($i : :U64) ($arr : (:Array 64 :U64)))
+                    (:let ($cur : :U64) (:array-get :U64 64 $arr $i)
+                      (:array-set :U64 64 $arr $i (:u64.add.wrap $cur 10)))))))
+
+            (:introduce write_hi_half : (:-> ($ (:Array 64 :U64)) (:Array 64 :U64)) =
+              (:lam (($a : (:Array 64 :U64)))
+                (:for-range (:Array 64 :U64) 32 $a
+                  (:lam (($i : :U64) ($arr : (:Array 64 :U64)))
+                    (:let ($idx : :U64) (:u64.add.wrap 32 $i)
+                      (:let ($cur : :U64) (:array-get :U64 64 $arr $idx)
+                        (:array-set :U64 64 $arr $idx (:u64.add.wrap $cur 20))))))))
+
+            (:introduce write_evens : (:-> ($ (:Array 64 :U64)) (:Array 64 :U64)) =
+              (:lam (($a : (:Array 64 :U64)))
+                (:for-range (:Array 64 :U64) 32 $a
+                  (:lam (($i : :U64) ($arr : (:Array 64 :U64)))
+                    (:let ($idx : :U64) (:u64.mul.wrap 2 $i)
+                      (:let ($cur : :U64) (:array-get :U64 64 $arr $idx)
+                        (:array-set :U64 64 $arr $idx (:u64.add.wrap $cur 100))))))))
+
+            (:introduce write_odds : (:-> ($ (:Array 64 :U64)) (:Array 64 :U64)) =
+              (:lam (($a : (:Array 64 :U64)))
+                (:for-range (:Array 64 :U64) 32 $a
+                  (:lam (($i : :U64) ($arr : (:Array 64 :U64)))
+                    (:let ($idx : :U64) (:u64.add.wrap (:u64.mul.wrap 2 $i) 1)
+                      (:let ($cur : :U64) (:array-get :U64 64 $arr $idx)
+                        (:array-set :U64 64 $arr $idx (:u64.add.wrap $cur 200))))))))
+
+            ; Conflicting stencil: writes even `2*i` while reading odd `2*i + 1`!
+            (:introduce write_evens_read_odds : (:-> ($ (:Array 64 :U64)) (:Array 64 :U64)) =
+              (:lam (($a : (:Array 64 :U64)))
+                (:for-range (:Array 64 :U64) 32 $a
+                  (:lam (($i : :U64) ($arr : (:Array 64 :U64)))
+                    (:let ($even : :U64) (:u64.mul.wrap 2 $i)
+                      (:let ($odd : :U64) (:u64.add.wrap $even 1)
+                        (:let ($v : :U64) (:array-get :U64 64 $arr $odd)
+                          (:array-set :U64 64 $arr $even (:u64.add.wrap $v 5)))))))))
+
+            (:introduce demo_disjoint_ranges : (:Array 64 :U64) =
+              (:let ($a0 : (:Array 64 :U64)) (:array-tabulate :U64 64 (:lam (($i : :U64)) $i))
+                (:let ($a1 : (:Array 64 :U64)) (write_lo_half $a0)
+                  (:let ($a2 : (:Array 64 :U64)) (write_hi_half $a1)
+                    $a2))))
+
+            (:introduce demo_disjoint_strides : (:Array 64 :U64) =
+              (:let ($a0 : (:Array 64 :U64)) (:array-tabulate :U64 64 (:lam (($i : :U64)) $i))
+                (:let ($a1 : (:Array 64 :U64)) (write_evens $a0)
+                  (:let ($a2 : (:Array 64 :U64)) (write_odds $a1)
+                    $a2))))
+
+            (:introduce demo_conflicting_stencil : (:Array 64 :U64) =
+              (:let ($a0 : (:Array 64 :U64)) (:array-tabulate :U64 64 (:lam (($i : :U64)) $i))
+                (:let ($a1 : (:Array 64 :U64)) (write_evens_read_odds $a0)
+                  (:let ($a2 : (:Array 64 :U64)) (write_odds $a1)
+                    $a2))))
+
+            ; Symbolic dynamic `[0, mid)` vs `[mid, 64)` via kernel-proven `IntExact`!
+            (:abstract pf_sub_ok : (:pi ((~m : :U64)) (:Eq :Bool (:u64.sub.ok 64 ~m) :true)))
+            (:abstract pf_add_ok : (:pi ((~m : :U64) (~i : :U64))
+              (:Eq :Bool (:u64.add.ok ~m ~i) :true)))
+            (:introduce write_dyn_lo : (:-> ($ (:Array 64 :U64)) ($ :U64) (:Array 64 :U64)) =
+              (:lam (($a : (:Array 64 :U64)) ($mid : :U64))
+                (:for-range (:Array 64 :U64) $mid $a
+                  (:lam (($i : :U64) ($arr : (:Array 64 :U64)))
+                    (:array-set :U64 64 $arr $i (:u64.add.wrap (:array-get :U64 64 $arr $i) 30))))))
+            (:introduce write_dyn_hi : (:-> ($ (:Array 64 :U64)) ($ :U64) (:Array 64 :U64)) =
+              (:lam (($a : (:Array 64 :U64)) ($mid : :U64))
+                (:for-range (:Array 64 :U64) (:u64.sub.exact 64 $mid (pf_sub_ok $mid)) $a
+                  (:lam (($i : :U64) ($arr : (:Array 64 :U64)))
+                    (:let ($idx : :U64) (:u64.add.exact $mid $i (pf_add_ok $mid $i))
+                      (:array-set :U64 64 $arr $idx (:u64.add.wrap (:array-get :U64 64 $arr $idx) 70)))))))
+            (:introduce demo_dyn_split : (:-> ($ :U64) (:Array 64 :U64)) =
+              (:lam (($mid : :U64))
+                (:let ($a0 : (:Array 64 :U64)) (:array-tabulate :U64 64 (:lam (($i : :U64)) $i))
+                  (:let ($a1 : (:Array 64 :U64)) (write_dyn_lo $a0 $mid)
+                    (:let ($a2 : (:Array 64 :U64)) (write_dyn_hi $a1 $mid)
+                      $a2))))))"#;
+
+        let arr_res = check_src(arr_src);
+        let (_, st_rng) = run_parity(&arr_res, "demo_disjoint_ranges", cfg);
+        assert_eq!(
+            st_rng.inferred_forks, 1,
+            "disjoint ranges must fork: {st_rng:?}"
+        );
+        assert_eq!(st_rng.array_disjoint_joins, 1);
+
+        let (_, st_str) = run_parity(&arr_res, "demo_disjoint_strides", cfg);
+        assert_eq!(
+            st_str.inferred_forks, 1,
+            "even/odd strides must fork: {st_str:?}"
+        );
+        assert_eq!(st_str.array_disjoint_joins, 1);
+
+        let (_, st_cnf) = run_parity(&arr_res, "demo_conflicting_stencil", cfg);
+        assert_eq!(
+            st_cnf.inferred_forks, 0,
+            "conflicting stencil (reads odd while next writes odd) MUST serialize: {st_cnf:?}"
+        );
+        assert!(!st_cnf.serialized_conflicts.is_empty());
+
+        // Verify symbolic dynamic `[0, mid)` vs `[mid, 64)` across edge & interior split points!
+        let dyn_sp = SlotPath::single("demo_dyn_split");
+        let dyn_prog = glam_obj::compile_and_autopar_slot(&arr_res, &std_eval_env(), &dyn_sp, cfg)
+            .expect("autopar demo_dyn_split");
+        assert_eq!(
+            dyn_prog.stats.inferred_forks, 1,
+            "symbolic [0, mid) vs [mid, 64) must infer 1 fork: {:?}",
+            dyn_prog.stats
+        );
+        assert_eq!(dyn_prog.stats.array_disjoint_joins, 1);
+        let ev_seq_d = ObjectEvaluator::new(
+            arr_res.clone(),
+            EvalConfig {
+                threads: 1,
+                ..Default::default()
+            },
+        );
+        let ev_par_d = ObjectEvaluator::new(
+            arr_res.clone(),
+            EvalConfig {
+                threads: 4,
+                ..Default::default()
+            },
+        );
+        for mid in [0u64, 1, 19, 32, 63, 64] {
+            let v_seq = ev_seq_d
+                .eval_slot_apply(&dyn_sp, vec![Value::Int(IntKind::U64, mid)])
+                .unwrap();
+            let v_par = ev_par_d
+                .eval_autopar_program(dyn_prog.clone(), vec![Value::Int(IntKind::U64, mid)])
+                .unwrap();
+            assert_eq!(
+                v_par, v_seq,
+                "symbolic dynamic split mid={mid} must match sequential bit-for-bit"
+            );
+        }
+    }
 }

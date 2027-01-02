@@ -177,7 +177,7 @@ define_cli_commands! {
     Verify   => ("verify",    false, "  verify [<ref>] [--export-lean <dir>] [--json]  Verify *.META.proof.* + Hoare VCs (optional Lean 4 export)"),
     Mutate   => ("mutate",    false, "  mutate [<ref>] [--timeout-ms N] [--json]"),
     View     => ("view",      false, "  view [<ref>] [<slot>] [--html|--src]   Inspect docs/views/slots or canonical S-expr"),
-    Query    => ("query",     false, "  query spec-hash|slots|mro|footprint|blast|search ... [--json]"),
+    Query    => ("query",     false, "  query spec-hash|slots|mro|footprint|blast|autopar|search ... [--json]"),
     Diff     => ("diff",      true,  "  diff <spec-a> <spec-b> [--json]        Semantic diff (doc/view vs impl vs interface)"),
     Extract  => ("extract",   false, "  extract [<ref>] [--target <slot>] [--entry <path>] -o <dir>  Pure reproducible extraction (default: asm.result)"),
     Export   => ("export",    false, "  export [<ref>] -o <file> [--with-proofs]"),
@@ -1473,15 +1473,28 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     let mut json_mode = false;
+    let mut threshold: Option<u32> = None;
     let mut pos: Vec<&str> = Vec::new();
-    for a in args {
-        match a.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--json" => json_mode = true,
+            "--threshold" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--threshold requires a non-negative integer value")?;
+                threshold = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid --threshold value '{v}'"))?,
+                );
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown query flag '{other}'"));
             }
             other => pos.push(other),
         }
+        i += 1;
     }
     match pos.first().copied() {
         Some("spec-hash") => {
@@ -1659,6 +1672,85 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("autopar") => {
+            if let Some(extra) = pos.get(3) {
+                return Err(format!("unexpected query autopar argument '{extra}'"));
+            }
+            let slot_str = pos
+                .get(1)
+                .copied()
+                .ok_or("usage: glam query autopar <slot> [<ref>] [--threshold N] [--json]")?;
+            let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(2).copied())?;
+            let obj = db
+                .resolve_spec(&resolved.root_spec_cas)
+                .map_err(|e| e.to_string())?;
+            let sp = SlotPath::new(slot_str.split('.'));
+            let mut cfg = glam_obj::AutoParConfig::default();
+            if let Some(t) = threshold {
+                cfg.par_cost_threshold = t;
+            }
+            let prog =
+                glam_obj::compile_and_autopar_slot(&obj, &glam_eval::std_eval_env(), &sp, cfg)
+                    .map_err(|e| format!("autopar failed: {e}"))?;
+            let st = &prog.stats;
+            if json_mode {
+                let conflicts: Vec<String> = st
+                    .serialized_conflicts
+                    .iter()
+                    .map(|c| {
+                        let path_s: Vec<String> = c.path.iter().map(usize::to_string).collect();
+                        format!(
+                            "{{\"step_a\":{},\"step_b\":{},\"path\":[{}],\"reason\":{}}}",
+                            c.step_a,
+                            c.step_b,
+                            path_s.join(","),
+                            json::escape(&c.reason)
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"slot\":{},\"inferred_forks\":{},\"parallelized_branches\":{},\"confluent_joins\":{},\"array_disjoint_joins\":{},\"skipped_below_cost_threshold\":{},\"serialized_conflicts\":[{}]}}",
+                    json::escape(slot_str),
+                    st.inferred_forks,
+                    st.parallelized_branches,
+                    st.confluent_joins,
+                    st.array_disjoint_joins,
+                    st.skipped_below_cost_threshold,
+                    conflicts.join(",")
+                );
+            } else {
+                println!("AutoPar diagnostics for '{slot_str}':");
+                println!("  inferred_forks:               {}", st.inferred_forks);
+                println!(
+                    "  parallelized_branches:        {}",
+                    st.parallelized_branches
+                );
+                println!("  confluent_joins:              {}", st.confluent_joins);
+                println!(
+                    "  array_disjoint_joins:         {}",
+                    st.array_disjoint_joins
+                );
+                println!(
+                    "  skipped_below_cost_threshold: {}",
+                    st.skipped_below_cost_threshold
+                );
+                if st.serialized_conflicts.is_empty() {
+                    println!("  serialized_conflicts:         (none)");
+                } else {
+                    println!(
+                        "  serialized_conflicts ({}):",
+                        st.serialized_conflicts.len()
+                    );
+                    for c in &st.serialized_conflicts {
+                        println!(
+                            "    - step {} vs step {} at path {:?}: {}",
+                            c.step_a, c.step_b, c.path, c.reason
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
         Some("search") => {
             if let Some(extra) = pos.get(2) {
                 return Err(format!("unexpected query search argument '{extra}'"));
@@ -1699,9 +1791,10 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => {
-            Err("usage: glam query spec-hash|slots|mro|footprint|blast|search ... [--json]".into())
-        }
+        _ => Err(
+            "usage: glam query spec-hash|slots|mro|footprint|blast|autopar|search ... [--json]"
+                .into(),
+        ),
     }
 }
 
@@ -2675,7 +2768,7 @@ pub(crate) fn shell_target_spec(
         }
         Some(CliCommand::Query) => match pos.first().copied() {
             Some("spec-hash" | "slots" | "mro") => pos.len() >= 2,
-            Some("footprint" | "blast") => pos.len() >= 3,
+            Some("footprint" | "blast" | "autopar") => pos.len() >= 3,
             Some("search") => true,
             _ => false,
         },

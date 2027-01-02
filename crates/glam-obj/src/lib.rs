@@ -6,6 +6,7 @@
 
 pub mod abelian;
 pub mod ast;
+pub mod autopar;
 pub mod c3;
 pub mod cache;
 pub mod envelope;
@@ -25,6 +26,12 @@ pub use ast::{
     ObjCtorRef, ObjMatchArm, ObjNamedMatchArm, ObjTerm, SchemaRef, SlotRef, kernel_term_to_obj,
     obj_term_to_kernel,
 };
+pub use autopar::{
+    AutoParConfig, AutoParProgram, AutoParStats, ConflictRecord, ConfluentOpInfo,
+    DEFAULT_AUTOPAR_COST_THRESHOLD, DEFAULT_MAX_TRIE_DEPTH, FieldAccess, FieldTrie, FnSummary,
+    IndexAccess, IndexSet, IrCost, ParamStateEffect, autopar_ir_program, compile_and_autopar_slot,
+    compile_cone_layers_to_ir, extract_confluent_ops,
+};
 pub use c3::{MappedSpec, linearize};
 pub use cache::{CheckCache, CheckReport, blast_radius, check_object, eval_cone, eval_cone_hash};
 pub use envelope::{
@@ -32,8 +39,9 @@ pub use envelope::{
 };
 pub use infer::builtin_runtime_env;
 pub use ir::{
-    DEFAULT_SPECIALIZE_FUEL, IrArena, IrArm, IrId, IrNode, IrOwn, IrRange, IrStatic,
-    SpecializeStats, build_layer_kernel_env, build_slot_kernel_env, build_term_kernel_env,
+    ArrayPatchSpec, DEFAULT_SPECIALIZE_FUEL, IrArena, IrArm, IrId, IrNode, IrOwn, IrParBranch,
+    IrParPlan, IrRange, IrStatic, JoinPlan, ProjPlan, SpecializeStats, StateRetShape, SymBound,
+    build_layer_kernel_env, build_slot_kernel_env, build_term_kernel_env,
     compile_and_specialize_slot, compile_layer_to_ir, compile_layer_to_ir_with_ind_cache,
     compile_object_to_ir, compile_slot_to_ir, compile_term_to_ir, is_statically_erased_contract,
     layer_sort_table, lower_term_to_ir, lower_untyped_layer_to_ir, lower_untyped_term_to_ir,
