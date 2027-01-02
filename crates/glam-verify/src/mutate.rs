@@ -169,6 +169,20 @@ pub fn run_law_mutations(
     cache: &mut MutationCache,
     per_mutant_timeout: Duration,
 ) -> MutationReport {
+    let max_par = thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .max(1);
+    run_law_mutations_with_parallelism(mutants, cache, per_mutant_timeout, max_par)
+}
+
+/// Run all law mutants with explicit batch parallelism `max_par` (`R1V-S4-08`: deterministic on 1-vCPU hosts).
+pub fn run_law_mutations_with_parallelism(
+    mutants: Vec<LawMutant>,
+    cache: &mut MutationCache,
+    per_mutant_timeout: Duration,
+    max_par: usize,
+) -> MutationReport {
     struct OutcomeSlot {
         name: String,
         mhash: FactHash,
@@ -196,10 +210,7 @@ pub fn run_law_mutations(
         }
     }
 
-    let max_par = thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4)
-        .max(1);
+    let max_par = max_par.max(1);
 
     // Run uncached mutants in parallel batches of `max_par`, each with its own hard timeout.
     let mut pending = to_run.into_iter();
@@ -375,10 +386,11 @@ mod phase_c2_mutate_concurrency_tests {
         })
         .with_allow_timeout(true);
 
-        let report = run_law_mutations(
+        let report = run_law_mutations_with_parallelism(
             vec![m_killed, m_panic, m_timeout],
             &mut cache,
             Duration::from_millis(25),
+            3,
         );
         assert_eq!(report.results.len(), 3);
         assert_eq!(report.results[0].0, "killed_a");

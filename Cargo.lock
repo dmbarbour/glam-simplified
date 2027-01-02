@@ -357,7 +357,6 @@ dependencies = [
  "glam-hash",
  "glam-kernel",
  "glam-obj",
- "loom",
  "shuttle",
 ]
 

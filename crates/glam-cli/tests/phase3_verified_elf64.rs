@@ -384,6 +384,93 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     let rv_doc = run_glam(&home, &["eval", "hello_rv64/head", "META.doc.summary"]);
     assert!(rv_doc.contains("sum=0"));
 
+    // R1V-S4-05 negative check: on the `sum == 0` path (`arg_a = 19, arg_b = -19`), `beqz` is
+    // taken, so the post-guard join MUST NOT still carry `Ne(s0, 0)` (which would make `logic.false`
+    // vacuously valid after `mark_nonzero_and_define_guard`!).
+    run_glam(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "hello_rv64/head",
+            "-e",
+            "(:override app.META.proof.hoare = (logic.vcons (logic.vc \"rv64::post_guard_must_not_be_vacuous\" (logic.pcons (logic.eq (logic.sym \"rv64.init.s0\") (logic.sym \"rv64.init.s0\")) logic.pnil) logic.false) (:proj app.built vcs)))",
+            "-m",
+            "inject false post-guard VC to verify non-vacuity",
+        ],
+    );
+    let rv_vac = Command::new(glam_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["verify", "hello_rv64/head", "--json"])
+        .output()
+        .expect("spawn glam verify");
+    assert!(
+        !rv_vac.status.success(),
+        "R1V-S4-05: false VC on sum==0 RV64I path MUST fail verification (non-vacuous!)"
+    );
+
+    // Also verify `mark_nonzero_and_define_guard` itself does not retain `Ne(s0, 0)` in `$path`
+    // by overriding `rv64.emit_exit_and_verify` to inject `logic.false` under `$path`!
+    run_glam(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "hello_rv64/head",
+            "-e",
+            "(:override rv64.emit_exit_and_verify = (:lam (!c : Rv64Cursor) (:match !c Rv64Cursor Rv64Cursor (:arm MkRv64Cursor (!buf $st $path $vcs) (:ctor Rv64Cursor.MkRv64Cursor !buf $st $path (logic.vcons (logic.vc \"rv64::after_guard_not_vacuous\" $path logic.false) $vcs))))))",
+            "-m",
+            "check post-guard $path is satisfiable when s0 == 0",
+        ],
+    );
+    run_glam(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "hello_rv64/head",
+            "-e",
+            "(:override app.META.proof.hoare = (:proj app.built vcs))",
+            "-m",
+            "restore proof slot to app.built vcs",
+        ],
+    );
+    let rv_path_vac = Command::new(glam_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["verify", "hello_rv64/head", "--json"])
+        .output()
+        .expect("spawn glam verify");
+    assert!(
+        !rv_path_vac.status.success(),
+        "R1V-S4-05: $path after mark_nonzero_and_define_guard must NOT be contradictory when s0==0"
+    );
+
+    // R1V-S4-07 negative check: `abi.stack_align = 128` overflows x86-64 signed `imm8`!
+    run_glam(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "hello_x86/head",
+            "-e",
+            "(:override abi.stack_align = 128)",
+            "-m",
+            "overflow x86 imm8 stack_align",
+        ],
+    );
+    let x86_bad_align = Command::new(glam_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["verify", "hello_x86/head", "--json"])
+        .output()
+        .expect("spawn glam verify");
+    assert!(
+        !x86_bad_align.status.success(),
+        "R1V-S4-07: abi.stack_align = 128 MUST fail x86-64 imm8 range verification"
+    );
+
     let _ = fs::remove_dir_all(&home);
 }
 

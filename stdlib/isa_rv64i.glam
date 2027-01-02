@@ -111,7 +111,8 @@
         (^logic.vcons
           (^logic.vc "rv64_abi_align_ge16_pow2" ^logic.pnil
             (:if (:bool.and (:u64.le 16 ^abi.stack_align)
-                       (:u64.eq (:u64.and ^abi.stack_align (:u64.sub.wrap ^abi.stack_align 1)) 0))
+                   (:bool.and (:u64.le ^abi.stack_align 1024)
+                     (:u64.eq (:u64.and ^abi.stack_align (:u64.sub.wrap ^abi.stack_align 1)) 0)))
               ^logic.true
               ^logic.false))
           ^logic.vnil)))
@@ -197,17 +198,25 @@
                   $vcs)))))))
 
     ; Fall-through instruction `addi t0, x0, 1` (only runs when `s0 != 0`!), followed by
-    ; placing typed label `L_after_guard` (discharging fall-through VC `path ==> P(L_after_guard)`!).
+    ; placing typed label `L_after_guard`:
+    ; 1. Discharges fall-through VC `path ==> P(L_after_guard)` under fall-through state `$st2`,
+    ; 2. Pops fall-through-only `(Ne s0 0)` from `$path` and havocs `t0` at the merge point so
+    ;    post-guard VCs hold for BOTH `s0 == 0` and `s0 != 0` (never vacuous `ex_falso`!) (`R1V-S4-05`).
     (:introduce mark_nonzero_and_define_guard : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
       (:lam (!c : ^Rv64Cursor)
         (:match !c ^Rv64Cursor ^Rv64Cursor
           (:arm MkRv64Cursor (!buf $st $path $vcs)
-            (:let ($st2 : ^Rv64State)
-              (:with ^Rv64State $st (t0 (^logic.const 1)))
+            (:let* (($st2 : ^Rv64State (:with ^Rv64State $st (t0 (^logic.const 1))))
+                    ($join_path : ^PredList
+                      (:match $path ^PredList ^PredList
+                        (:arm PNil () ^logic.pnil)
+                        (:arm PCons ($hd $tl) $tl)))
+                    ($st_join : ^Rv64State
+                      (:with ^Rv64State $st2 (t0 (^logic.sym "rv64.guard.t0")))))
               (:ctor ^Rv64Cursor.MkRv64Cursor
                 (:bytes.push-le.u32 !buf (enc_addi 5u32 0u32 1i32))
-                $st2
-                $path
+                $st_join
+                $join_path
                 (^logic.vcons
                   (^logic.vc "fallthrough::L_after_guard" $path
                     (label_after_guard_pred $st2))
