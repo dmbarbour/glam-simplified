@@ -324,13 +324,13 @@ fn decode_pred_inner(
 /// Decode `stdlib/logic.glam`'s `Expr` inductive type by constructor name.
 pub fn decode_expr(val: &Value) -> Result<SymExpr, String> {
     let mut budget = MAX_DECODE_NODES;
-    decode_expr_inner(None, val, 0, &mut budget)
+    Ok(decode_expr_inner(None, val, 0, &mut budget)?.simplify())
 }
 
 /// Decode `Expr` using the live `ResolvedObject`'s constructor table.
 pub fn decode_expr_with_obj(obj: &ResolvedObject, val: &Value) -> Result<SymExpr, String> {
     let mut budget = MAX_DECODE_NODES;
-    decode_expr_inner(Some(obj), val, 0, &mut budget)
+    Ok(decode_expr_inner(Some(obj), val, 0, &mut budget)?.simplify())
 }
 
 fn decode_expr_inner(
@@ -356,55 +356,49 @@ fn decode_expr_inner(
     }
     let ctor_name = lookup_ctor_name(obj, data_name, *ctor_idx)?;
     let d = depth + 1;
+    // `R2H-HC-05`: build raw AST bottom-up in O(N) and simplify ONCE at the Pred/top-level boundary!
     match (ctor_name, fields.as_slice()) {
         ("Const", [Value::Int(IntKind::U64, n)]) => Ok(SymExpr::Const(*n)),
         ("Sym", [Value::Str(s)]) => Ok(SymExpr::Sym((**s).clone())),
-        ("Add", [a, b]) => Ok(SymExpr::bv_add(
-            decode_expr_inner(obj, a, d, budget)?,
-            decode_expr_inner(obj, b, d, budget)?,
+        ("Add", [a, b]) => Ok(SymExpr::Add(
+            Box::new(decode_expr_inner(obj, a, d, budget)?),
+            Box::new(decode_expr_inner(obj, b, d, budget)?),
         )),
-        ("Sub", [a, b]) => Ok(SymExpr::bv_sub(
-            decode_expr_inner(obj, a, d, budget)?,
-            decode_expr_inner(obj, b, d, budget)?,
+        ("Sub", [a, b]) => Ok(SymExpr::Sub(
+            Box::new(decode_expr_inner(obj, a, d, budget)?),
+            Box::new(decode_expr_inner(obj, b, d, budget)?),
         )),
         ("And", [a, b]) => Ok(SymExpr::And(
             Box::new(decode_expr_inner(obj, a, d, budget)?),
             Box::new(decode_expr_inner(obj, b, d, budget)?),
-        )
-        .simplify()),
+        )),
         ("Or", [a, b]) => Ok(SymExpr::Or(
             Box::new(decode_expr_inner(obj, a, d, budget)?),
             Box::new(decode_expr_inner(obj, b, d, budget)?),
-        )
-        .simplify()),
+        )),
         ("Xor", [a, b]) => Ok(SymExpr::Xor(
             Box::new(decode_expr_inner(obj, a, d, budget)?),
             Box::new(decode_expr_inner(obj, b, d, budget)?),
-        )
-        .simplify()),
+        )),
         ("Shl", [a, b]) => Ok(SymExpr::Shl(
             Box::new(decode_expr_inner(obj, a, d, budget)?),
             Box::new(decode_expr_inner(obj, b, d, budget)?),
-        )
-        .simplify()),
+        )),
         ("LShr", [a, b]) => Ok(SymExpr::LShr(
             Box::new(decode_expr_inner(obj, a, d, budget)?),
             Box::new(decode_expr_inner(obj, b, d, budget)?),
-        )
-        .simplify()),
+        )),
         ("AShr", [a, b]) => Ok(SymExpr::AShr(
             Box::new(decode_expr_inner(obj, a, d, budget)?),
             Box::new(decode_expr_inner(obj, b, d, budget)?),
-        )
-        .simplify()),
+        )),
         ("Mul", [a, b]) => Ok(SymExpr::Mul(
             Box::new(decode_expr_inner(obj, a, d, budget)?),
             Box::new(decode_expr_inner(obj, b, d, budget)?),
-        )
-        .simplify()),
-        ("Select", [m, addr]) => Ok(SymExpr::select(
-            decode_mem_inner(obj, m, d, budget)?,
-            decode_expr_inner(obj, addr, d, budget)?,
+        )),
+        ("Select", [m, addr]) => Ok(SymExpr::Select(
+            Box::new(decode_mem_inner(obj, m, d, budget)?),
+            Box::new(decode_expr_inner(obj, addr, d, budget)?),
         )),
         _ => Err(format!(
             "unknown `Expr` ctor `{ctor_name}` (#{ctor_idx}) with {} fields",
@@ -416,13 +410,13 @@ fn decode_expr_inner(
 /// Decode `stdlib/logic.glam`'s `Mem` inductive type by constructor name.
 pub fn decode_mem(val: &Value) -> Result<SymMem, String> {
     let mut budget = MAX_DECODE_NODES;
-    decode_mem_inner(None, val, 0, &mut budget)
+    Ok(decode_mem_inner(None, val, 0, &mut budget)?.simplify())
 }
 
 /// Decode `Mem` using the live `ResolvedObject`'s constructor table.
 pub fn decode_mem_with_obj(obj: &ResolvedObject, val: &Value) -> Result<SymMem, String> {
     let mut budget = MAX_DECODE_NODES;
-    decode_mem_inner(Some(obj), val, 0, &mut budget)
+    Ok(decode_mem_inner(Some(obj), val, 0, &mut budget)?.simplify())
 }
 
 fn decode_mem_inner(
@@ -450,7 +444,7 @@ fn decode_mem_inner(
     let d = depth + 1;
     match (ctor_name, fields.as_slice()) {
         ("InitMem", [Value::Str(s)]) => Ok(SymMem::Init((**s).clone())),
-        ("Store", [m, addr, v]) => Ok(SymMem::store(
+        ("Store", [m, addr, v]) => Ok(SymMem::store_presimplified(
             decode_mem_inner(obj, m, d, budget)?,
             decode_expr_inner(obj, addr, d, budget)?,
             decode_expr_inner(obj, v, d, budget)?,
@@ -481,5 +475,78 @@ mod tests {
                 "table not strictly sorted: {table:?}"
             );
         }
+    }
+
+    #[test]
+    fn audit_r2h_3_vc_value_and_sexpr_linear_simplify_and_shared_budget() {
+        use std::sync::Arc;
+        // 1. `R2H-HC-05a`: 200-deep `And` spine wrapping a 4,095-node balanced `Xor` tree MUST
+        //    decode & simplify in a SINGLE O(N) pass (<< 1s)!
+        let sym = |name: &str| Value::Data {
+            data_name: "Expr".to_string(),
+            ctor_idx: CANONICAL_EXPR_CTORS
+                .iter()
+                .position(|&c| c == "Sym")
+                .unwrap(),
+            fields: Arc::new(vec![Value::Str(Arc::new(name.to_string()))]),
+        };
+        let xor_idx = CANONICAL_EXPR_CTORS
+            .iter()
+            .position(|&c| c == "Xor")
+            .unwrap();
+        let and_idx = CANONICAL_EXPR_CTORS
+            .iter()
+            .position(|&c| c == "And")
+            .unwrap();
+        fn build_balanced_xor(
+            depth: usize,
+            idx: usize,
+            xor_idx: usize,
+            sym: &dyn Fn(&str) -> Value,
+        ) -> Value {
+            if depth == 0 {
+                return sym(&format!("x{idx}"));
+            }
+            Value::Data {
+                data_name: "Expr".to_string(),
+                ctor_idx: xor_idx,
+                fields: Arc::new(vec![
+                    build_balanced_xor(depth - 1, idx * 2, xor_idx, sym),
+                    build_balanced_xor(depth - 1, idx * 2 + 1, xor_idx, sym),
+                ]),
+            }
+        }
+        let mut cur = build_balanced_xor(11, 0, xor_idx, &sym); // 4,095 nodes, depth 11
+        for i in 0..200 {
+            cur = Value::Data {
+                data_name: "Expr".to_string(),
+                ctor_idx: and_idx,
+                fields: Arc::new(vec![cur, sym(&format!("y{i}"))]),
+            };
+        }
+        let t0 = std::time::Instant::now();
+        let decoded = decode_expr(&cur).expect("R2H-HC-05a: O(N) decode must succeed");
+        assert!(
+            t0.elapsed().as_secs_f64() < 1.0,
+            "R2H-HC-05a: single-pass simplify must finish rapidly, took {:?}",
+            t0.elapsed()
+        );
+        assert!(matches!(decoded, SymExpr::And(_, _)));
+
+        // 2. `R2H-HC-05b`: Multi-form `(vcs (vc ...) ...)` shares ONE cumulative `total_nodes`
+        //    budget (`MAX_HOARE_PROG_NODES = 65_536`) instead of resetting per form!
+        let mut many_vcs = String::from("(vcs");
+        for i in 0..22_000 {
+            // Each `(vc ...)` consumes 3 nodes (`Pred::Eq`, `Const`, `Const`).
+            many_vcs.push_str(&format!(" (vc \"v{i}\" (goal (= 1 1)))"));
+        }
+        many_vcs.push(')');
+        let err = crate::vc_sexpr::parse_vc_spec(&many_vcs).expect_err(
+            "R2H-HC-05b: cumulative multi-form VC nodes must exceed MAX_HOARE_PROG_NODES",
+        );
+        assert!(
+            err.contains("node limit"),
+            "R2H-HC-05b: expected shared node limit error, got: {err}"
+        );
     }
 }

@@ -511,17 +511,29 @@ fn render_project_html(
     };
     let css = user_theme_css(db, user_specs, pure);
 
-    let summary = get_str(&obj, &["META", "doc", "summary"]).unwrap_or_default();
-    let tags = get_str(&obj, &["META", "doc", "tags"]).unwrap_or_default();
+    let summary = truncate_utf8(
+        &get_str(&obj, &["META", "doc", "summary"]).unwrap_or_default(),
+        MAX_VIEW_DOC_BYTES,
+    )
+    .to_string();
+    let tags = truncate_utf8(
+        &get_str(&obj, &["META", "doc", "tags"]).unwrap_or_default(),
+        MAX_VIEW_DOC_BYTES,
+    )
+    .to_string();
     let custom_view_html = get_str(&obj, &["META", "view", "html"]);
 
-    // Strictly sandbox third-party object-defined HTML (`sandbox=""` disables scripts & same-origin!).
+    // Strictly sandbox third-party object-defined HTML (`sandbox=""` disables scripts & same-origin!)
+    // and cap rendered payload bytes before single-pass escaping (`R2H-HC-06`).
     let iframe_block = match custom_view_html {
-        Some(raw) => format!(
-            "<h2>Object-Defined View (<code>META.view.html</code> — sandboxed)</h2>\
-             <iframe sandbox=\"\" srcdoc=\"{}\"></iframe>",
-            html_attr_escape(&raw)
-        ),
+        Some(raw) => {
+            let capped = truncate_utf8(&raw, MAX_VIEW_HTML_BYTES);
+            format!(
+                "<h2>Object-Defined View (<code>META.view.html</code> — sandboxed)</h2>\
+                 <iframe sandbox=\"\" srcdoc=\"{}\"></iframe>",
+                html_attr_escape(capped)
+            )
+        }
         None => String::new(),
     };
 
@@ -767,18 +779,52 @@ fn api_v1_bundle(db: &GlamDb, alg_s: &str, hex_s: &str) -> HttpResponse {
     }
 }
 
+/// Maximum byte size rendered for `META.doc.*` fields in HTTP views (`R2H-HC-06`).
+const MAX_VIEW_DOC_BYTES: usize = 4 * 1024;
+/// Maximum byte size rendered for `META.view.html` before attribute escaping (`R2H-HC-06`).
+const MAX_VIEW_HTML_BYTES: usize = 256 * 1024;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn get_str(obj: &ResolvedObject, segs: &[&str]) -> Option<String> {
     eval_str_slot(obj, &SlotPath::new(segs.iter().copied()))
 }
 
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn html_attr_escape(s: &str) -> String {
-    html_escape(s).replace('"', "&quot;").replace('\'', "&#39;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn url_path_encode(s: &str, allow_slash: bool) -> String {
@@ -869,5 +915,21 @@ mod phase_c2_http_concurrency_tests {
         assert_eq!(active.load(Ordering::SeqCst), 1);
         drop(g);
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn audit_r2h_3_http_view_single_pass_escape_and_utf8_cap() {
+        assert_eq!(html_escape("a&<b>c"), "a&amp;&lt;b&gt;c");
+        assert_eq!(html_attr_escape("a&<b>\"'c"), "a&amp;&lt;b&gt;&quot;&#39;c");
+        // UTF-8 multi-byte char boundary safety:
+        let multi = "é".repeat(3000); // 6,000 bytes (2 bytes per char)
+        let capped = truncate_utf8(&multi, MAX_VIEW_DOC_BYTES);
+        assert_eq!(capped.len(), MAX_VIEW_DOC_BYTES);
+        assert_eq!(truncate_utf8("éa", 1), "");
+        assert_eq!(truncate_utf8("éa", 2), "é");
+        // Oversized `"` string capped to MAX_VIEW_HTML_BYTES before single-pass escaping:
+        let huge_quotes = "\"".repeat(1_000_000);
+        let esc = html_attr_escape(truncate_utf8(&huge_quotes, MAX_VIEW_HTML_BYTES));
+        assert_eq!(esc.len(), MAX_VIEW_HTML_BYTES * 6);
     }
 }

@@ -1,7 +1,7 @@
 # Pre-Phase-5 Post-Overhaul Audit Plan (Paired V+H Convergence)
 
 - **Date:** 2027-01-02
-- **Status:** Active — Round 1 (`R1-V` + `R1-H`) **CLOSED** (`59/59` C/H/M + `7/7` L); Round 2 Vertical (`R2-V`) **CLOSED** (`22/22` C/H/M + `2/2` L across 5 waves); advancing to Round 2 Horizontal (`R2-H`) (quota: up to **3 paired rounds** = 6 alternating passes)
+- **Status:** Active — Round 1 (`R1-V` + `R1-H`) **CLOSED** (`59/59` C/H/M + `7/7` L); Round 2 (`R2-V` + `R2-H`) **CLOSED** (`35/35` C/H/M + `4/4` L); advancing to Round 3 Vertical (`R3-V`) (final quota round: 3 paired rounds = 6 alternating passes)
 - **Baseline Commit:** `45f285d` (`origin/main` synced; post-`ErasedIr`, GADT+Quotient, Linear-State-Lenses, `FlatSlab`/`BytesCodec`, `AutoPar`, and Deterministic Concurrency C1–C5; `237/237` fast [`14.884s`], `27/27` stress incl. `shuttle`/`loom`, `9/9` guardrails, `kernel_loc = 6,013 <= 6,030`, Lean 4.37.1 `23/23` Lake jobs / `42` `#print axioms` theorems / `0 sorryAx`)
 - **Predecessor:** [`PrePhase5Audit-2026-12-30.md`](PrePhase5Audit-2026-12-30.md) *(Archived — R1–R20 `569/569` C/H/M closed at `5f5955f`)*
 
@@ -52,8 +52,9 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
 |---|---|---|---|---|---|---|---|---|---|---|
 | **R1** | `R1-V` (S1–S5) | `45f285d` | 2 | 12 | 25 | 5 | **39** (+ 5 L) | **39/39** (+ 5/5 L) | `141d6ce` | 6 waves (`R1V-1..6`); `246/246` fast (`17.1s`), `28/28` stress, `9/9` guardrails, Lean `23/23` jobs + `24/24` exports checked live by Lean 4.37.1 |
 | **R1** | `R1-H` (HA–HC) | `141d6ce` | 1 | 10 | 9 | 2 | **20** (+ 2 L) | **20/20** (+ 2/2 L) | `68af951` | 5 waves (`R1H-1..5`); `252/252` fast (`17.1s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6171<=6175`), live Lean 4.37.1 verified |
-| **R2** | `R2-V` (S1–S5) | `68af951` | 5 | 8 | 9 | 2 | **22** (+ 2 L) | **22/22** (+ 2/2 L) | Wave `R2V-5` merge | 5 waves (`R2V-1..5`); `259/259` fast (`19.0s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6173<=6175`), Lean `23/23` jobs (`48` `#print axioms`) + 7 exports live-checked by Lean 4.37.1 |
-| **R2** | `R2-H` (HA–HC) | post-`R2V-5` | — | — | — | — | *(next)* | — | — | Round 2 horizontal pass on clean post-`R2-V` `main` |
+| **R2** | `R2-V` (S1–S5) | `68af951` | 5 | 8 | 9 | 2 | **22** (+ 2 L) | **22/22** (+ 2/2 L) | `e9e3a4e` | 5 waves (`R2V-1..5`); `259/259` fast (`19.0s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6173<=6175`), Lean `23/23` jobs (`48` `#print axioms`) + 7 exports live-checked by Lean 4.37.1 |
+| **R2** | `R2-H` (HA–HC) | `e9e3a4e` | 3 | 5 | 5 | 2 | **13** (+ 2 L) | **13/13** (+ 2/2 L) | Wave `R2H-3` merge | 3 waves (`R2H-1..3`, incl. structural `autopar` cluster fix); `0` C/H/M in Kernel TCB/Lean/Concurrency/DB/Solver; `264/264` fast (`16.55s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6170<=6175`), live Lean 4.37.1 verified |
+| **R3** | `R3-V` (S1–S5) | post-`R2H-3` | — | — | — | — | *(next)* | — | — | Round 3 vertical pass on clean post-`R2-H` `main` |
 
 ---
 
@@ -167,7 +168,28 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
   - `R2V-S4-03` (Medium): Enabled `needs_indexed_motive` for full-arm `motive_arity == 0` `Match` on indexed GADTs (`!d.indices.is_empty()`), verified live with host Lean 4.37.1 (`7/7` dumped exports clean, `0` warnings / `0 sorryAx`).
   - `R2V-S4-04` (Medium): Added signed 12-bit bounds VCs (`rv64_arg_a_fits_imm12`, `rv64_arg_b_fits_imm12`, `rv64_msg_rel_fits_imm12`, `rv64_msg_len_fits_imm12`) and a 6th scoped mutant `META.mutant.arg_a_overflows_imm12` (`6/6` killed) in `stdlib/isa_rv64i.glam`.
   - `R2V-S4-05` (Low): Wired `PackedWord.{pack, get_rd, get_rs1, set_rd, set_imm}` in `stdlib/refines_view_stress.glam` directly to `rd_shift`, `rs1_shift`, `rd_clear_mask`, `imm_clear_mask`, and `imm_field_mask` (single source of truth shared with QF_ABV LRAT proof).
-- **Wave `R2V-5` (`glam-db`):**
+- **Wave `R2V-5` (`glam-db`, commit `0da2e3b`, merged `e9e3a4e`):**
   - `R2V-S5-01` (High): Removed `..` wildcards in `vcs.rs::slot_structurally_changed`, comparing `DataDecl.{indices, is_prop}` and `SlotLayer.prior_mult` exhaustively across `diff_resolved_slot_paths`, Tier 1 OCC, and bundle witness validation.
   - `R2V-S5-02` (High): Exhaustively destructured `ResolvedSlot::DataDecl` in `vcs.rs::collect_slot_raw_refs` (traversing `indices` and `ctor.ret_indices`) and mirrored into `SlotBody::{DataSchema, CtorField}` in `body_uses_trait_bundle` and `scan_body`.
   - `R2V-S5-03` (Medium): Rewrote `GlamDb::init_defaults_for` to construct `Spec`+`Commit` envelopes in memory and claim refs via atomic `cas_put_envelopes_and_swap_ref(..., None, ...)` (zero TOCTOU overwrite, zero orphan envelopes).
+
+### Pass `R2-H` (Horizontal Cross-Cutting HA–HC — Base `e9e3a4e` — **13/13 C/H/M + 2/2 L Fixed**)
+
+- **Wave `R2H-1` (`glam-obj::autopar` + `glam-obj::ir` + `glam-eval` — Root-Cause Cluster Fix, commit `d488729`, merged `decb266`):**
+  - `R2H-HB-01` (Critical): Fixed vacuous truth on empty `FieldTrie::Node` in `normalize`/`is_all_untouched`/`is_all_readonly_or_untouched` and guarded `extract_trie_from_state_out` against 0-field `AbsVal::Ctor` (substructural `:linear` flags can never drop writes or parallelize RAW dependencies).
+  - `R2H-HB-02` (Critical): Stored exact `param_owns: Vec<IrOwn>` on `FnSummary` and aligned `eval_abs_app` Cases 4 & 5 strictly by `arg_ids.len() == sum.param_owns.len()` + `param_owns[i] != IrOwn::Erased` (never filtering `*aid != IrId::ERASED`), eliminating parameter shifts on non-`Usage::Zero` `Prop`/`Type` args.
+  - `R2H-HB-03` / `R2H-HA-01` (Critical): Added `StateRetShape::PairFstErased` (`ir.rs`, `autopar.rs`, `eval.rs`) and tracked `ret_shape` explicitly on `ChainItem::StateStep`, preserving `LetPair { own1, own2: Erased }` unboxing across `SeqStep`, `ParWave`, and `rebuild_unchanged_chain`.
+  - `R2H-HB-04` (High): Propagated serialization barriers (`has_barrier`) from 0-arity `Slot`/`Layer` refs (and missing/`:abstract` summaries), `eval_abs_app` conservative fallbacks, and callback arguments of `ForRange*`/`IterateUntil`/`Array{Tabulate,Map,Reduce,Scan}`/`QuotLift` via `is_known_barrier_free_callback`.
+  - `R2H-HC-01` (High): Collapsed empty/untracked `AbsVal::Ctor`/`Pair` to `AbsVal::Unknown`, capped `MAX_ABSVAL_DEPTH = 12`, and enforced monotonic `MAX_EVAL_ABS_WORK = 16_384` across `eval_abs` (`If`/`Match`/`TryAlt`/`Lam`/`Rec`/`Lazy`), failing closed to root `writes_excl([])` + `has_barrier = true`.
+  - `R2H-HB-05` (Medium): Enforced bidirectional barrier dominance edges (`last_barrier_idx` and pre-barrier `PureLet`s) in Kahn wave scheduling so `PureLet`s can never hoist across serialization barriers.
+  - `R2H-HB-06` / `R2H-HA-05` (Low): `eval_abs` on `IrNode::ParState` now sets `has_barrier = true` and conservatively scans `branches` and `cont`.
+- **Wave `R2H-2` (`glam-kernel` + `glam-obj`, commit `2cf3638`, merged `5e32267`):**
+  - `R2H-HC-02` (High): Computed `base_env_digest = hash_base_env(&env_with_data)` AFTER stripping shadowed `obj.slots` in `cache.rs::check_resolved` so shadowing a `base_env` decl cannot hit stale `CheckCache` entries.
+  - `R2H-HC-03` (High): Saved/restored and incremented `self.ast_depth` against `MAX_NON_LET_DEPTH (128)` on every `:peek` and `<-` step in `sexpr.rs::elab_state_block`.
+  - `R2H-HC-04` (High): Switched `glam_kernel::Env` to `Arc<Decl>` + `Arc<InductiveDecl>` (`insert_decl_arc`, `kernel_loc` down to `6,170 <= 6,175`), added `SlotDeclCache` (`Arc<Decl>` + cached `Vec<BuiltinId>`) in `cache.rs`, and enforced `MAX_PRIOR_ELAB_NODES = 1_000_000` across `cache.rs`, `infer.rs`, `ir.rs`, and `sexpr.rs`.
+  - `R2H-HA-03` (Medium): Computed `SlotLayer.prior_mult` in `resolve.rs` under the exact consumer layer's `ReadDep::{Interface, Impl, PriorImpl}` footprint (matching `cache.rs:853`) and hashed `prior_mult.tag()` into `layer_impl` (`ImplHash`).
+  - `R2H-HA-04` (Low): Enforced `depth <= MAX_PATH_SEGMENTS` in `envelope.rs::read_read_dep` and `read_parent_edge::LateBound`.
+- **Wave `R2H-3` (`glam-verify` + `glam-cli`):**
+  - `R2H-HA-02` (Medium): Extended `lean_export.rs::check_indices_disjoint` fail-closed guard to cover natively indexed inductives (`!decl.indices.is_empty()`), verified live with host Lean 4.37.1 (`3/3` exports clean, `0` warnings / `0 sorryAx`).
+  - `R2H-HC-05` (Medium): Eliminated repeated bottom-up `O(D * N)` `.simplify()` re-traversal in `vc_value.rs` & `vc_sexpr.rs` (constructing raw `SymExpr`/`SymMem` and simplifying once per `Pred`/top-level boundary) and threaded one shared `total_nodes` budget across all forms in `parse_vc_spec`.
+  - `R2H-HC-06` (Medium): Added UTF-8-safe caps (`MAX_VIEW_DOC_BYTES = 4 KiB`, `MAX_VIEW_HTML_BYTES = 256 KiB`) and single-pass `html_escape` / `html_attr_escape` builders in `http_server.rs::render_project_html`.

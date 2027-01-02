@@ -1743,10 +1743,11 @@ impl<'a> TermExporter<'a> {
                     }
                     return Ok(None);
                 }
-                // Demoted-index (`use_indices`) inductives turn parameters into Lean indices
-                // whose `injection` arity/HEq behavior is non-uniform; fail closed on nested
-                // same-constructor injection (different constructors already succeeded above).
-                if self.indexed_inds.contains_key(d1) {
+                // Demoted-index (`use_indices`) AND natively indexed (`!decl.indices.is_empty()`)
+                // inductives have Lean index parameters whose `injection` arity/HEq behavior is
+                // non-uniform; fail closed on nested same-constructor injection (different
+                // constructors already succeeded above) (`R2V-S4-01`, `R2H-HA-02`).
+                if self.indexed_inds.contains_key(d1) || !decl.indices.is_empty() {
                     return Ok(None);
                 }
                 let Some(cdecl) = decl.ctors.get(*c1) else {
@@ -7928,5 +7929,53 @@ mod tests {
             exp_nu.lean_source
         );
         maybe_dump_lean("audit_r2v_4_nonunif_dep.lean", &exp_nu.lean_source);
+
+        // 3. `R2H-HA-02` negative: natively indexed inductive (`!decl.indices.is_empty()`) used
+        //    as a nested index value MUST fail closed into `skipped_slots` rather than emitting
+        //    naive non-indexed `injection` skips!
+        let src_native_idx = r#"(:tx
+          (:data IdxBox () : ((~n : :U64))
+            (Mk ($n : :U64) ($x : :U64) : ($n)))
+          (:data Outer () : ((~b : (:Data ^IdxBox 0)))
+            (O0 ($v : :U64) : ((:ctor ^IdxBox.Mk 0 0)))
+            (O1 ($v : :U64) : ((:ctor ^IdxBox.Mk 0 1))))
+          (:introduce only_o0 :
+            (:pi (($o : (:Data Outer (:ctor IdxBox.Mk 0 0)))) :U64) =
+            (:lam (($o : (:Data Outer (:ctor IdxBox.Mk 0 0))))
+              (:match $o Outer :U64
+                (:arm O0 ($v) $v))))
+        )"#;
+        let doc_ni = parse_tx_sexpr(src_native_idx).expect("parse R2H-HA-02 native idx test");
+        let mut store_ni = SpecStore::new();
+        let root_ni = store_ni.insert(SpecNode {
+            parents: doc_ni.delta.add_parents,
+            clauses: doc_ni.delta.clauses,
+        });
+        let rep_ni = check_object(
+            &mut store_ni,
+            &mut CheckCache::new(),
+            &std_eval_env(),
+            root_ni,
+        )
+        .expect("check R2H-HA-02 native idx test");
+        let exp_ni =
+            export_resolved_object_to_lean(&rep_ni.resolved, "audit_r2h_3/native_idx_failclosed");
+        assert!(
+            exp_ni.skipped_slots.iter().any(|(k, m)| k == "only_o0"
+                && m.contains("cannot be discharged by non-dependent index disjointness")),
+            "R2H-HA-02: nested natively-indexed inductive injection must fail closed into skipped_slots; skipped={:?}",
+            exp_ni.skipped_slots
+        );
+        assert!(
+            !exp_ni
+                .lean_source
+                .contains(&format!("def {}", slot_lean_name("only_o0"))),
+            "R2H-HA-02: skipped only_o0 must not be emitted:\n{}",
+            exp_ni.lean_source
+        );
+        maybe_dump_lean(
+            "audit_r2h_3_native_idx_failclosed.lean",
+            &exp_ni.lean_source,
+        );
     }
 }
