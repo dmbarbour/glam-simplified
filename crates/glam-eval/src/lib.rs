@@ -8772,4 +8772,231 @@ mod tests {
             "fuzzer must actively exercise real inferred forks, saw only {total_inferred_forks}"
         );
     }
+
+    #[test]
+    fn audit_r1v_3_autopar_cross_path_closure_copy_exactdiff_and_deep_chain() {
+        use glam_kernel::IntKind;
+        use glam_obj::{
+            AutoParConfig, CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr,
+        };
+
+        let run_both = |src: &str, entry: &str| -> (Value, Value, glam_obj::AutoParStats) {
+            let tx = parse_tx_sexpr(src).expect("parse");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let resolved = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), h)
+                .expect("check")
+                .resolved;
+            let sp = SlotPath::from_dotted(entry);
+            let ev = ObjectEvaluator::new(
+                resolved,
+                EvalConfig {
+                    threads: 4,
+                    par_threshold: 1,
+                    ..Default::default()
+                },
+            );
+            let seq = ev.eval_slot(&sp).expect("eval_slot");
+            let cfg = AutoParConfig {
+                par_cost_threshold: 1,
+                ..AutoParConfig::default()
+            };
+            let (par, st) = ev.eval_slot_autopar(&sp, cfg).expect("eval_slot_autopar");
+            (seq, par, st)
+        };
+
+        // 1. R1V-S2-04: Cross-path state movement `Mk(a, a)` (copying field `a` into `b`),
+        //    followed by mutating `a` -> MUST mark `a` ReadOnly and serialize!
+        {
+            let src = r#"(:tx
+              (:struct :linear PairSt (a : :U64) (b : :U64))
+              (:introduce copy_a_to_b : (:-> (! PairSt) PairSt) =
+                (:lam ((!s : PairSt))
+                  (:match !s PairSt PairSt
+                    (:arm Mk ($a $b)
+                      (:ctor PairSt.Mk $a $a)))))
+              (:introduce bump_a : (:-> (! PairSt) PairSt) =
+                (:lam ((!s : PairSt))
+                  (:focus PairSt !s a ($va)
+                    (:for-range :U64 8 $va (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc 1))))))
+              (:introduce main : :U64 =
+                (:let (!s0 : PairSt) (:ctor PairSt.Mk 10 99)
+                  (:let (!s1 : PairSt) (copy_a_to_b !s0)
+                    (:let (!s2 : PairSt) (bump_a !s1)
+                      (:match !s2 PairSt :U64
+                        (:arm Mk ($a $b) (:u64.add.wrap (:u64.mul.wrap $a 100) $b))))))))"#;
+            let (seq, par, st) = run_both(src, "main");
+            assert_eq!(
+                par, seq,
+                "R1V-S2-04: cross-path copy must preserve exact semantics"
+            );
+            assert_eq!(par, Value::Int(IntKind::U64, 1810));
+            assert_eq!(
+                st.inferred_forks, 0,
+                "R1V-S2-04: copy_a_to_b reads a, so it MUST NOT parallelize with bump_a"
+            );
+        }
+
+        // 2. R1V-S2-05: Escaping closure inside step capturing state field `a` MUST mark `a` read!
+        {
+            let src = r#"(:tx
+              (:struct :linear PairSt (a : :U64) (b : :U64))
+              (:introduce apply_fn : (:-> ($ (:-> ($ :U64) :U64)) ($ :U64) :U64) =
+                (:lam (($f : (:-> ($ :U64) :U64)) ($x : :U64)) ($f $x)))
+              (:introduce capture_a : (:-> (! PairSt) PairSt) =
+                (:lam ((!s : PairSt))
+                  (:match !s PairSt PairSt
+                    (:arm Mk ($a $b)
+                      (:let ($f : (:-> ($ :U64) :U64)) (:lam (($x : :U64)) (:u64.add.wrap $x $a))
+                        (:ctor PairSt.Mk $a (apply_fn $f $b)))))))
+              (:introduce bump_a : (:-> (! PairSt) PairSt) =
+                (:lam ((!s : PairSt))
+                  (:focus PairSt !s a ($va)
+                    (:for-range :U64 8 $va (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc 1))))))
+              (:introduce main : :U64 =
+                (:let (!s0 : PairSt) (:ctor PairSt.Mk 10 5)
+                  (:let (!s1 : PairSt) (capture_a !s0)
+                    (:let (!s2 : PairSt) (bump_a !s1)
+                      (:match !s2 PairSt :U64
+                        (:arm Mk ($a $b) (:u64.add.wrap (:u64.mul.wrap $a 100) $b))))))))"#;
+            let (seq, par, st) = run_both(src, "main");
+            assert_eq!(
+                par, seq,
+                "R1V-S2-05: closure capturing field `a` must match sequential"
+            );
+            assert_eq!(par, Value::Int(IntKind::U64, 1815));
+            assert_eq!(
+                st.inferred_forks, 0,
+                "R1V-S2-05: capture_a captures `a` in Lam -> must serialize with bump_a"
+            );
+        }
+
+        // 3. R1V-S2-06: Copyable (`:struct` non-linear) state chain with multi-use step MUST NOT
+        //    crash with `LinearVarMoved` when parallelized!
+        {
+            let src = r#"(:tx
+              (:data CSt () (Mk ($ :U64) ($ :U64)))
+              (:introduce step_a : (:-> ($ CSt) CSt) =
+                (:lam (($s : CSt))
+                  (:match $s CSt CSt
+                    (:arm Mk ($a $b)
+                      (:let ($a2 : :U64)
+                        (:for-range :U64 8 $a (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc 1)))
+                        (:ctor CSt.Mk $a2 $b))))))
+              (:introduce step_b : (:-> ($ CSt) CSt) =
+                (:lam (($s : CSt))
+                  (:match $s CSt CSt
+                    (:arm Mk ($a $b)
+                      (:let ($b2 : :U64)
+                        (:for-range :U64 8 $b (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc 2)))
+                        (:ctor CSt.Mk $a $b2))))))
+              (:introduce main : :U64 =
+                (:let ($s0 : CSt) (:ctor CSt.Mk 1 2)
+                  (:let ($s1 : CSt) (step_a $s0)
+                    (:let ($s2 : CSt) (step_b $s1)
+                      (:let ($x : :U64) (:match $s2 CSt :U64 (:arm Mk ($a $b) (:u64.add.wrap $a $b)))
+                        (:let ($y : :U64) (:match $s2 CSt :U64 (:arm Mk ($a $b) (:u64.mul.wrap $a $b)))
+                          (:u64.add.wrap $x $y))))))))"#;
+            let (seq, par, st) = run_both(src, "main");
+            assert_eq!(
+                par, seq,
+                "R1V-S2-06: copyable state parallel wave must preserve Copy ownership"
+            );
+            assert!(
+                st.inferred_forks >= 1,
+                "R1V-S2-06: independent copyable state steps should still parallelize cleanly"
+            );
+        }
+
+        // 4. R1V-S2-07: Symbolic scalar `ExactDiff` (`lo + (hi - lo) = hi`) writing `a[hi]` MUST
+        //    NOT be misclassified as range `[lo, hi)` disjoint from `[hi, 8)`!
+        {
+            let src = r#"(:tx
+              (:struct :linear ArrSt (arr : (:Array 8 :U64)))
+              (:introduce write_at_mid :
+                (:pi (($lo : :U64)
+                      ($hi : :U64)
+                      (~p1 : (:Eq :Bool (:u64.sub.ok $hi $lo) :true))
+                      (~p2 : (:Eq :Bool (:u64.add.ok $lo (:u64.sub.exact $hi $lo ~p1)) :true))
+                      (!s : ArrSt))
+                  ArrSt) =
+                (:lam (($lo : :U64)
+                       ($hi : :U64)
+                       (~p1 : (:Eq :Bool (:u64.sub.ok $hi $lo) :true))
+                       (~p2 : (:Eq :Bool (:u64.add.ok $lo (:u64.sub.exact $hi $lo ~p1)) :true))
+                       (!s : ArrSt))
+                  (:focus ArrSt !s arr ($a)
+                    (:let ($idx : :U64) (:u64.add.exact $lo (:u64.sub.exact $hi $lo ~p1) ~p2)
+                      (:for-range (:Array 8 :U64) 2 $a
+                        (:lam (($k : :U64) ($cur : (:Array 8 :U64)))
+                          (:array-set :U64 8 $cur $idx 77)))))))
+              (:introduce write_upper : (:-> (! ArrSt) ArrSt) =
+                (:lam ((!s : ArrSt))
+                  (:focus ArrSt !s arr ($a)
+                    (:for-range (:Array 8 :U64) 4 $a
+                      (:lam (($i : :U64) ($cur : (:Array 8 :U64)))
+                        (:array-set :U64 8 $cur (:u64.add.wrap 4 $i) 88))))))
+              (:introduce main : :U64 =
+                (:let (!s0 : ArrSt) (:ctor ArrSt.Mk (:array-tabulate :U64 8 (:lam (($i : :U64)) $i)))
+                  (:let (!s1 : ArrSt) (write_at_mid 0 4 (:refl :Bool :true) (:refl :Bool :true) !s0)
+                    (:let (!s2 : ArrSt) (write_upper !s1)
+                      (:match !s2 ArrSt :U64 (:arm Mk ($a) (:array-get :U64 8 $a 4))))))))"#;
+            let (seq, par, st) = run_both(src, "main");
+            assert_eq!(
+                par, seq,
+                "R1V-S2-07: ExactDiff scalar write at index 4 must match sequential"
+            );
+            assert_eq!(par, Value::Int(IntKind::U64, 88));
+            assert_eq!(
+                st.inferred_forks, 0,
+                "R1V-S2-07: ExactDiff scalar idx=4 collides with [4,8) -> must NOT parallelize!"
+            );
+        }
+
+        // 5. R1V-S2-08: 22-deep reverse-alphabetical acyclic call chain (`a00 -> a01 -> ... -> a21`)
+        //    exceeding `MAX_FIXED_POINT_ROUNDS = 16` MUST still propagate `a21`'s read of `a`!
+        {
+            let mut src = String::from("(:tx\n  (:struct :linear PairSt (a : :U64) (b : :U64))\n");
+            // `a00` calls `a01` ... calls `a21` which reads field `a` and updates `b`!
+            for i in 0..21 {
+                src.push_str(&format!(
+                    "  (:introduce a{i:02} : (:-> (! PairSt) PairSt) = (:lam ((!s : PairSt)) (a{:02} !s)))\n",
+                    i + 1
+                ));
+            }
+            src.push_str(
+                r#"  (:introduce a21 : (:-> (! PairSt) PairSt) =
+    (:lam ((!s : PairSt))
+      (:match !s PairSt PairSt
+        (:arm Mk ($a $b)
+          (:let ($nb : :U64)
+            (:for-range :U64 8 $b (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $a)))
+            (:ctor PairSt.Mk $a $nb))))))
+  (:introduce bump_a : (:-> (! PairSt) PairSt) =
+    (:lam ((!s : PairSt))
+      (:focus PairSt !s a ($va)
+        (:for-range :U64 8 $va (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc 1))))))
+  (:introduce main : :U64 =
+    (:let (!s0 : PairSt) (:ctor PairSt.Mk 3 10)
+      (:let (!s1 : PairSt) (a00 !s0)
+        (:let (!s2 : PairSt) (bump_a !s1)
+          (:match !s2 PairSt :U64
+            (:arm Mk ($a $b) (:u64.add.wrap (:u64.mul.wrap $a 1000) $b))))))))"#,
+            );
+            let (seq, par, st) = run_both(&src, "main");
+            assert_eq!(
+                par, seq,
+                "R1V-S2-08: 22-deep acyclic chain must match sequential"
+            );
+            // a00 reads a=3, sets b = 10 + 8*3 = 34; then bump_a sets a = 3+8 = 11 -> 11034!
+            assert_eq!(par, Value::Int(IntKind::U64, 11034));
+            assert_eq!(
+                st.inferred_forks, 0,
+                "R1V-S2-08: SCC reverse-topo must propagate a21's read of `a` all the way to `a00`!"
+            );
+        }
+    }
 }

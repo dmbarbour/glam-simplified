@@ -19,12 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use glam_kernel::{ArithOp, BuiltinId, Env, GlobalKey, PrimOp, Term};
+use glam_kernel::{ArithOp, BuiltinId, Env, GlobalKey, IntKind, PrimOp, Term};
 
 use crate::ObjError;
 use crate::ir::{
     ArrayPatchSpec, IrArena, IrArm, IrId, IrNode, IrOwn, IrParBranch, IrParPlan, JoinPlan,
-    ProjPlan, StateRetShape, SymBound, compile_layer_to_ir_with_ind_cache,
+    ProjPlan, StateRetShape, SymBound, build_layer_kernel_env, compile_layer_to_ir_with_ind_cache,
 };
 use crate::path::SlotPath;
 use crate::resolve::{ResolvedObject, ResolvedSlot};
@@ -36,6 +36,8 @@ pub const DEFAULT_AUTOPAR_COST_THRESHOLD: u32 = 32;
 pub const DEFAULT_MAX_TRIE_DEPTH: usize = 5;
 const MAX_INDEX_SET_TERMS: usize = 8;
 const MAX_FIXED_POINT_ROUNDS: usize = 16;
+const MAX_CHAIN_WINDOW: usize = 128;
+const MAX_AUTOPAR_REWRITE_DEPTH: usize = 256;
 
 /// Configuration for static opportunistic auto-parallelism.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +148,7 @@ impl IndexAccess {
                 let g = gcd_u64(*s1, *s2);
                 g > 1 && (*r1 % g) != (*r2 % g)
             }
-            // Constant single-element range `[c, c+1)` vs stride `{ s*k + r }`:
+            // Constant single-element range `[c, c+1)` vs stride `{ s*k + r }` (`R1V-S1-05` / `R1V-S2-07`):
             (
                 IndexAccess::Range {
                     lo: SymBound::Const(lo),
@@ -161,10 +163,11 @@ impl IndexAccess {
                     hi: SymBound::Const(hi),
                 },
             ) => {
-                if *lo < 0 || *hi <= *lo {
+                // Empty or entirely negative range `[lo, hi)` cannot intersect non-negative stride indices.
+                if *hi <= 0 || *hi <= *lo {
                     return true;
                 }
-                if *hi - *lo == 1 {
+                if *lo >= 0 && *hi - *lo == 1 && *stride > 0 {
                     (*lo as u64) % *stride != *rem
                 } else {
                     false
@@ -819,6 +822,14 @@ pub fn extract_confluent_ops(obj: &ResolvedObject) -> Vec<ConfluentOpInfo> {
         {
             continue;
         }
+        // `R1V-S2-09`: reject any `ConfluentAccum` instance whose law proof cone depends on an
+        // unproven `:abstract` axiom (or unsolved unification meta)!
+        if [&sp_id_l, &sp_id_r, &sp_assoc, &sp_comm]
+            .iter()
+            .any(|law_sp| slot_cone_has_abstract(obj, law_sp))
+        {
+            continue;
+        }
 
         out.push(ConfluentOpInfo {
             instance_prefix: prefix,
@@ -828,6 +839,108 @@ pub fn extract_confluent_ops(obj: &ResolvedObject) -> Vec<ConfluentOpInfo> {
         });
     }
     out
+}
+
+/// Returns `true` if `root_slot` or any slot transitively referenced by its proof terms/contracts
+/// is an unproven `ResolvedSlot::Abstract` or contains a `GlobalKey::Meta` (`R1V-S2-09`).
+fn slot_cone_has_abstract(obj: &ResolvedObject, root_slot: &SlotPath) -> bool {
+    let mut visited: HashSet<(SlotPath, usize)> = HashSet::new();
+    let mut worklist: Vec<(SlotPath, usize)> = Vec::new();
+    let enqueue = |sp: SlotPath,
+                   lidx: Option<usize>,
+                   obj: &ResolvedObject,
+                   visited: &mut HashSet<(SlotPath, usize)>,
+                   worklist: &mut Vec<(SlotPath, usize)>|
+     -> bool {
+        match obj.slots.get(&sp) {
+            Some(ResolvedSlot::Abstract { .. }) => true,
+            Some(ResolvedSlot::Term { layers, .. }) => {
+                if layers.is_empty() {
+                    return false;
+                }
+                let li = lidx.unwrap_or(layers.len() - 1).min(layers.len() - 1);
+                if visited.insert((sp.clone(), li)) {
+                    worklist.push((sp, li));
+                }
+                false
+            }
+            _ => false,
+        }
+    };
+    if enqueue(root_slot.clone(), None, obj, &mut visited, &mut worklist) {
+        return true;
+    }
+    while let Some((sp, li)) = worklist.pop() {
+        let Some(ResolvedSlot::Term { layers, .. }) = obj.slots.get(&sp) else {
+            continue;
+        };
+        let Some(layer) = layers.get(li) else {
+            continue;
+        };
+        let mut tstack: Vec<&Term> = vec![&layer.term, &layer.contract];
+        while let Some(t) = tstack.pop() {
+            match t {
+                Term::Global(GlobalKey::Slot(s)) => {
+                    if enqueue(
+                        SlotPath::from_dotted(s),
+                        None,
+                        obj,
+                        &mut visited,
+                        &mut worklist,
+                    ) {
+                        return true;
+                    }
+                }
+                Term::Global(GlobalKey::Layer { slot, idx }) => {
+                    if enqueue(
+                        SlotPath::from_dotted(slot),
+                        Some(*idx as usize),
+                        obj,
+                        &mut visited,
+                        &mut worklist,
+                    ) {
+                        return true;
+                    }
+                }
+                Term::Global(GlobalKey::Prior(s)) => {
+                    let prev = li.saturating_sub(1);
+                    if enqueue(
+                        SlotPath::from_dotted(s),
+                        Some(prev),
+                        obj,
+                        &mut visited,
+                        &mut worklist,
+                    ) {
+                        return true;
+                    }
+                }
+                Term::Global(GlobalKey::Meta(_)) => return true,
+                _ => {}
+            }
+            let _ = t.try_visit_children(&mut |_, c| {
+                tstack.push(c);
+                Ok::<(), ()>(())
+            });
+        }
+    }
+    false
+}
+
+/// Kernel-check all 4 `ConfluentAccum` law slots against `base_env` (`R1V-S2-09`) so unchecked
+/// `ResolvedObject`s cannot sneak forged commutativity/associativity proofs past `autopar`.
+fn verify_confluent_op_laws(obj: &ResolvedObject, base_env: &Env, cop: &ConfluentOpInfo) -> bool {
+    for leaf in ["law_id_left", "law_id_right", "law_assoc", "law_comm"] {
+        let mut segs = cop.instance_prefix.0.clone();
+        segs.push(leaf.to_string());
+        let sp = SlotPath::new(segs);
+        let Ok((kenv, term, contract, _)) = build_layer_kernel_env(obj, base_env, &sp, None) else {
+            return false;
+        };
+        if glam_kernel::check(&kenv, &term, &contract).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_slot_in(t: &Term, names: &HashSet<String>) -> bool {
@@ -941,7 +1054,10 @@ pub fn compile_cone_layers_to_ir(
     base_env: &Env,
     entry: &SlotPath,
 ) -> Result<(IrArena, BTreeMap<SlotPath, Vec<IrId>>, Vec<ConfluentOpInfo>), ObjError> {
-    let confluent_ops = extract_confluent_ops(obj);
+    let confluent_ops: Vec<ConfluentOpInfo> = extract_confluent_ops(obj)
+        .into_iter()
+        .filter(|cop| verify_confluent_op_laws(obj, base_env, cop))
+        .collect();
     let mut arena = IrArena::new();
     let mut ind_cache = base_env.clone();
     let mut compiled: BTreeMap<(SlotPath, usize), IrId> = BTreeMap::new();
@@ -1116,8 +1232,15 @@ enum AbsIdx {
         lo: SymBound,
         hi: SymBound,
     },
-    /// Exact difference `n - mid` (kernel-proven `mid <= n` from `IntExact(Sub)`).
+    /// Exact scalar difference `hi - lo` (kernel-proven `lo <= hi` from `IntExact(U64, Sub)`).
+    /// NEVER treated as a loop counter range (`R1V-S2-07`)!
     ExactDiff {
+        hi: SymBound,
+        lo: SymBound,
+    },
+    /// Loop counter `$i ∈ [0, hi - lo)` produced ONLY by `ForRange`/`ForRangeLin` whose bound is
+    /// `ExactDiff { hi, lo }` (`R1V-S2-07`); `IntExact(U64, Add)(lo, LoopCounterDiff)` yields `[lo, hi)`.
+    LoopCounterDiff {
         hi: SymBound,
         lo: SymBound,
     },
@@ -1405,53 +1528,87 @@ impl<'a> AnalyzerCtx<'a> {
             return AbsVal::Unknown;
         };
         match (op, idxs.as_slice()) {
-            // Constant folding for small affine integer ops
+            // Constant folding strictly on `U64` (`R1V-S2-07`): wrapping ops normalize mod 2^64,
+            // exact ops stay in `0..=u64::MAX`!
+            (PrimOp::IntAddWrap(IntKind::U64), [AbsIdx::Const(a), AbsIdx::Const(b)]) => {
+                if let (Ok(ua), Ok(ub)) = (u64::try_from(*a), u64::try_from(*b)) {
+                    AbsVal::Idx(AbsIdx::Const(ua.wrapping_add(ub) as i128))
+                } else {
+                    AbsVal::Unknown
+                }
+            }
+            (PrimOp::IntSubWrap(IntKind::U64), [AbsIdx::Const(a), AbsIdx::Const(b)]) => {
+                if let (Ok(ua), Ok(ub)) = (u64::try_from(*a), u64::try_from(*b)) {
+                    AbsVal::Idx(AbsIdx::Const(ua.wrapping_sub(ub) as i128))
+                } else {
+                    AbsVal::Unknown
+                }
+            }
+            (PrimOp::IntMulWrap(IntKind::U64), [AbsIdx::Const(a), AbsIdx::Const(b)]) => {
+                if let (Ok(ua), Ok(ub)) = (u64::try_from(*a), u64::try_from(*b)) {
+                    AbsVal::Idx(AbsIdx::Const(ua.wrapping_mul(ub) as i128))
+                } else {
+                    AbsVal::Unknown
+                }
+            }
             (
-                PrimOp::IntAddWrap(_) | PrimOp::IntExact(_, ArithOp::Add),
+                PrimOp::IntExact(IntKind::U64, ArithOp::Add),
                 [AbsIdx::Const(a), AbsIdx::Const(b)],
-            ) => a
-                .checked_add(*b)
-                .map_or(AbsVal::Unknown, |c| AbsVal::Idx(AbsIdx::Const(c))),
+            ) => match (u64::try_from(*a), u64::try_from(*b)) {
+                (Ok(ua), Ok(ub)) => ua
+                    .checked_add(ub)
+                    .map_or(AbsVal::Unknown, |c| AbsVal::Idx(AbsIdx::Const(c as i128))),
+                _ => AbsVal::Unknown,
+            },
             (
-                PrimOp::IntSubWrap(_) | PrimOp::IntExact(_, ArithOp::Sub),
+                PrimOp::IntExact(IntKind::U64, ArithOp::Sub),
                 [AbsIdx::Const(a), AbsIdx::Const(b)],
-            ) => a
-                .checked_sub(*b)
-                .map_or(AbsVal::Unknown, |c| AbsVal::Idx(AbsIdx::Const(c))),
+            ) => match (u64::try_from(*a), u64::try_from(*b)) {
+                (Ok(ua), Ok(ub)) => ua
+                    .checked_sub(ub)
+                    .map_or(AbsVal::Unknown, |c| AbsVal::Idx(AbsIdx::Const(c as i128))),
+                _ => AbsVal::Unknown,
+            },
             (
-                PrimOp::IntMulWrap(_) | PrimOp::IntExact(_, ArithOp::Mul),
+                PrimOp::IntExact(IntKind::U64, ArithOp::Mul),
                 [AbsIdx::Const(a), AbsIdx::Const(b)],
-            ) => a
-                .checked_mul(*b)
-                .map_or(AbsVal::Unknown, |c| AbsVal::Idx(AbsIdx::Const(c))),
-            // Exact difference `n - mid` (kernel-proven `mid <= n`!)
-            (PrimOp::IntExact(_, ArithOp::Sub), [hi, lo]) => {
+            ) => match (u64::try_from(*a), u64::try_from(*b)) {
+                (Ok(ua), Ok(ub)) => ua
+                    .checked_mul(ub)
+                    .map_or(AbsVal::Unknown, |c| AbsVal::Idx(AbsIdx::Const(c as i128))),
+                _ => AbsVal::Unknown,
+            },
+            // Exact difference `hi - lo` (kernel-proven `lo <= hi`, scalar only!)
+            (PrimOp::IntExact(IntKind::U64, ArithOp::Sub), [hi, lo]) => {
                 if let (Some(hb), Some(lb)) = (hi.to_sym_bound(), lo.to_sym_bound()) {
                     AbsVal::Idx(AbsIdx::ExactDiff { hi: hb, lo: lb })
                 } else {
                     AbsVal::Unknown
                 }
             }
-            // Half-division `n / 2` or `n >> 1`
-            (PrimOp::IntShr(_), [AbsIdx::VarPlus { var, off: 0 }, AbsIdx::Const(1)])
+            // Half-division `n / 2` or `n >> 1` on `U64`
+            (PrimOp::IntShr(IntKind::U64), [AbsIdx::VarPlus { var, off: 0 }, AbsIdx::Const(1)])
             | (
-                PrimOp::IntExact(_, ArithOp::Div),
+                PrimOp::IntExact(IntKind::U64, ArithOp::Div),
                 [AbsIdx::VarPlus { var, off: 0 }, AbsIdx::Const(2)],
             ) => AbsVal::Idx(AbsIdx::HalfVar { var: *var }),
-            // `var + c` or `c + var` (with `IntExact(Add)` or constant base + range)
+            // Wrap-free `var + c` or `c + var`: strictly `IntExact(U64, Add)` (`R1V-S2-07`, NEVER `IntAddWrap`)!
             (
-                PrimOp::IntAddWrap(_) | PrimOp::IntExact(_, ArithOp::Add),
+                PrimOp::IntExact(IntKind::U64, ArithOp::Add),
                 [AbsIdx::VarPlus { var, off }, AbsIdx::Const(c)],
             )
             | (
-                PrimOp::IntAddWrap(_) | PrimOp::IntExact(_, ArithOp::Add),
+                PrimOp::IntExact(IntKind::U64, ArithOp::Add),
                 [AbsIdx::Const(c), AbsIdx::VarPlus { var, off }],
-            ) => off.checked_add(*c).map_or(AbsVal::Unknown, |no| {
-                AbsVal::Idx(AbsIdx::VarPlus { var: *var, off: no })
-            }),
+            ) if *c >= 0 => off
+                .checked_add(*c)
+                .filter(|&no| no >= 0 && no <= u64::MAX as i128)
+                .map_or(AbsVal::Unknown, |no| {
+                    AbsVal::Idx(AbsIdx::VarPlus { var: *var, off: no })
+                }),
             // Constant offset + constant-bounded LoopRange: `base + i` where `base + hi <= u64::MAX` (wrap-free!)
             (
-                PrimOp::IntAddWrap(_) | PrimOp::IntExact(_, ArithOp::Add),
+                PrimOp::IntAddWrap(IntKind::U64) | PrimOp::IntExact(IntKind::U64, ArithOp::Add),
                 [
                     AbsIdx::Const(base),
                     AbsIdx::LoopRange {
@@ -1461,7 +1618,7 @@ impl<'a> AnalyzerCtx<'a> {
                 ],
             )
             | (
-                PrimOp::IntAddWrap(_) | PrimOp::IntExact(_, ArithOp::Add),
+                PrimOp::IntAddWrap(IntKind::U64) | PrimOp::IntExact(IntKind::U64, ArithOp::Add),
                 [
                     AbsIdx::LoopRange {
                         lo: SymBound::Const(lo),
@@ -1479,16 +1636,20 @@ impl<'a> AnalyzerCtx<'a> {
                     hi: SymBound::Const(*base + *hi),
                 })
             }
-            // Exact wrap-free `mid + i` where `i in [0, hi - mid)` -> exact range `[mid, hi)`!
-            (PrimOp::IntExact(_, ArithOp::Add), [base, AbsIdx::ExactDiff { hi, lo }])
-            | (PrimOp::IntExact(_, ArithOp::Add), [AbsIdx::ExactDiff { hi, lo }, base])
-                if base.to_sym_bound() == Some(*lo) =>
-            {
+            // Exact wrap-free `mid + i` where `$i` is a `ForRange` `LoopCounterDiff` in `[0, hi - mid)` -> `[mid, hi)`!
+            (
+                PrimOp::IntExact(IntKind::U64, ArithOp::Add),
+                [base, AbsIdx::LoopCounterDiff { hi, lo }],
+            )
+            | (
+                PrimOp::IntExact(IntKind::U64, ArithOp::Add),
+                [AbsIdx::LoopCounterDiff { hi, lo }, base],
+            ) if base.to_sym_bound() == Some(*lo) => {
                 AbsVal::Idx(AbsIdx::LoopRange { lo: *lo, hi: *hi })
             }
-            // Symbolic wrap-free `IntExact(Add)` (`mid + i` where `i in [0, hi)`):
+            // Symbolic wrap-free `IntExact(U64, Add)` (`mid + i` where `i in [0, hi)`):
             (
-                PrimOp::IntExact(_, ArithOp::Add),
+                PrimOp::IntExact(IntKind::U64, ArithOp::Add),
                 [
                     base,
                     AbsIdx::LoopRange {
@@ -1498,7 +1659,7 @@ impl<'a> AnalyzerCtx<'a> {
                 ],
             )
             | (
-                PrimOp::IntExact(_, ArithOp::Add),
+                PrimOp::IntExact(IntKind::U64, ArithOp::Add),
                 [
                     AbsIdx::LoopRange {
                         lo: SymBound::Const(0),
@@ -1509,8 +1670,9 @@ impl<'a> AnalyzerCtx<'a> {
             ) => {
                 if let Some(SymBound::VarPlus { outer_db, off }) = base.to_sym_bound() {
                     let nhi = match hi {
-                        SymBound::Const(c) => off
+                        SymBound::Const(c) if *c >= 0 => off
                             .checked_add(*c)
+                            .filter(|&sum| sum >= 0 && sum <= u64::MAX as i128)
                             .map(|sum| SymBound::VarPlus { outer_db, off: sum }),
                         _ => None,
                     };
@@ -1523,40 +1685,47 @@ impl<'a> AnalyzerCtx<'a> {
                 }
                 AbsVal::Unknown
             }
-            // Power-of-two strided residue classes (wrap-invariant mod 2^k even under wrapping ops!):
-            // `s * i` or `i * s` where `s` is power of 2 >= 2:
-            (PrimOp::IntMulWrap(_) | PrimOp::IntExact(_, ArithOp::Mul), [AbsIdx::Const(s), _])
-            | (PrimOp::IntMulWrap(_) | PrimOp::IntExact(_, ArithOp::Mul), [_, AbsIdx::Const(s)])
-                if *s >= 2 && (*s as u64).is_power_of_two() =>
-            {
-                AbsVal::Idx(AbsIdx::Stride {
-                    stride: *s as u64,
-                    rem: 0,
-                })
-            }
+            // Power-of-two strided residue classes on `U64` (wrap-invariant mod 2^k even under wrapping ops!):
+            (
+                PrimOp::IntMulWrap(IntKind::U64) | PrimOp::IntExact(IntKind::U64, ArithOp::Mul),
+                [AbsIdx::Const(s), _],
+            )
+            | (
+                PrimOp::IntMulWrap(IntKind::U64) | PrimOp::IntExact(IntKind::U64, ArithOp::Mul),
+                [_, AbsIdx::Const(s)],
+            ) if *s >= 2 && (*s as u64).is_power_of_two() => AbsVal::Idx(AbsIdx::Stride {
+                stride: *s as u64,
+                rem: 0,
+            }),
             // `i << k` (`1 <= k <= 16`) -> `Stride(2^k, 0)`:
-            (PrimOp::IntShl(_), [_, AbsIdx::Const(k)]) if (1..=16).contains(k) => {
+            (PrimOp::IntShl(IntKind::U64), [_, AbsIdx::Const(k)]) if (1..=16).contains(k) => {
                 AbsVal::Idx(AbsIdx::Stride {
                     stride: 1u64 << (*k as u32),
                     rem: 0,
                 })
             }
-            // `Stride(s, r) + c` or `Stride(s, r) | c` (for power-of-two `s`):
+            // `Stride(s, r) + c` or `Stride(s, r) | c` (for power-of-two `s` on `U64`):
             (
-                PrimOp::IntAddWrap(_) | PrimOp::IntExact(_, ArithOp::Add),
+                PrimOp::IntAddWrap(IntKind::U64) | PrimOp::IntExact(IntKind::U64, ArithOp::Add),
                 [AbsIdx::Stride { stride, rem }, AbsIdx::Const(c)],
             )
             | (
-                PrimOp::IntAddWrap(_) | PrimOp::IntExact(_, ArithOp::Add),
+                PrimOp::IntAddWrap(IntKind::U64) | PrimOp::IntExact(IntKind::U64, ArithOp::Add),
                 [AbsIdx::Const(c), AbsIdx::Stride { stride, rem }],
-            ) if *c >= 0 && stride.is_power_of_two() => AbsVal::Idx(AbsIdx::Stride {
-                stride: *stride,
-                rem: rem.wrapping_add(*c as u64) % *stride,
-            }),
-            (PrimOp::IntOr(_), [AbsIdx::Stride { stride, rem: 0 }, AbsIdx::Const(c)])
-            | (PrimOp::IntOr(_), [AbsIdx::Const(c), AbsIdx::Stride { stride, rem: 0 }])
-                if *c >= 0 && (*c as u64) < *stride && stride.is_power_of_two() =>
-            {
+            ) if *c >= 0 && (*c <= u64::MAX as i128) && stride.is_power_of_two() => {
+                AbsVal::Idx(AbsIdx::Stride {
+                    stride: *stride,
+                    rem: rem.wrapping_add(*c as u64) % *stride,
+                })
+            }
+            (
+                PrimOp::IntOr(IntKind::U64),
+                [AbsIdx::Stride { stride, rem: 0 }, AbsIdx::Const(c)],
+            )
+            | (
+                PrimOp::IntOr(IntKind::U64),
+                [AbsIdx::Const(c), AbsIdx::Stride { stride, rem: 0 }],
+            ) if *c >= 0 && (*c as u64) < *stride && stride.is_power_of_two() => {
                 AbsVal::Idx(AbsIdx::Stride {
                     stride: *stride,
                     rem: *c as u64,
@@ -1585,14 +1754,70 @@ impl<'a> AnalyzerCtx<'a> {
             | IrNode::StaticRef(_)
             | IrNode::Slot(_)
             | IrNode::Layer { .. }
-            | IrNode::Builtin(_)
-            | IrNode::Lam { .. }
-            | IrNode::Rec { .. } => AbsVal::Unknown,
+            | IrNode::Builtin(_) => AbsVal::Unknown,
+            // `R1V-S2-05`: scan closure bodies conservatively so captured state reads/writes
+            // and barriers inside unapplied/escaping `Lam`/`Rec` are NEVER dropped!
+            IrNode::Lam { params, body } => {
+                let live = self
+                    .arena
+                    .own_slice(params)
+                    .iter()
+                    .filter(|&&o| o != IrOwn::Erased)
+                    .count();
+                for _ in 0..live {
+                    env.push(AbsVal::Unknown);
+                }
+                let mut sub = EffectAcc::new();
+                let ret = self.eval_abs(body, env, &mut sub, depth + 1);
+                sub.mark_read(&ret);
+                for _ in 0..live {
+                    env.pop();
+                }
+                acc.reads.extend(sub.reads);
+                acc.writes_excl.extend(sub.writes_excl);
+                for (p, r) in sub.array_reads {
+                    acc.array_reads
+                        .entry(p)
+                        .and_modify(|cur| *cur = cur.union(&r))
+                        .or_insert(r);
+                }
+                acc.has_barrier |= sub.has_barrier;
+                AbsVal::Unknown
+            }
+            IrNode::Rec { params, body } => {
+                let live = self
+                    .arena
+                    .own_slice(params)
+                    .iter()
+                    .filter(|&&o| o != IrOwn::Erased)
+                    .count();
+                env.push(AbsVal::Unknown); // self_rec
+                for _ in 0..live {
+                    env.push(AbsVal::Unknown);
+                }
+                let mut sub = EffectAcc::new();
+                let ret = self.eval_abs(body, env, &mut sub, depth + 1);
+                sub.mark_read(&ret);
+                for _ in 0..(live + 1) {
+                    env.pop();
+                }
+                acc.reads.extend(sub.reads);
+                acc.writes_excl.extend(sub.writes_excl);
+                for (p, r) in sub.array_reads {
+                    acc.array_reads
+                        .entry(p)
+                        .and_modify(|cur| *cur = cur.union(&r))
+                        .or_insert(r);
+                }
+                acc.has_barrier |= sub.has_barrier;
+                AbsVal::Unknown
+            }
             IrNode::Unreachable => {
                 acc.has_barrier = true;
                 AbsVal::Unknown
             }
-            IrNode::Int(_, v) => AbsVal::Idx(AbsIdx::Const(v as i128)),
+            IrNode::Int(IntKind::U64, v) => AbsVal::Idx(AbsIdx::Const(v as i128)),
+            IrNode::Int(_, _) => AbsVal::Unknown,
             IrNode::Var(db) => {
                 let idx = db as usize;
                 if let Some(pos) = env.len().checked_sub(idx + 1) {
@@ -1791,11 +2016,20 @@ impl<'a> AnalyzerCtx<'a> {
                 r
             }
             IrNode::Lazy { body } => {
-                // Lazy thunk captures free vars read-only; be conservative on any captured state!
+                // Lazy thunk captures free vars read-only; conservatively propagate reads,
+                // writes, array_reads, return value, and barriers!
                 let mut sub = EffectAcc::new();
-                let _ = self.eval_abs(body, env, &mut sub, depth + 1);
+                let ret = self.eval_abs(body, env, &mut sub, depth + 1);
+                sub.mark_read(&ret);
                 acc.reads.extend(sub.reads);
                 acc.writes_excl.extend(sub.writes_excl);
+                for (p, r) in sub.array_reads {
+                    acc.array_reads
+                        .entry(p)
+                        .and_modify(|cur| *cur = cur.union(&r))
+                        .or_insert(r);
+                }
+                acc.has_barrier |= sub.has_barrier;
                 AbsVal::Unknown
             }
             IrNode::Force(inner) => {
@@ -2100,18 +2334,14 @@ impl<'a> AnalyzerCtx<'a> {
                             }),
                             _ => AbsVal::Unknown,
                         };
-                        // Special case: if `bound_v` is `ExactDiff { hi, lo }` (`n - mid`),
-                        // track `counter_idx` as `LoopRange { lo: Const(0), hi: Const(0) }`?
-                        // Better: analyze body cleanly — if `bound_v` is `ExactDiff { hi: H, lo: L }`,
-                        // `add.exact(L, i)` has exact range `[L, H)`! Handle via `ExactDiff` directly:
-                        let counter_val =
-                            if let AbsVal::Idx(AbsIdx::ExactDiff { hi, lo }) = &bound_v {
-                                // Encode as `LoopRange { lo, hi }` shifted? No: counter `$i` itself is `[0, hi - lo)`,
-                                // so keep `AbsIdx::ExactDiff { hi, lo }` only when added to `lo`!
-                                AbsVal::Idx(AbsIdx::ExactDiff { hi: *hi, lo: *lo })
-                            } else {
-                                counter_idx
-                            };
+                        // `R1V-S2-07`: ONLY a `ForRange`/`ForRangeLin` counter bounded by
+                        // `ExactDiff { hi, lo }` becomes `LoopCounterDiff { hi, lo }` (`$i in [0, hi - lo)`).
+                        let counter_val = match &bound_v {
+                            AbsVal::Idx(AbsIdx::ExactDiff { hi, lo }) => {
+                                AbsVal::Idx(AbsIdx::LoopCounterDiff { hi: *hi, lo: *lo })
+                            }
+                            _ => counter_idx,
+                        };
                         env.push(counter_val);
                         env.push(init_v.clone());
                         let body_ret = self.eval_abs(body, env, acc, depth + 1);
@@ -2358,6 +2588,47 @@ fn extract_trie_from_state_out(
     }
 }
 
+/// `R1V-S2-04`: Before building the output `FieldTrie`, record reads on ANY incoming state field
+/// that moved across paths (`Origin(p != path)`, `Confluent(p != path)`, `ArrayMod(p != path)`),
+/// or resides inside an over-depth `Ctor` / `Pair` that will widen to `ExclusiveWrite`!
+fn mark_cross_path_reads(
+    st_out: &AbsVal,
+    path: &mut FieldPath,
+    max_depth: usize,
+    acc: &mut EffectAcc,
+) {
+    match st_out {
+        AbsVal::Origin(p) => {
+            if p != path {
+                acc.mark_read(st_out);
+            }
+        }
+        AbsVal::Confluent { path: cp, .. } => {
+            if cp != path {
+                acc.mark_read(st_out);
+            }
+        }
+        AbsVal::ArrayMod { path: ap, .. } => {
+            if ap != path {
+                acc.mark_read(st_out);
+            }
+        }
+        AbsVal::Ctor { fields, .. } => {
+            if path.len() < max_depth {
+                for (fi, f) in fields.iter().enumerate() {
+                    path.push(fi);
+                    mark_cross_path_reads(f, path, max_depth, acc);
+                    path.pop();
+                }
+            } else {
+                acc.mark_read(st_out);
+            }
+        }
+        AbsVal::Pair(_, _) => acc.mark_read(st_out),
+        AbsVal::Idx(_) | AbsVal::Unknown => {}
+    }
+}
+
 /// Analyze one expression's footprint & cost on a specific state variable at `state_env_pos`
 /// inside `env_template` (where non-state slots carry `AbsVal::Idx(VarPlus)` for symbolic bounds).
 fn analyze_expr_footprint(
@@ -2378,8 +2649,169 @@ fn analyze_expr_footprint(
         other => (StateRetShape::Direct, other),
     };
     let mut path = Vec::new();
+    mark_cross_path_reads(&st_out, &mut path, ctx.cfg.max_trie_depth, &mut acc);
     let trie = extract_trie_from_state_out(&st_out, &acc, &mut path, ctx.cfg.max_trie_depth);
     (shape, trie, acc.cost, acc.has_barrier)
+}
+
+/// Collect direct `CallKey` callees referenced inside `root` (memoized over `IrArena` DAG).
+fn collect_direct_callees(
+    arena: &IrArena,
+    root: IrId,
+    top_layer_of_slot: &HashMap<u32, u32>,
+) -> Vec<CallKey> {
+    let mut seen: HashSet<IrId> = HashSet::new();
+    let mut callees: BTreeSet<CallKey> = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match arena.node(id) {
+            IrNode::Slot(sid) => {
+                if let Some(&layer) = top_layer_of_slot.get(&sid) {
+                    callees.insert(CallKey { slot: sid, layer });
+                }
+            }
+            IrNode::Layer { slot, layer } => {
+                callees.insert(CallKey { slot, layer });
+            }
+            IrNode::Prim { args, .. } | IrNode::Ctor { fields: args, .. } => {
+                stack.extend_from_slice(arena.id_slice(args));
+            }
+            IrNode::Lam { body, .. }
+            | IrNode::Rec { body, .. }
+            | IrNode::Lazy { body }
+            | IrNode::Force(body) => stack.push(body),
+            IrNode::App { fun, args, .. } => {
+                stack.push(fun);
+                stack.extend_from_slice(arena.id_slice(args));
+            }
+            IrNode::Let { val, body, .. }
+            | IrNode::LetPair {
+                scrut: val, body, ..
+            } => {
+                stack.push(val);
+                stack.push(body);
+            }
+            IrNode::Pair { fst, snd } => {
+                stack.push(fst);
+                stack.push(snd);
+            }
+            IrNode::Match { scrut, arms } => {
+                stack.push(scrut);
+                for a in arena.arm_slice(arms) {
+                    stack.push(a.body);
+                }
+            }
+            IrNode::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push(cond);
+                stack.push(then_br);
+                stack.push(else_br);
+            }
+            IrNode::Borrow {
+                target,
+                obs,
+                cont,
+                obs_erased,
+                ..
+            } => {
+                stack.push(target);
+                if !obs_erased {
+                    stack.push(obs);
+                }
+                stack.push(cont);
+            }
+            IrNode::TryAlt { primary, fallback } => {
+                stack.push(primary);
+                stack.push(fallback);
+            }
+            IrNode::ParState { plan } => {
+                let p = arena.par_plan(plan);
+                stack.push(p.state_in);
+                for br in &p.branches {
+                    stack.push(br.expr);
+                }
+                stack.push(p.cont);
+            }
+            _ => {}
+        }
+    }
+    callees.into_iter().collect()
+}
+
+/// Iterative Tarjan SCC decomposition returning SCCs in **reverse topological order**
+/// (callees strictly before callers!) (`R1V-S2-08`).
+fn tarjan_sccs_reverse_topo(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut index = 0usize;
+    let mut disc: Vec<usize> = vec![usize::MAX; n];
+    let mut low: Vec<usize> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..n {
+        if disc[start] != usize::MAX {
+            continue;
+        }
+        disc[start] = index;
+        low[start] = index;
+        index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, ei)) = call_stack.last_mut() {
+            let v_val = *v;
+            if *ei < adj[v_val].len() {
+                let w = adj[v_val][*ei];
+                *ei += 1;
+                if disc[w] == usize::MAX {
+                    disc[w] = index;
+                    low[w] = index;
+                    index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    low[v_val] = low[v_val].min(disc[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some((parent, _)) = call_stack.last() {
+                    low[*parent] = low[*parent].min(low[v_val]);
+                }
+                if low[v_val] == disc[v_val] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v_val {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+            }
+        }
+    }
+    sccs
+}
+
+fn widen_summary_top(s: &FnSummary) -> FnSummary {
+    FnSummary {
+        runtime_arity: s.runtime_arity,
+        cost: s.cost.max(IrCost::Loop(0)),
+        has_barrier: true,
+        state_transforms: Vec::new(),
+        param_reads: vec![true; s.runtime_arity],
+        confluent_op_id: s.confluent_op_id,
+    }
 }
 
 /// Compute bottom-up interprocedural `FnSummary` for every compiled callable in `arena`
@@ -2476,26 +2908,70 @@ fn compute_interprocedural_summaries(
         );
     }
 
-    // Monotonic bottom-up fixed-point iteration (height-4 lattice converges in <= 4 rounds!).
-    for _round in 0..MAX_FIXED_POINT_ROUNDS {
-        let mut changed = false;
-        let snapshot = summaries.clone();
-        let ctx = AnalyzerCtx {
-            arena,
-            top_layer_of_slot: &top_layer_of_slot,
-            summaries: &snapshot,
-            confluent_by_slot: &confluent_by_slot,
-            cfg,
-        };
-        for &(_, key, root) in &callables {
-            let next = analyze_one_callable(&ctx, key, root);
-            if summaries.get(&key) != Some(&next) {
-                summaries.insert(key, next);
-                changed = true;
+    // `R1V-S2-08`: Reverse-topological SCC Gauss-Seidel fixed-point iteration with sound `⊤`
+    // widening! Acyclic call chains of ANY depth converge in 1 pass; non-converging cyclic SCCs
+    // widen to sound `⊤` (`has_barrier = true`, `param_reads = all true`, no `state_transforms`).
+    let key_to_idx: HashMap<CallKey, usize> = callables
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, k, _))| (k, i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); callables.len()];
+    for (i, &(_, _, root)) in callables.iter().enumerate() {
+        for callee in collect_direct_callees(arena, root, &top_layer_of_slot) {
+            if let Some(&ci) = key_to_idx.get(&callee) {
+                adj[i].push(ci);
             }
         }
-        if !changed {
-            break;
+    }
+    let sccs = tarjan_sccs_reverse_topo(callables.len(), &adj);
+    for scc in sccs {
+        let is_cyclic = scc.len() > 1 || adj[scc[0]].contains(&scc[0]);
+        if !is_cyclic {
+            let (_, key, root) = callables[scc[0]];
+            let ctx = AnalyzerCtx {
+                arena,
+                top_layer_of_slot: &top_layer_of_slot,
+                summaries: &summaries,
+                confluent_by_slot: &confluent_by_slot,
+                cfg,
+            };
+            let next = analyze_one_callable(&ctx, key, root);
+            summaries.insert(key, next);
+            continue;
+        }
+        let mut converged = false;
+        for _round in 0..MAX_FIXED_POINT_ROUNDS {
+            let mut changed = false;
+            for &idx in &scc {
+                let (_, key, root) = callables[idx];
+                let next = {
+                    let ctx = AnalyzerCtx {
+                        arena,
+                        top_layer_of_slot: &top_layer_of_slot,
+                        summaries: &summaries,
+                        confluent_by_slot: &confluent_by_slot,
+                        cfg,
+                    };
+                    analyze_one_callable(&ctx, key, root)
+                };
+                if summaries.get(&key) != Some(&next) {
+                    summaries.insert(key, next);
+                    changed = true;
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            for &idx in &scc {
+                let key = callables[idx].1;
+                if let Some(cur) = summaries.get(&key).cloned() {
+                    summaries.insert(key, widen_summary_top(&cur));
+                }
+            }
         }
     }
 
@@ -2633,11 +3109,16 @@ fn analyze_one_callable(ctx: &AnalyzerCtx<'_>, key: CallKey, root: IrId) -> FnSu
 // 4. Phase P2: Confluent-Aware DAG Scheduler & `IrNode::ParState` Rewriter
 // =============================================================================
 
-/// Collect free runtime variable indices (0-based de Bruijn) referenced inside `root`.
+/// Collect free runtime variable indices (0-based de Bruijn) referenced inside `root`
+/// (memoized over `(IrId, depth)` to avoid exponential blowup on DAGs, `R1V-S2-14`).
 fn collect_free_vars(arena: &IrArena, root: IrId) -> HashSet<u32> {
     let mut free = HashSet::new();
+    let mut visited: HashSet<(IrId, u32)> = HashSet::new();
     let mut stack = vec![(root, 0u32)];
     while let Some((id, d)) = stack.pop() {
+        if !visited.insert((id, d)) {
+            continue;
+        }
         match arena.node(id) {
             IrNode::Var(idx) => {
                 if let Some(f) = idx.checked_sub(d) {
@@ -2748,6 +3229,116 @@ fn collect_free_vars(arena: &IrArena, root: IrId) -> HashSet<u32> {
     free
 }
 
+/// Count syntactic occurrences of runtime `Var(0)` inside `root`, stopping at `2`
+/// (`R1V-S2-06`: ensures `branch_state_own = IrOwn::Move` is only emitted when `Var(0)` is single-use).
+fn count_var0_uses(arena: &IrArena, root: IrId) -> usize {
+    let mut stack = vec![(root, 0u32)];
+    let mut count = 0usize;
+    let mut steps = 0usize;
+    while let Some((id, target)) = stack.pop() {
+        steps += 1;
+        if steps > 1024 {
+            return 2;
+        }
+        match arena.node(id) {
+            IrNode::Var(idx) => {
+                if idx == target {
+                    count += 1;
+                    if count >= 2 {
+                        return 2;
+                    }
+                }
+            }
+            IrNode::Prim { args, .. } | IrNode::Ctor { fields: args, .. } => {
+                for &a in arena.id_slice(args) {
+                    stack.push((a, target));
+                }
+            }
+            IrNode::Lam { params, body } => {
+                let live = arena
+                    .own_slice(params)
+                    .iter()
+                    .filter(|&&o| o != IrOwn::Erased)
+                    .count() as u32;
+                stack.push((body, target + live));
+            }
+            IrNode::Rec { params, body } => {
+                let live = arena
+                    .own_slice(params)
+                    .iter()
+                    .filter(|&&o| o != IrOwn::Erased)
+                    .count() as u32;
+                stack.push((body, target + 1 + live));
+            }
+            IrNode::App { fun, args, .. } => {
+                stack.push((fun, target));
+                for &a in arena.id_slice(args) {
+                    stack.push((a, target));
+                }
+            }
+            IrNode::Let { val, body, .. } => {
+                stack.push((val, target));
+                stack.push((body, target + 1));
+            }
+            IrNode::Pair { fst, snd } => {
+                stack.push((fst, target));
+                stack.push((snd, target));
+            }
+            IrNode::LetPair {
+                own1,
+                own2,
+                scrut,
+                body,
+            } => {
+                stack.push((scrut, target));
+                let add = u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased);
+                stack.push((body, target + add));
+            }
+            IrNode::Match { scrut, arms } => {
+                stack.push((scrut, target));
+                for a in arena.arm_slice(arms) {
+                    let live = arena
+                        .own_slice(a.field_owns)
+                        .iter()
+                        .filter(|&&o| o != IrOwn::Erased)
+                        .count() as u32;
+                    stack.push((a.body, target + live));
+                }
+            }
+            IrNode::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push((cond, target));
+                stack.push((then_br, target));
+                stack.push((else_br, target));
+            }
+            IrNode::Borrow {
+                target: tgt,
+                obs,
+                cont,
+                obs_erased,
+                ..
+            } => {
+                stack.push((tgt, target));
+                if !obs_erased {
+                    stack.push((obs, target + 1));
+                }
+                stack.push((cont, target + 1 + u32::from(!obs_erased)));
+            }
+            IrNode::Lazy { body } | IrNode::Force(body) => stack.push((body, target)),
+            IrNode::TryAlt { primary, fallback } => {
+                stack.push((primary, target));
+                stack.push((fallback, target));
+            }
+            IrNode::ParState { .. } => return 2,
+            _ => {}
+        }
+    }
+    count
+}
+
 /// Remap free variables in `root` using absolute de Bruijn levels:
 /// a free var `db >= cutoff` has old level `old_depth - 1 - (db - cutoff)`, mapped via `level_map`
 /// to `new_level`, producing new index `cutoff + (new_depth - 1 - new_level)`.
@@ -2759,6 +3350,60 @@ fn remap_ir_levels(
     level_map: &HashMap<u32, u32>,
     cutoff: u32,
 ) -> Result<IrId, ObjError> {
+    remap_ir_levels_depth(arena, root, old_depth, new_depth, level_map, cutoff, 0)
+}
+
+fn remap_ir_levels_depth(
+    arena: &mut IrArena,
+    root: IrId,
+    old_depth: u32,
+    new_depth: u32,
+    level_map: &HashMap<u32, u32>,
+    cutoff: u32,
+    rec_depth: usize,
+) -> Result<IrId, ObjError> {
+    if rec_depth >= MAX_AUTOPAR_REWRITE_DEPTH {
+        return Err(ObjError::ResourceLimitExceeded(
+            "autopar remap_ir_levels depth limit exceeded".into(),
+        ));
+    }
+    // `R1V-S2-14`: peel `Let` spines iteratively so deep chains stay `O(1)` Rust stack!
+    if matches!(arena.node(root), IrNode::Let { .. }) {
+        let mut frames: Vec<(IrOwn, IrId)> = Vec::new();
+        let mut cur = root;
+        let mut cur_cut = cutoff;
+        while let IrNode::Let { own, val, body } = arena.node(cur) {
+            let nv = remap_ir_levels_depth(
+                arena,
+                val,
+                old_depth,
+                new_depth,
+                level_map,
+                cur_cut,
+                rec_depth + 1,
+            )?;
+            frames.push((own, nv));
+            cur_cut += 1;
+            cur = body;
+        }
+        let mut acc = remap_ir_levels_depth(
+            arena,
+            cur,
+            old_depth,
+            new_depth,
+            level_map,
+            cur_cut,
+            rec_depth + 1,
+        )?;
+        for (own, nv) in frames.into_iter().rev() {
+            acc = arena.push_node(IrNode::Let {
+                own,
+                val: nv,
+                body: acc,
+            })?;
+        }
+        return Ok(acc);
+    }
     match arena.node(root) {
         IrNode::Erased
         | IrNode::Unreachable
@@ -2787,8 +3432,14 @@ fn remap_ir_levels(
             let ids: Vec<IrId> = arena.id_slice(args).to_vec();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(remap_ir_levels(
-                    arena, id, old_depth, new_depth, level_map, cutoff,
+                out.push(remap_ir_levels_depth(
+                    arena,
+                    id,
+                    old_depth,
+                    new_depth,
+                    level_map,
+                    cutoff,
+                    rec_depth + 1,
                 )?);
             }
             let r = arena.push_ids(&out)?;
@@ -2800,7 +3451,15 @@ fn remap_ir_levels(
                 .iter()
                 .filter(|&&o| o != IrOwn::Erased)
                 .count() as u32;
-            let nb = remap_ir_levels(arena, body, old_depth, new_depth, level_map, cutoff + live)?;
+            let nb = remap_ir_levels_depth(
+                arena,
+                body,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff + live,
+                rec_depth + 1,
+            )?;
             arena.push_node(IrNode::Lam { params, body: nb })
         }
         IrNode::Rec { params, body } => {
@@ -2809,23 +3468,38 @@ fn remap_ir_levels(
                 .iter()
                 .filter(|&&o| o != IrOwn::Erased)
                 .count() as u32;
-            let nb = remap_ir_levels(
+            let nb = remap_ir_levels_depth(
                 arena,
                 body,
                 old_depth,
                 new_depth,
                 level_map,
                 cutoff + 1 + live,
+                rec_depth + 1,
             )?;
             arena.push_node(IrNode::Rec { params, body: nb })
         }
         IrNode::App { fun, args, is_tail } => {
-            let nf = remap_ir_levels(arena, fun, old_depth, new_depth, level_map, cutoff)?;
+            let nf = remap_ir_levels_depth(
+                arena,
+                fun,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
             let ids: Vec<IrId> = arena.id_slice(args).to_vec();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(remap_ir_levels(
-                    arena, id, old_depth, new_depth, level_map, cutoff,
+                out.push(remap_ir_levels_depth(
+                    arena,
+                    id,
+                    old_depth,
+                    new_depth,
+                    level_map,
+                    cutoff,
+                    rec_depth + 1,
                 )?);
             }
             let r = arena.push_ids(&out)?;
@@ -2835,18 +3509,26 @@ fn remap_ir_levels(
                 is_tail,
             })
         }
-        IrNode::Let { own, val, body } => {
-            let nv = remap_ir_levels(arena, val, old_depth, new_depth, level_map, cutoff)?;
-            let nb = remap_ir_levels(arena, body, old_depth, new_depth, level_map, cutoff + 1)?;
-            arena.push_node(IrNode::Let {
-                own,
-                val: nv,
-                body: nb,
-            })
-        }
+        IrNode::Let { .. } => unreachable!("handled iteratively above"),
         IrNode::Pair { fst, snd } => {
-            let nf = remap_ir_levels(arena, fst, old_depth, new_depth, level_map, cutoff)?;
-            let ns = remap_ir_levels(arena, snd, old_depth, new_depth, level_map, cutoff)?;
+            let nf = remap_ir_levels_depth(
+                arena,
+                fst,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
+            let ns = remap_ir_levels_depth(
+                arena,
+                snd,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
             arena.push_node(IrNode::Pair { fst: nf, snd: ns })
         }
         IrNode::LetPair {
@@ -2855,9 +3537,25 @@ fn remap_ir_levels(
             scrut,
             body,
         } => {
-            let ns = remap_ir_levels(arena, scrut, old_depth, new_depth, level_map, cutoff)?;
+            let ns = remap_ir_levels_depth(
+                arena,
+                scrut,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
             let add = u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased);
-            let nb = remap_ir_levels(arena, body, old_depth, new_depth, level_map, cutoff + add)?;
+            let nb = remap_ir_levels_depth(
+                arena,
+                body,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff + add,
+                rec_depth + 1,
+            )?;
             arena.push_node(IrNode::LetPair {
                 own1,
                 own2,
@@ -2873,8 +3571,14 @@ fn remap_ir_levels(
             let ids: Vec<IrId> = arena.id_slice(fields).to_vec();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(remap_ir_levels(
-                    arena, id, old_depth, new_depth, level_map, cutoff,
+                out.push(remap_ir_levels_depth(
+                    arena,
+                    id,
+                    old_depth,
+                    new_depth,
+                    level_map,
+                    cutoff,
+                    rec_depth + 1,
                 )?);
             }
             let r = arena.push_ids(&out)?;
@@ -2885,7 +3589,15 @@ fn remap_ir_levels(
             })
         }
         IrNode::Match { scrut, arms } => {
-            let ns = remap_ir_levels(arena, scrut, old_depth, new_depth, level_map, cutoff)?;
+            let ns = remap_ir_levels_depth(
+                arena,
+                scrut,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
             let arm_list: Vec<IrArm> = arena.arm_slice(arms).to_vec();
             let mut out = Vec::with_capacity(arm_list.len());
             for a in arm_list {
@@ -2894,13 +3606,14 @@ fn remap_ir_levels(
                     .iter()
                     .filter(|&&o| o != IrOwn::Erased)
                     .count() as u32;
-                let nb = remap_ir_levels(
+                let nb = remap_ir_levels_depth(
                     arena,
                     a.body,
                     old_depth,
                     new_depth,
                     level_map,
                     cutoff + live,
+                    rec_depth + 1,
                 )?;
                 out.push(IrArm {
                     ctor_idx: a.ctor_idx,
@@ -2916,9 +3629,33 @@ fn remap_ir_levels(
             then_br,
             else_br,
         } => {
-            let nc = remap_ir_levels(arena, cond, old_depth, new_depth, level_map, cutoff)?;
-            let nt = remap_ir_levels(arena, then_br, old_depth, new_depth, level_map, cutoff)?;
-            let ne = remap_ir_levels(arena, else_br, old_depth, new_depth, level_map, cutoff)?;
+            let nc = remap_ir_levels_depth(
+                arena,
+                cond,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
+            let nt = remap_ir_levels_depth(
+                arena,
+                then_br,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
+            let ne = remap_ir_levels_depth(
+                arena,
+                else_br,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
             arena.push_node(IrNode::If {
                 cond: nc,
                 then_br: nt,
@@ -2933,19 +3670,36 @@ fn remap_ir_levels(
             obs_own,
             obs_erased,
         } => {
-            let nt = remap_ir_levels(arena, target, old_depth, new_depth, level_map, cutoff)?;
+            let nt = remap_ir_levels_depth(
+                arena,
+                target,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
             let no = if obs_erased {
                 IrId::ERASED
             } else {
-                remap_ir_levels(arena, obs, old_depth, new_depth, level_map, cutoff + 1)?
+                remap_ir_levels_depth(
+                    arena,
+                    obs,
+                    old_depth,
+                    new_depth,
+                    level_map,
+                    cutoff + 1,
+                    rec_depth + 1,
+                )?
             };
-            let nc = remap_ir_levels(
+            let nc = remap_ir_levels_depth(
                 arena,
                 cont,
                 old_depth,
                 new_depth,
                 level_map,
                 cutoff + 1 + u32::from(!obs_erased),
+                rec_depth + 1,
             )?;
             arena.push_node(IrNode::Borrow {
                 target: nt,
@@ -2957,16 +3711,48 @@ fn remap_ir_levels(
             })
         }
         IrNode::Lazy { body } => {
-            let nb = remap_ir_levels(arena, body, old_depth, new_depth, level_map, cutoff)?;
+            let nb = remap_ir_levels_depth(
+                arena,
+                body,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
             arena.push_node(IrNode::Lazy { body: nb })
         }
         IrNode::Force(inner) => {
-            let ni = remap_ir_levels(arena, inner, old_depth, new_depth, level_map, cutoff)?;
+            let ni = remap_ir_levels_depth(
+                arena,
+                inner,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
             arena.push_node(IrNode::Force(ni))
         }
         IrNode::TryAlt { primary, fallback } => {
-            let np = remap_ir_levels(arena, primary, old_depth, new_depth, level_map, cutoff)?;
-            let nf = remap_ir_levels(arena, fallback, old_depth, new_depth, level_map, cutoff)?;
+            let np = remap_ir_levels_depth(
+                arena,
+                primary,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
+            let nf = remap_ir_levels_depth(
+                arena,
+                fallback,
+                old_depth,
+                new_depth,
+                level_map,
+                cutoff,
+                rec_depth + 1,
+            )?;
             arena.push_node(IrNode::TryAlt {
                 primary: np,
                 fallback: nf,
@@ -2974,18 +3760,26 @@ fn remap_ir_levels(
         }
         IrNode::ParState { plan } => {
             let orig = arena.par_plan(plan).clone();
-            let ns = remap_ir_levels(
+            let ns = remap_ir_levels_depth(
                 arena,
                 orig.state_in,
                 old_depth,
                 new_depth,
                 level_map,
                 cutoff,
+                rec_depth + 1,
             )?;
             let mut new_branches = Vec::with_capacity(orig.branches.len());
             for br in orig.branches {
-                let ne =
-                    remap_ir_levels(arena, br.expr, old_depth, new_depth, level_map, cutoff + 1)?;
+                let ne = remap_ir_levels_depth(
+                    arena,
+                    br.expr,
+                    old_depth,
+                    new_depth,
+                    level_map,
+                    cutoff + 1,
+                    rec_depth + 1,
+                )?;
                 let mut fset: Vec<u32> = collect_free_vars(arena, ne)
                     .into_iter()
                     .filter_map(|v| v.checked_sub(1))
@@ -3009,13 +3803,14 @@ fn remap_ir_levels(
             };
             let njoin = remap_join_plan(&orig.join, &remap_bound);
             let cont_add = 1 + orig.side_owns.len() as u32;
-            let nc = remap_ir_levels(
+            let nc = remap_ir_levels_depth(
                 arena,
                 orig.cont,
                 old_depth,
                 new_depth,
                 level_map,
                 cutoff + cont_add,
+                rec_depth + 1,
             )?;
             let pid = arena.push_par_plan(IrParPlan {
                 state_in: ns,
@@ -3126,20 +3921,305 @@ struct Rewriter<'a> {
     confluent_op_strs: Vec<(u32, u32)>, // (op_slot_str_id, empty_slot_str_id)
     cfg: AutoParConfig,
     stats: AutoParStats,
+    /// Bottom-up memoized sorted free-var de Bruijn indices per immutable `IrId` (`R1V-S2-14`).
+    free_vars_cache: HashMap<IrId, Vec<u32>>,
 }
 
 impl<'a> Rewriter<'a> {
-    fn rewrite(&mut self, id: IrId, depth: u32) -> Result<IrId, ObjError> {
+    /// Iterative post-order bottom-up computation of sorted free runtime de Bruijn indices for
+    /// `root`, cached per immutable `IrId` so deep `Let` spines run in `O(N)` instead of `O(N^2)`.
+    fn free_vars_cached(&mut self, root: IrId) -> &[u32] {
+        if !self.free_vars_cache.contains_key(&root) {
+            let mut stack: Vec<(IrId, bool)> = vec![(root, false)];
+            while let Some((id, expanded)) = stack.pop() {
+                if self.free_vars_cache.contains_key(&id) {
+                    continue;
+                }
+                if !expanded {
+                    stack.push((id, true));
+                    match self.arena.node(id) {
+                        IrNode::Prim { args, .. } | IrNode::Ctor { fields: args, .. } => {
+                            for &a in self.arena.id_slice(args) {
+                                if !self.free_vars_cache.contains_key(&a) {
+                                    stack.push((a, false));
+                                }
+                            }
+                        }
+                        IrNode::Lam { body, .. }
+                        | IrNode::Rec { body, .. }
+                        | IrNode::Lazy { body }
+                        | IrNode::Force(body) => {
+                            if !self.free_vars_cache.contains_key(&body) {
+                                stack.push((body, false));
+                            }
+                        }
+                        IrNode::App { fun, args, .. } => {
+                            if !self.free_vars_cache.contains_key(&fun) {
+                                stack.push((fun, false));
+                            }
+                            for &a in self.arena.id_slice(args) {
+                                if !self.free_vars_cache.contains_key(&a) {
+                                    stack.push((a, false));
+                                }
+                            }
+                        }
+                        IrNode::Let { val, body, .. }
+                        | IrNode::LetPair {
+                            scrut: val, body, ..
+                        } => {
+                            if !self.free_vars_cache.contains_key(&val) {
+                                stack.push((val, false));
+                            }
+                            if !self.free_vars_cache.contains_key(&body) {
+                                stack.push((body, false));
+                            }
+                        }
+                        IrNode::Pair { fst, snd } => {
+                            if !self.free_vars_cache.contains_key(&fst) {
+                                stack.push((fst, false));
+                            }
+                            if !self.free_vars_cache.contains_key(&snd) {
+                                stack.push((snd, false));
+                            }
+                        }
+                        IrNode::Match { scrut, arms } => {
+                            if !self.free_vars_cache.contains_key(&scrut) {
+                                stack.push((scrut, false));
+                            }
+                            for a in self.arena.arm_slice(arms) {
+                                if !self.free_vars_cache.contains_key(&a.body) {
+                                    stack.push((a.body, false));
+                                }
+                            }
+                        }
+                        IrNode::If {
+                            cond,
+                            then_br,
+                            else_br,
+                        } => {
+                            for c in [cond, then_br, else_br] {
+                                if !self.free_vars_cache.contains_key(&c) {
+                                    stack.push((c, false));
+                                }
+                            }
+                        }
+                        IrNode::Borrow {
+                            target,
+                            obs,
+                            cont,
+                            obs_erased,
+                            ..
+                        } => {
+                            if !self.free_vars_cache.contains_key(&target) {
+                                stack.push((target, false));
+                            }
+                            if !obs_erased && !self.free_vars_cache.contains_key(&obs) {
+                                stack.push((obs, false));
+                            }
+                            if !self.free_vars_cache.contains_key(&cont) {
+                                stack.push((cont, false));
+                            }
+                        }
+                        IrNode::TryAlt { primary, fallback } => {
+                            for c in [primary, fallback] {
+                                if !self.free_vars_cache.contains_key(&c) {
+                                    stack.push((c, false));
+                                }
+                            }
+                        }
+                        IrNode::ParState { plan } => {
+                            let p = self.arena.par_plan(plan).clone();
+                            if !self.free_vars_cache.contains_key(&p.state_in) {
+                                stack.push((p.state_in, false));
+                            }
+                            for br in &p.branches {
+                                if !self.free_vars_cache.contains_key(&br.expr) {
+                                    stack.push((br.expr, false));
+                                }
+                            }
+                            if !self.free_vars_cache.contains_key(&p.cont) {
+                                stack.push((p.cont, false));
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                let mut out: Vec<u32> = Vec::new();
+                let add_shifted = |out: &mut Vec<u32>,
+                                   cache: &HashMap<IrId, Vec<u32>>,
+                                   child: IrId,
+                                   shift: u32| {
+                    if let Some(fv) = cache.get(&child) {
+                        for &v in fv {
+                            if let Some(sv) = v.checked_sub(shift) {
+                                out.push(sv);
+                            }
+                        }
+                    }
+                };
+                match self.arena.node(id) {
+                    IrNode::Var(idx) => out.push(idx),
+                    IrNode::Prim { args, .. } | IrNode::Ctor { fields: args, .. } => {
+                        for &a in self.arena.id_slice(args) {
+                            add_shifted(&mut out, &self.free_vars_cache, a, 0);
+                        }
+                    }
+                    IrNode::Lam { params, body } => {
+                        let live = self
+                            .arena
+                            .own_slice(params)
+                            .iter()
+                            .filter(|&&o| o != IrOwn::Erased)
+                            .count() as u32;
+                        add_shifted(&mut out, &self.free_vars_cache, body, live);
+                    }
+                    IrNode::Rec { params, body } => {
+                        let live = self
+                            .arena
+                            .own_slice(params)
+                            .iter()
+                            .filter(|&&o| o != IrOwn::Erased)
+                            .count() as u32;
+                        add_shifted(&mut out, &self.free_vars_cache, body, 1 + live);
+                    }
+                    IrNode::App { fun, args, .. } => {
+                        add_shifted(&mut out, &self.free_vars_cache, fun, 0);
+                        for &a in self.arena.id_slice(args) {
+                            add_shifted(&mut out, &self.free_vars_cache, a, 0);
+                        }
+                    }
+                    IrNode::Let { val, body, .. } => {
+                        add_shifted(&mut out, &self.free_vars_cache, val, 0);
+                        add_shifted(&mut out, &self.free_vars_cache, body, 1);
+                    }
+                    IrNode::Pair { fst, snd } => {
+                        add_shifted(&mut out, &self.free_vars_cache, fst, 0);
+                        add_shifted(&mut out, &self.free_vars_cache, snd, 0);
+                    }
+                    IrNode::LetPair {
+                        own1,
+                        own2,
+                        scrut,
+                        body,
+                    } => {
+                        add_shifted(&mut out, &self.free_vars_cache, scrut, 0);
+                        let add =
+                            u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased);
+                        add_shifted(&mut out, &self.free_vars_cache, body, add);
+                    }
+                    IrNode::Match { scrut, arms } => {
+                        add_shifted(&mut out, &self.free_vars_cache, scrut, 0);
+                        for a in self.arena.arm_slice(arms) {
+                            let live = self
+                                .arena
+                                .own_slice(a.field_owns)
+                                .iter()
+                                .filter(|&&o| o != IrOwn::Erased)
+                                .count() as u32;
+                            add_shifted(&mut out, &self.free_vars_cache, a.body, live);
+                        }
+                    }
+                    IrNode::If {
+                        cond,
+                        then_br,
+                        else_br,
+                    } => {
+                        add_shifted(&mut out, &self.free_vars_cache, cond, 0);
+                        add_shifted(&mut out, &self.free_vars_cache, then_br, 0);
+                        add_shifted(&mut out, &self.free_vars_cache, else_br, 0);
+                    }
+                    IrNode::Borrow {
+                        target,
+                        obs,
+                        cont,
+                        obs_erased,
+                        ..
+                    } => {
+                        add_shifted(&mut out, &self.free_vars_cache, target, 0);
+                        if !obs_erased {
+                            add_shifted(&mut out, &self.free_vars_cache, obs, 1);
+                        }
+                        add_shifted(
+                            &mut out,
+                            &self.free_vars_cache,
+                            cont,
+                            1 + u32::from(!obs_erased),
+                        );
+                    }
+                    IrNode::Lazy { body } | IrNode::Force(body) => {
+                        add_shifted(&mut out, &self.free_vars_cache, body, 0);
+                    }
+                    IrNode::TryAlt { primary, fallback } => {
+                        add_shifted(&mut out, &self.free_vars_cache, primary, 0);
+                        add_shifted(&mut out, &self.free_vars_cache, fallback, 0);
+                    }
+                    IrNode::ParState { plan } => {
+                        let p = self.arena.par_plan(plan);
+                        add_shifted(&mut out, &self.free_vars_cache, p.state_in, 0);
+                        p.join.collect_outer_vars(&mut out);
+                        for br in &p.branches {
+                            add_shifted(&mut out, &self.free_vars_cache, br.expr, 1);
+                        }
+                        add_shifted(
+                            &mut out,
+                            &self.free_vars_cache,
+                            p.cont,
+                            1 + p.side_owns.len() as u32,
+                        );
+                    }
+                    _ => {}
+                }
+                out.sort_unstable();
+                out.dedup();
+                self.free_vars_cache.insert(id, out);
+            }
+        }
+        self.free_vars_cache.get(&root).map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    fn contains_free_lvl(&mut self, id: IrId, depth: u32, target_lvl: u32) -> bool {
+        let Some(db) = depth.checked_sub(target_lvl + 1) else {
+            return false;
+        };
+        self.free_vars_cached(id).binary_search(&db).is_ok()
+    }
+
+    #[inline]
+    fn free_lvls_set(&mut self, id: IrId, depth: u32) -> HashSet<u32> {
+        self.free_vars_cached(id)
+            .iter()
+            .filter_map(|&db| depth.checked_sub(db + 1))
+            .collect()
+    }
+
+    fn rewrite(
+        &mut self,
+        id: IrId,
+        lvl_owns: &mut Vec<IrOwn>,
+        rw_depth: usize,
+    ) -> Result<IrId, ObjError> {
+        if rw_depth >= MAX_AUTOPAR_REWRITE_DEPTH {
+            return Ok(id);
+        }
         match self.arena.node(id) {
-            IrNode::Let { .. } | IrNode::LetPair { .. } => self.rewrite_chain(id, depth),
+            IrNode::Let { .. } | IrNode::LetPair { .. } => {
+                self.rewrite_let_spine(id, lvl_owns, rw_depth)
+            }
             IrNode::Lam { params, body } => {
-                let live = self
+                let owns: Vec<IrOwn> = self
                     .arena
                     .own_slice(params)
                     .iter()
-                    .filter(|&&o| o != IrOwn::Erased)
-                    .count() as u32;
-                let nb = self.rewrite(body, depth + live)?;
+                    .copied()
+                    .filter(|&o| o != IrOwn::Erased)
+                    .collect();
+                let saved = lvl_owns.len();
+                lvl_owns.extend(owns);
+                let nb = self.rewrite(body, lvl_owns, rw_depth + 1);
+                lvl_owns.truncate(saved);
+                let nb = nb?;
                 if nb == body {
                     Ok(id)
                 } else {
@@ -3147,13 +4227,19 @@ impl<'a> Rewriter<'a> {
                 }
             }
             IrNode::Rec { params, body } => {
-                let live = self
+                let owns: Vec<IrOwn> = self
                     .arena
                     .own_slice(params)
                     .iter()
-                    .filter(|&&o| o != IrOwn::Erased)
-                    .count() as u32;
-                let nb = self.rewrite(body, depth + 1 + live)?;
+                    .copied()
+                    .filter(|&o| o != IrOwn::Erased)
+                    .collect();
+                let saved = lvl_owns.len();
+                lvl_owns.push(IrOwn::Copy); // self_rec
+                lvl_owns.extend(owns);
+                let nb = self.rewrite(body, lvl_owns, rw_depth + 1);
+                lvl_owns.truncate(saved);
+                let nb = nb?;
                 if nb == body {
                     Ok(id)
                 } else {
@@ -3168,13 +4254,23 @@ impl<'a> Rewriter<'a> {
                 obs_own,
                 obs_erased,
             } => {
-                let nt = self.rewrite(target, depth)?;
+                let nt = self.rewrite(target, lvl_owns, rw_depth + 1)?;
                 let no = if obs_erased {
                     IrId::ERASED
                 } else {
-                    self.rewrite(obs, depth + 1)?
+                    lvl_owns.push(IrOwn::Borrow);
+                    let r = self.rewrite(obs, lvl_owns, rw_depth + 1);
+                    lvl_owns.pop();
+                    r?
                 };
-                let nc = self.rewrite(cont, depth + 1 + u32::from(!obs_erased))?;
+                let saved = lvl_owns.len();
+                lvl_owns.push(target_own);
+                if !obs_erased {
+                    lvl_owns.push(obs_own);
+                }
+                let nc = self.rewrite(cont, lvl_owns, rw_depth + 1);
+                lvl_owns.truncate(saved);
+                let nc = nc?;
                 if nt == target && no == obs && nc == cont {
                     Ok(id)
                 } else {
@@ -3193,9 +4289,9 @@ impl<'a> Rewriter<'a> {
                 then_br,
                 else_br,
             } => {
-                let nc = self.rewrite(cond, depth)?;
-                let nt = self.rewrite(then_br, depth)?;
-                let ne = self.rewrite(else_br, depth)?;
+                let nc = self.rewrite(cond, lvl_owns, rw_depth + 1)?;
+                let nt = self.rewrite(then_br, lvl_owns, rw_depth + 1)?;
+                let ne = self.rewrite(else_br, lvl_owns, rw_depth + 1)?;
                 if nc == cond && nt == then_br && ne == else_br {
                     Ok(id)
                 } else {
@@ -3207,18 +4303,23 @@ impl<'a> Rewriter<'a> {
                 }
             }
             IrNode::Match { scrut, arms } => {
-                let ns = self.rewrite(scrut, depth)?;
+                let ns = self.rewrite(scrut, lvl_owns, rw_depth + 1)?;
                 let arm_list: Vec<IrArm> = self.arena.arm_slice(arms).to_vec();
                 let mut changed = ns != scrut;
                 let mut new_arms = Vec::with_capacity(arm_list.len());
                 for a in arm_list {
-                    let live = self
+                    let fowns: Vec<IrOwn> = self
                         .arena
                         .own_slice(a.field_owns)
                         .iter()
-                        .filter(|&&o| o != IrOwn::Erased)
-                        .count() as u32;
-                    let nb = self.rewrite(a.body, depth + live)?;
+                        .copied()
+                        .filter(|&o| o != IrOwn::Erased)
+                        .collect();
+                    let saved = lvl_owns.len();
+                    lvl_owns.extend(fowns);
+                    let nb = self.rewrite(a.body, lvl_owns, rw_depth + 1);
+                    lvl_owns.truncate(saved);
+                    let nb = nb?;
                     if nb != a.body {
                         changed = true;
                     }
@@ -3237,6 +4338,132 @@ impl<'a> Rewriter<'a> {
             }
             _ => Ok(id),
         }
+    }
+
+    /// `R1V-S2-14`: Iteratively peel non-chain `Let`/`LetPair` spines in `O(1)` Rust stack!
+    fn rewrite_let_spine(
+        &mut self,
+        start_id: IrId,
+        lvl_owns: &mut Vec<IrOwn>,
+        rw_depth: usize,
+    ) -> Result<IrId, ObjError> {
+        enum SpineFrame {
+            Let {
+                orig: IrId,
+                own: IrOwn,
+                orig_val: IrId,
+                new_val: IrId,
+                orig_body: IrId,
+            },
+            LetPair {
+                orig: IrId,
+                own1: IrOwn,
+                own2: IrOwn,
+                orig_scrut: IrId,
+                new_scrut: IrId,
+                orig_body: IrId,
+            },
+        }
+        let saved = lvl_owns.len();
+        let mut frames: Vec<SpineFrame> = Vec::new();
+        let mut cur = start_id;
+        let tail_res = loop {
+            match self.arena.node(cur) {
+                IrNode::Let { .. } | IrNode::LetPair { .. } => {
+                    if let Some(rewritten) = self.try_rewrite_chain(cur, lvl_owns, rw_depth)? {
+                        break Ok(rewritten);
+                    }
+                    match self.arena.node(cur) {
+                        IrNode::Let { own, val, body } => {
+                            let nv = match self.rewrite(val, lvl_owns, rw_depth + 1) {
+                                Ok(v) => v,
+                                Err(e) => break Err(e),
+                            };
+                            frames.push(SpineFrame::Let {
+                                orig: cur,
+                                own,
+                                orig_val: val,
+                                new_val: nv,
+                                orig_body: body,
+                            });
+                            lvl_owns.push(own);
+                            cur = body;
+                        }
+                        IrNode::LetPair {
+                            own1,
+                            own2,
+                            scrut,
+                            body,
+                        } => {
+                            let ns = match self.rewrite(scrut, lvl_owns, rw_depth + 1) {
+                                Ok(v) => v,
+                                Err(e) => break Err(e),
+                            };
+                            frames.push(SpineFrame::LetPair {
+                                orig: cur,
+                                own1,
+                                own2,
+                                orig_scrut: scrut,
+                                new_scrut: ns,
+                                orig_body: body,
+                            });
+                            if own1 != IrOwn::Erased {
+                                lvl_owns.push(own1);
+                            }
+                            if own2 != IrOwn::Erased {
+                                lvl_owns.push(own2);
+                            }
+                            cur = body;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => break self.rewrite(cur, lvl_owns, rw_depth + 1),
+            }
+        };
+        lvl_owns.truncate(saved);
+        let mut acc = tail_res?;
+        for fr in frames.into_iter().rev() {
+            acc = match fr {
+                SpineFrame::Let {
+                    orig,
+                    own,
+                    orig_val,
+                    new_val,
+                    orig_body,
+                } => {
+                    if new_val == orig_val && acc == orig_body {
+                        orig
+                    } else {
+                        self.arena.push_node(IrNode::Let {
+                            own,
+                            val: new_val,
+                            body: acc,
+                        })?
+                    }
+                }
+                SpineFrame::LetPair {
+                    orig,
+                    own1,
+                    own2,
+                    orig_scrut,
+                    new_scrut,
+                    orig_body,
+                } => {
+                    if new_scrut == orig_scrut && acc == orig_body {
+                        orig
+                    } else {
+                        self.arena.push_node(IrNode::LetPair {
+                            own1,
+                            own2,
+                            scrut: new_scrut,
+                            body: acc,
+                        })?
+                    }
+                }
+            };
+        }
+        Ok(acc)
     }
 
     fn analyze_step_at_depth(
@@ -3274,18 +4501,26 @@ impl<'a> Rewriter<'a> {
         acc.has_barrier
     }
 
-    /// Detect and rewrite a sequential state-threading `Let`/`LetPair` chain starting at `id`.
-    fn rewrite_chain(&mut self, start_id: IrId, start_depth: u32) -> Result<IrId, ObjError> {
+    /// Try to detect and rewrite a sequential state-threading `Let`/`LetPair` chain starting at
+    /// `start_id` (returns `Ok(None)` if `start_id` does not begin a `>= 2`-step chain).
+    fn try_rewrite_chain(
+        &mut self,
+        start_id: IrId,
+        lvl_owns: &mut Vec<IrOwn>,
+        rw_depth: usize,
+    ) -> Result<Option<IrId>, ObjError> {
+        let start_depth = lvl_owns.len() as u32;
         // Check if `start_id` begins a state-threading chain on some live variable `init_state_lvl`.
         let first_val = match self.arena.node(start_id) {
             IrNode::Let { val, .. } => val,
             IrNode::LetPair { scrut, own1, .. } if own1 != IrOwn::Erased => scrut,
-            _ => return self.rewrite_single_binding(start_id, start_depth),
+            _ => return Ok(None),
         };
         let first_free: Vec<u32> = {
-            let mut v: Vec<u32> = collect_free_vars(self.arena, first_val)
-                .into_iter()
-                .filter_map(|db| start_depth.checked_sub(db + 1))
+            let mut v: Vec<u32> = self
+                .free_vars_cached(first_val)
+                .iter()
+                .filter_map(|&db| start_depth.checked_sub(db + 1))
                 .collect();
             v.sort_unstable();
             v.reverse(); // prefer innermost bound candidate state var first
@@ -3296,59 +4531,49 @@ impl<'a> Rewriter<'a> {
             IrNode::LetPair { .. } => StateRetShape::PairFst,
             _ => unreachable!(),
         };
+        let (body_id, body_add) = match self.arena.node(start_id) {
+            IrNode::Let { body, .. } => (body, 1u32),
+            IrNode::LetPair {
+                body, own1, own2, ..
+            } => (
+                body,
+                u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased),
+            ),
+            _ => unreachable!(),
+        };
         let mut init_state_lvl: Option<u32> = None;
         for cand_lvl in first_free {
-            // Candidate state var must NOT remain live in `body` after step 0 consumes it!
-            let (body_id, body_add) = match self.arena.node(start_id) {
-                IrNode::Let { body, .. } => (body, 1u32),
-                IrNode::LetPair {
-                    body, own1, own2, ..
-                } => (
-                    body,
-                    u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased),
-                ),
-                _ => unreachable!(),
-            };
-            let body_free_lvls: HashSet<u32> = collect_free_vars(self.arena, body_id)
-                .into_iter()
-                .filter_map(|db| (start_depth + body_add).checked_sub(db + 1))
-                .collect();
-            if body_free_lvls.contains(&cand_lvl) {
+            // Check cheap `first_val` footprint BEFORE checking body liveness (`R1V-S2-14`).
+            let (shape, trie, _, _) = self.analyze_step_at_depth(first_val, start_depth, cand_lvl);
+            if shape != expected_shape
+                || matches!(trie, FieldTrie::Leaf(FieldAccess::ExclusiveWrite))
+            {
                 continue;
             }
-            let (shape, trie, _, _) = self.analyze_step_at_depth(first_val, start_depth, cand_lvl);
-            if shape == expected_shape
-                && !matches!(trie, FieldTrie::Leaf(FieldAccess::ExclusiveWrite))
-            {
-                init_state_lvl = Some(cand_lvl);
-                break;
+            // Candidate state var must NOT remain live in `body` after step 0 consumes it!
+            if self.contains_free_lvl(body_id, start_depth + body_add, cand_lvl) {
+                continue;
             }
+            init_state_lvl = Some(cand_lvl);
+            break;
         }
         let Some(init_lvl) = init_state_lvl else {
-            return self.rewrite_single_binding(start_id, start_depth);
+            return Ok(None);
         };
 
-        // Greedily extract the maximal chain of state steps + interleaved pure non-state Lets!
+        // Greedily extract up to `MAX_CHAIN_WINDOW` items (state steps + interleaved pure Lets).
         let mut items: Vec<ChainItem> = Vec::new();
         let mut cur = start_id;
         let mut cur_depth = start_depth;
         let mut cur_state_lvl = init_lvl;
         let mut state_step_count = 0usize;
 
-        loop {
+        while items.len() < MAX_CHAIN_WINDOW {
             match self.arena.node(cur) {
                 IrNode::Let { own, val, body } => {
-                    let fvars = collect_free_vars(self.arena, val);
-                    let dep_lvls: HashSet<u32> = fvars
-                        .into_iter()
-                        .filter_map(|db| cur_depth.checked_sub(db + 1))
-                        .collect();
-                    let body_lvls: HashSet<u32> = collect_free_vars(self.arena, body)
-                        .into_iter()
-                        .filter_map(|db| (cur_depth + 1).checked_sub(db + 1))
-                        .collect();
+                    let dep_lvls = self.free_lvls_set(val, cur_depth);
                     if dep_lvls.contains(&cur_state_lvl) {
-                        if body_lvls.contains(&cur_state_lvl) {
+                        if self.contains_free_lvl(body, cur_depth + 1, cur_state_lvl) {
                             break; // old state still live -> chain boundary
                         }
                         let (shape, trie, cost, has_barrier) =
@@ -3398,16 +4623,10 @@ impl<'a> Rewriter<'a> {
                     body,
                 } if own1 != IrOwn::Erased => {
                     let add = u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased);
-                    let fvars = collect_free_vars(self.arena, scrut);
-                    let dep_lvls: HashSet<u32> = fvars
-                        .into_iter()
-                        .filter_map(|db| cur_depth.checked_sub(db + 1))
-                        .collect();
-                    let body_lvls: HashSet<u32> = collect_free_vars(self.arena, body)
-                        .into_iter()
-                        .filter_map(|db| (cur_depth + add).checked_sub(db + 1))
-                        .collect();
-                    if !dep_lvls.contains(&cur_state_lvl) || body_lvls.contains(&cur_state_lvl) {
+                    let dep_lvls = self.free_lvls_set(scrut, cur_depth);
+                    if !dep_lvls.contains(&cur_state_lvl)
+                        || self.contains_free_lvl(body, cur_depth + add, cur_state_lvl)
+                    {
                         break;
                     }
                     let (shape, trie, cost, has_barrier) =
@@ -3446,157 +4665,168 @@ impl<'a> Rewriter<'a> {
         }
 
         if state_step_count < 2 {
-            return self.rewrite_single_binding(start_id, start_depth);
+            return Ok(None);
         }
 
-        // Recursively optimize the tail expression first (in its original `cur_depth`!).
-        let tail_ir = self.rewrite(cur, cur_depth)?;
+        // Recursively optimize the tail expression first (with exact `lvl_owns` for `cur_depth`!).
+        let saved_owns = lvl_owns.len();
+        for item in &items {
+            match item {
+                ChainItem::PureLet { own, .. } => lvl_owns.push(*own),
+                ChainItem::StateStep {
+                    state_own,
+                    side_ret,
+                    ..
+                } => {
+                    lvl_owns.push(*state_own);
+                    if let Some((_, sown)) = side_ret {
+                        lvl_owns.push(*sown);
+                    }
+                }
+            }
+        }
+        let tail_res = self.rewrite(cur, lvl_owns, rw_depth + 1);
+        lvl_owns.truncate(saved_owns);
+        let tail_ir = tail_res?;
 
-        // Schedule `items` into topological waves (hoisting ready `PureLet`s ahead of parallel waves).
+        // `R1V-S2-14`: Precompute dependency/conflict DAG once and run Kahn topological wave
+        // scheduling (`O(W^2)` build on bounded `W <= 128`, `O(W + E)` wave scheduling).
         let n = items.len();
-        let mut scheduled = vec![false; n];
-        let mut available_lvls: HashSet<u32> = (0..start_depth).collect();
-        // Record conflicts between every pair of state steps (once) for diagnostics.
-        let mut conflicts_recorded: HashSet<(usize, usize)> = HashSet::new();
+        let mut producer: HashMap<u32, usize> = HashMap::with_capacity(n * 2);
+        for (idx, item) in items.iter().enumerate() {
+            match item {
+                ChainItem::PureLet { out_lvl, .. } => {
+                    producer.insert(*out_lvl, idx);
+                }
+                ChainItem::StateStep {
+                    out_state_lvl,
+                    side_ret,
+                    ..
+                } => {
+                    producer.insert(*out_state_lvl, idx);
+                    if let Some((sl, _)) = side_ret {
+                        producer.insert(*sl, idx);
+                    }
+                }
+            }
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indegree: Vec<usize> = vec![0; n];
+        let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+        let mut add_edge = |u: usize, v: usize| {
+            if u < v && edge_set.insert((u, v)) {
+                adj[u].push(v);
+                indegree[v] += 1;
+            }
+        };
+        for i in 0..n {
+            let deps = match &items[i] {
+                ChainItem::PureLet { dep_levels, .. } | ChainItem::StateStep { dep_levels, .. } => {
+                    dep_levels
+                }
+            };
+            for &lvl in deps {
+                if let Some(&j) = producer.get(&lvl) {
+                    add_edge(j, i);
+                }
+            }
+            if let ChainItem::StateStep {
+                step_idx: si,
+                trie: trie_i,
+                has_barrier: bar_i,
+                ..
+            } = &items[i]
+            {
+                for (j, item_j) in items.iter().enumerate().take(i) {
+                    let ChainItem::StateStep {
+                        step_idx: sj,
+                        trie: trie_j,
+                        has_barrier: bar_j,
+                        ..
+                    } = item_j
+                    else {
+                        continue;
+                    };
+                    if *bar_j || *bar_i {
+                        self.stats.serialized_conflicts.push(ConflictRecord {
+                            step_a: *sj,
+                            step_b: *si,
+                            path: Vec::new(),
+                            reason: "serialization barrier".into(),
+                        });
+                        add_edge(j, i);
+                    } else if let Err((cpath, creason)) = trie_j.check_independent(trie_i) {
+                        self.stats.serialized_conflicts.push(ConflictRecord {
+                            step_a: *sj,
+                            step_b: *si,
+                            path: cpath,
+                            reason: creason,
+                        });
+                        add_edge(j, i);
+                    }
+                }
+            }
+        }
 
         enum ScheduledWave {
             PureLet(usize),
             SeqStep(usize),
             ParWave(Vec<usize>),
         }
-        let mut waves: Vec<ScheduledWave> = Vec::new();
+        let mut waves: Vec<ScheduledWave> = Vec::with_capacity(n);
         let mut emitted_par = false;
-
-        while scheduled.iter().any(|&s| !s) {
-            // 1. Emit any ready `PureLet` items first so downstream state steps become immediately ready!
-            let mut hoisted_pure = false;
-            for i in 0..n {
-                if scheduled[i] {
-                    continue;
-                }
-                if let ChainItem::PureLet {
-                    out_lvl,
-                    dep_levels,
-                    ..
-                } = &items[i]
-                    && dep_levels.iter().all(|l| available_lvls.contains(l))
-                {
-                    scheduled[i] = true;
-                    available_lvls.insert(*out_lvl);
-                    waves.push(ScheduledWave::PureLet(i));
-                    hoisted_pure = true;
+        let mut ready_pure: BTreeSet<usize> = BTreeSet::new();
+        let mut ready_steps: BTreeSet<usize> = BTreeSet::new();
+        for (i, &deg) in indegree.iter().enumerate() {
+            if deg == 0 {
+                match items[i] {
+                    ChainItem::PureLet { .. } => {
+                        ready_pure.insert(i);
+                    }
+                    ChainItem::StateStep { .. } => {
+                        ready_steps.insert(i);
+                    }
                 }
             }
-            if hoisted_pure {
+        }
+        let release = |u: usize,
+                       adj: &[Vec<usize>],
+                       indegree: &mut [usize],
+                       items: &[ChainItem],
+                       ready_pure: &mut BTreeSet<usize>,
+                       ready_steps: &mut BTreeSet<usize>| {
+            for &v in &adj[u] {
+                indegree[v] -= 1;
+                if indegree[v] == 0 {
+                    match items[v] {
+                        ChainItem::PureLet { .. } => {
+                            ready_pure.insert(v);
+                        }
+                        ChainItem::StateStep { .. } => {
+                            ready_steps.insert(v);
+                        }
+                    }
+                }
+            }
+        };
+
+        while !ready_pure.is_empty() || !ready_steps.is_empty() {
+            if let Some(p) = ready_pure.pop_first() {
+                waves.push(ScheduledWave::PureLet(p));
+                release(
+                    p,
+                    &adj,
+                    &mut indegree,
+                    &items,
+                    &mut ready_pure,
+                    &mut ready_steps,
+                );
                 continue;
             }
-
-            // 2. Collect all ready `StateStep` items (no unscheduled earlier conflicting/dependent step).
-            let mut ready: Vec<usize> = Vec::new();
-            for i in 0..n {
-                if scheduled[i] {
-                    continue;
-                }
-                let ChainItem::StateStep {
-                    step_idx: si,
-                    dep_levels,
-                    trie: trie_i,
-                    has_barrier: bar_i,
-                    ..
-                } = &items[i]
-                else {
-                    continue;
-                };
-                if !dep_levels.iter().all(|l| available_lvls.contains(l)) {
-                    continue;
-                }
-                let mut blocked = false;
-                for j in 0..i {
-                    if scheduled[j] {
-                        continue;
-                    }
-                    let ChainItem::StateStep {
-                        step_idx: sj,
-                        trie: trie_j,
-                        has_barrier: bar_j,
-                        ..
-                    } = &items[j]
-                    else {
-                        continue;
-                    };
-                    if *bar_j || *bar_i {
-                        if conflicts_recorded.insert((*sj, *si)) {
-                            self.stats.serialized_conflicts.push(ConflictRecord {
-                                step_a: *sj,
-                                step_b: *si,
-                                path: Vec::new(),
-                                reason: "serialization barrier".into(),
-                            });
-                        }
-                        blocked = true;
-                        break;
-                    }
-                    if let Err((cpath, creason)) = trie_j.check_independent(trie_i) {
-                        if conflicts_recorded.insert((*sj, *si)) {
-                            self.stats.serialized_conflicts.push(ConflictRecord {
-                                step_a: *sj,
-                                step_b: *si,
-                                path: cpath,
-                                reason: creason,
-                            });
-                        }
-                        blocked = true;
-                        break;
-                    }
-                }
-                if !blocked {
-                    // Also check pairwise independence against steps already selected in `ready`!
-                    let mut ok_with_ready = true;
-                    for &rk in &ready {
-                        if let ChainItem::StateStep {
-                            trie: trie_k,
-                            has_barrier: bar_k,
-                            ..
-                        } = &items[rk]
-                            && (*bar_k || *bar_i || trie_k.check_independent(trie_i).is_err())
-                        {
-                            ok_with_ready = false;
-                            break;
-                        }
-                    }
-                    if ok_with_ready {
-                        ready.push(i);
-                    }
-                }
-            }
-
-            if ready.is_empty() {
-                // Fallback: pick earliest unscheduled item (guaranteed progress).
-                let first = (0..n).find(|&i| !scheduled[i]).unwrap();
-                scheduled[first] = true;
-                match &items[first] {
-                    ChainItem::PureLet { out_lvl, .. } => {
-                        available_lvls.insert(*out_lvl);
-                        waves.push(ScheduledWave::PureLet(first));
-                    }
-                    ChainItem::StateStep {
-                        out_state_lvl,
-                        side_ret,
-                        ..
-                    } => {
-                        available_lvls.insert(*out_state_lvl);
-                        if let Some((sl, _)) = side_ret {
-                            available_lvls.insert(*sl);
-                        }
-                        waves.push(ScheduledWave::SeqStep(first));
-                    }
-                }
-                continue;
-            }
-
-            if ready.len() >= 2 {
-                // Check compositional cost heuristic: require >= 2 independent steps meeting threshold!
-                let heavy_count = ready
+            // All items simultaneously in `ready_steps` have `indegree == 0`, so every pair
+            // is already proven mutually independent by the precomputed conflict DAG!
+            if ready_steps.len() >= 2 {
+                let heavy_count = ready_steps
                     .iter()
                     .filter(|&&idx| match &items[idx] {
                         ChainItem::StateStep { cost, .. } => {
@@ -3606,52 +4836,49 @@ impl<'a> Rewriter<'a> {
                     })
                     .count();
                 if heavy_count >= 2 {
-                    for &idx in &ready {
-                        scheduled[idx] = true;
-                        if let ChainItem::StateStep {
-                            out_state_lvl,
-                            side_ret,
-                            ..
-                        } = &items[idx]
-                        {
-                            available_lvls.insert(*out_state_lvl);
-                            if let Some((sl, _)) = side_ret {
-                                available_lvls.insert(*sl);
-                            }
-                        }
-                    }
+                    let batch: Vec<usize> = std::mem::take(&mut ready_steps).into_iter().collect();
                     emitted_par = true;
-                    waves.push(ScheduledWave::ParWave(ready));
+                    for &idx in &batch {
+                        release(
+                            idx,
+                            &adj,
+                            &mut indegree,
+                            &items,
+                            &mut ready_pure,
+                            &mut ready_steps,
+                        );
+                    }
+                    waves.push(ScheduledWave::ParWave(batch));
                     continue;
                 } else {
                     self.stats.skipped_below_cost_threshold += 1;
                 }
             }
-
-            // Emit the earliest ready step sequentially.
-            let first = ready[0];
-            scheduled[first] = true;
-            if let ChainItem::StateStep {
-                out_state_lvl,
-                side_ret,
-                ..
-            } = &items[first]
-            {
-                available_lvls.insert(*out_state_lvl);
-                if let Some((sl, _)) = side_ret {
-                    available_lvls.insert(*sl);
-                }
-            }
+            let first = ready_steps.pop_first().unwrap();
             waves.push(ScheduledWave::SeqStep(first));
+            release(
+                first,
+                &adj,
+                &mut indegree,
+                &items,
+                &mut ready_pure,
+                &mut ready_steps,
+            );
         }
 
         if !emitted_par {
             // Nothing parallelized: preserve exact original chain structure, with rewritten tail!
-            return self.rebuild_unchanged_chain(&items, tail_ir, start_depth);
+            return Ok(Some(self.rebuild_unchanged_chain(
+                &items,
+                tail_ir,
+                start_depth,
+            )?));
         }
 
-        // Reconstruct IR bottom-up through `waves` using exact absolute-level remapping!
+        // Reconstruct IR bottom-up through `waves` using exact absolute-level remapping and
+        // tracked per-level ownership (`R1V-S2-06`)!
         let mut level_map: HashMap<u32, u32> = (0..start_depth).map(|l| (l, l)).collect();
+        let mut new_lvl_owns: Vec<IrOwn> = lvl_owns.clone();
         let mut new_depth = start_depth;
         let mut cur_new_state_lvl = init_lvl;
 
@@ -3698,6 +4925,7 @@ impl<'a> Rewriter<'a> {
                     let val =
                         remap_ir_levels(self.arena, *expr, *orig_depth, new_depth, &level_map, 0)?;
                     level_map.insert(*out_lvl, new_depth);
+                    new_lvl_owns.push(*own);
                     new_depth += 1;
                     built.push(BuiltWave::PureLet { own: *own, val });
                 }
@@ -3719,10 +4947,12 @@ impl<'a> Rewriter<'a> {
                     let remapped =
                         remap_ir_levels(self.arena, *expr, *orig_depth, new_depth, &step_map, 0)?;
                     level_map.insert(*out_state_lvl, new_depth);
+                    new_lvl_owns.push(*state_own);
                     cur_new_state_lvl = new_depth;
                     new_depth += 1;
                     if let Some((side_lvl, side_own)) = *side_ret {
                         level_map.insert(side_lvl, new_depth);
+                        new_lvl_owns.push(side_own);
                         new_depth += 1;
                         built.push(BuiltWave::SeqLetPair {
                             own1: *state_own,
@@ -3780,30 +5010,45 @@ impl<'a> Rewriter<'a> {
 
                     let state_in_db = new_depth - 1 - cur_new_state_lvl;
                     let state_in = self.arena.push_node(IrNode::Var(state_in_db))?;
+                    // `R1V-S2-06`: derive `state_in_linear` strictly from the incoming state slot's
+                    // declared `IrOwn`, `wave_state_own` from all wave outputs being `Move`, and
+                    // `branch_state_own` from `in_own == Move && single-use Var(0)`!
+                    let in_own = new_lvl_owns
+                        .get(cur_new_state_lvl as usize)
+                        .copied()
+                        .unwrap_or(IrOwn::Copy);
+                    let state_in_linear = in_own == IrOwn::Move;
+                    let wave_state_own = if indices.iter().all(|&idx| {
+                        matches!(
+                            items[idx],
+                            ChainItem::StateStep {
+                                state_own: IrOwn::Move,
+                                ..
+                            }
+                        )
+                    }) {
+                        IrOwn::Move
+                    } else {
+                        IrOwn::Copy
+                    };
 
                     let mut branches = Vec::with_capacity(indices.len());
                     let mut side_owns = Vec::new();
-                    let mut wave_state_own = IrOwn::Copy;
-                    let mut new_side_bindings: Vec<u32> = Vec::new();
+                    let mut new_side_bindings: Vec<(u32, IrOwn)> = Vec::new();
                     let mut wave_out_state_lvls: Vec<u32> = Vec::new();
 
-                    for (bi, (&idx, proj)) in indices.iter().zip(proj_plans).enumerate() {
-                        let _ = bi;
+                    for (&idx, proj) in indices.iter().zip(proj_plans) {
                         let ChainItem::StateStep {
                             expr,
                             orig_depth,
                             in_state_lvl,
                             out_state_lvl,
-                            state_own,
                             side_ret,
                             ..
                         } = &items[idx]
                         else {
                             unreachable!()
                         };
-                        if *state_own == IrOwn::Move {
-                            wave_state_own = IrOwn::Move;
-                        }
                         // Branch executes with `[outer_0..outer_{new_depth-1}, projected_state]`
                         // so `projected_state` is at level `new_depth` (`Var(0)`)!
                         let mut br_map = level_map.clone();
@@ -3816,6 +5061,12 @@ impl<'a> Rewriter<'a> {
                             &br_map,
                             0,
                         )?;
+                        let branch_state_own =
+                            if in_own == IrOwn::Move && count_var0_uses(self.arena, br_expr) <= 1 {
+                                IrOwn::Move
+                            } else {
+                                IrOwn::Copy
+                            };
                         let mut free_outer: Vec<u32> = collect_free_vars(self.arena, br_expr)
                             .into_iter()
                             .filter_map(|v| v.checked_sub(1))
@@ -3825,7 +5076,7 @@ impl<'a> Rewriter<'a> {
 
                         let ret_shape = if let Some((slvl, sown)) = *side_ret {
                             side_owns.push(sown);
-                            new_side_bindings.push(slvl);
+                            new_side_bindings.push((slvl, sown));
                             StateRetShape::PairFst
                         } else {
                             StateRetShape::Direct
@@ -3836,7 +5087,7 @@ impl<'a> Rewriter<'a> {
                             expr: br_expr,
                             input_proj: proj,
                             ret_shape,
-                            branch_state_own: *state_own,
+                            branch_state_own,
                             free_outer_vars: free_outer,
                         });
                     }
@@ -3847,15 +5098,17 @@ impl<'a> Rewriter<'a> {
                         level_map.insert(old_st, merged_lvl);
                     }
                     cur_new_state_lvl = merged_lvl;
+                    new_lvl_owns.push(wave_state_own);
                     new_depth += 1;
-                    for old_side in new_side_bindings {
+                    for (old_side, sown) in new_side_bindings {
                         level_map.insert(old_side, new_depth);
+                        new_lvl_owns.push(sown);
                         new_depth += 1;
                     }
 
                     built.push(BuiltWave::ParState {
                         state_in,
-                        state_in_linear: wave_state_own == IrOwn::Move,
+                        state_in_linear,
                         empty_slots,
                         branches,
                         join,
@@ -3912,7 +5165,7 @@ impl<'a> Rewriter<'a> {
                 }
             };
         }
-        Ok(acc_ir)
+        Ok(Some(acc_ir))
     }
 
     fn rebuild_unchanged_chain(
@@ -3953,45 +5206,6 @@ impl<'a> Rewriter<'a> {
             };
         }
         Ok(acc)
-    }
-
-    fn rewrite_single_binding(&mut self, id: IrId, depth: u32) -> Result<IrId, ObjError> {
-        match self.arena.node(id) {
-            IrNode::Let { own, val, body } => {
-                let nv = self.rewrite(val, depth)?;
-                let nb = self.rewrite(body, depth + 1)?;
-                if nv == val && nb == body {
-                    Ok(id)
-                } else {
-                    self.arena.push_node(IrNode::Let {
-                        own,
-                        val: nv,
-                        body: nb,
-                    })
-                }
-            }
-            IrNode::LetPair {
-                own1,
-                own2,
-                scrut,
-                body,
-            } => {
-                let ns = self.rewrite(scrut, depth)?;
-                let add = u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased);
-                let nb = self.rewrite(body, depth + add)?;
-                if ns == scrut && nb == body {
-                    Ok(id)
-                } else {
-                    self.arena.push_node(IrNode::LetPair {
-                        own1,
-                        own2,
-                        scrut: ns,
-                        body: nb,
-                    })
-                }
-            }
-            _ => Ok(id),
-        }
     }
 }
 
@@ -4245,6 +5459,7 @@ pub fn autopar_ir_program(
         confluent_op_strs,
         cfg,
         stats: AutoParStats::default(),
+        free_vars_cache: HashMap::new(),
     };
 
     let mut slot_roots = HashMap::new();
@@ -4255,7 +5470,8 @@ pub fn autopar_ir_program(
             if orig_root == IrId::ERASED {
                 continue;
             }
-            let rw = rewriter.rewrite(orig_root, 0)?;
+            let mut lvl_owns = Vec::new();
+            let rw = rewriter.rewrite(orig_root, &mut lvl_owns, 0)?;
             layer_roots.insert((sym.clone(), li as u32), rw);
             if li + 1 == layers.len() {
                 slot_roots.insert(sym.clone(), rw);
@@ -4289,4 +5505,148 @@ pub fn compile_and_autopar_slot(
         stats,
         summaries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CheckCache, SpecNode, SpecStore, builtin_runtime_env, check_object, parse_tx_sexpr,
+    };
+
+    #[test]
+    fn audit_r1v_3_autopar_index_bounds_confluent_axioms_and_deep_let_scaling() {
+        // 1. R1V-S1-05 / R1V-S2-07: signed Range vs Stride disjointness
+        let neg_pos = IndexAccess::Range {
+            lo: SymBound::Const(-5),
+            hi: SymBound::Const(10),
+        };
+        let even = IndexAccess::Stride { stride: 2, rem: 0 };
+        assert!(
+            !neg_pos.is_disjoint(&even),
+            "R1V-S1-05: [-5, 10) contains 0,2,4,6,8 and MUST NOT be disjoint from evens!"
+        );
+        let all_neg = IndexAccess::Range {
+            lo: SymBound::Const(-5),
+            hi: SymBound::Const(0),
+        };
+        assert!(
+            all_neg.is_disjoint(&even),
+            "[-5, 0) has no non-negative indices so it IS disjoint from evens"
+        );
+        let singleton_odd = IndexAccess::Range {
+            lo: SymBound::Const(3),
+            hi: SymBound::Const(4),
+        };
+        assert!(singleton_odd.is_disjoint(&even));
+        let singleton_even = IndexAccess::Range {
+            lo: SymBound::Const(4),
+            hi: SymBound::Const(5),
+        };
+        assert!(!singleton_even.is_disjoint(&even));
+
+        // 2. R1V-S2-09: ConfluentAccum whose law_comm depends on an `:abstract` axiom MUST be rejected!
+        {
+            let src = r#"(:tx
+              (:abstract fake_comm_ax :
+                (:pi ((~a : :U64) (~b : :U64))
+                  (:Eq :U64 (:u64.sub.wrap ~a ~b) (:u64.sub.wrap ~b ~a))))
+              (:abstract fake_assoc_ax :
+                (:pi ((~a : :U64) (~b : :U64) (~c : :U64))
+                  (:Eq :U64 (:u64.sub.wrap (:u64.sub.wrap ~a ~b) ~c)
+                            (:u64.sub.wrap ~a (:u64.sub.wrap ~b ~c)))))
+              (:abstract fake_idl_ax :
+                (:pi ((~a : :U64)) (:Eq :U64 (:u64.sub.wrap 0 ~a) ~a)))
+              (:abstract fake_idr_ax :
+                (:pi ((~a : :U64)) (:Eq :U64 (:u64.sub.wrap ~a 0) ~a)))
+              (:introduce sub_empty : :U64 = 0)
+              (:introduce sub_merge : (:-> ($ :U64) ($ :U64) :U64) =
+                (:lam (($x : :U64) ($y : :U64)) (:u64.sub.wrap $x $y)))
+              (:extend FakeSubC
+                (:introduce Carrier : (:Type 0) = :U64)
+                (:introduce empty : :U64 = ^sub_empty)
+                (:introduce merge : (:-> ($ :U64) ($ :U64) :U64) = ^sub_merge)
+                (:introduce law_id_left : (:pi ((~a : :U64)) (:Eq :U64 (merge empty ~a) ~a)) =
+                  (:lam ((~a : :U64))
+                    (:let (~u1 : :U64) ((:unfold merge) (:unfold empty) ~a)
+                      (:let (~u2 : :U64) ((:unfold ^sub_merge) (:unfold ^sub_empty) ~a)
+                        (^fake_idl_ax ~a)))))
+                (:introduce law_id_right : (:pi ((~a : :U64)) (:Eq :U64 (merge ~a empty) ~a)) =
+                  (:lam ((~a : :U64))
+                    (:let (~u1 : :U64) ((:unfold merge) ~a (:unfold empty))
+                      (:let (~u2 : :U64) ((:unfold ^sub_merge) ~a (:unfold ^sub_empty))
+                        (^fake_idr_ax ~a)))))
+                (:introduce law_assoc :
+                  (:pi ((~a : :U64) (~b : :U64) (~c : :U64))
+                    (:Eq :U64 (merge (merge ~a ~b) ~c) (merge ~a (merge ~b ~c)))) =
+                  (:lam ((~a : :U64) (~b : :U64) (~c : :U64))
+                    (:let (~u1 : :U64) ((:unfold merge) ~a ~b)
+                      (:let (~u2 : :U64) ((:unfold ^sub_merge) ~a ~b)
+                        (^fake_assoc_ax ~a ~b ~c)))))
+                (:introduce law_comm :
+                  (:pi ((~a : :U64) (~b : :U64)) (:Eq :U64 (merge ~a ~b) (merge ~b ~a))) =
+                  (:lam ((~a : :U64) (~b : :U64))
+                    (:let (~u1 : :U64) ((:unfold merge) ~a ~b)
+                      (:let (~u2 : :U64) ((:unfold ^sub_merge) ~a ~b)
+                        (^fake_comm_ax ~a ~b)))))))"#;
+            let doc = parse_tx_sexpr(src).expect("parse fake confluent");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let env = builtin_runtime_env();
+            let rep = check_object(&mut store, &mut CheckCache::new(), &env, h)
+                .expect("object checks with abstract axioms");
+            let ops = extract_confluent_ops(&rep.resolved);
+            assert!(
+                ops.is_empty(),
+                "R1V-S2-09: ConfluentAccum depending on :abstract axiom MUST be rejected, got {ops:?}"
+            );
+        }
+
+        // 3. R1V-S2-14: 2,000-deep non-state `IrNode::Let` chain MUST rewrite in O(1) Rust stack
+        //    and O(N) time without stack overflow!
+        {
+            let mut arena = IrArena::new();
+            let one = arena.push_node(IrNode::Int(IntKind::U64, 1)).unwrap();
+            let mut cur = arena.push_node(IrNode::Var(0)).unwrap();
+            for _ in 0..2_000 {
+                let v0 = arena.push_node(IrNode::Var(0)).unwrap();
+                let args = arena.push_ids(&[v0, one]).unwrap();
+                let val = arena
+                    .push_node(IrNode::Prim {
+                        op: PrimOp::IntAddWrap(IntKind::U64),
+                        args,
+                    })
+                    .unwrap();
+                cur = arena
+                    .push_node(IrNode::Let {
+                        own: IrOwn::Copy,
+                        val,
+                        body: cur,
+                    })
+                    .unwrap();
+            }
+            let params = arena.push_owns(&[IrOwn::Copy]).unwrap();
+            let root = arena.push_node(IrNode::Lam { params, body: cur }).unwrap();
+            let mut slot_layers = BTreeMap::new();
+            slot_layers.insert(SlotPath::single("deep2k"), vec![root]);
+            let t0 = std::time::Instant::now();
+            let (rw_root, _, _, _, _) = autopar_ir_program(
+                &mut arena,
+                &slot_layers,
+                &[],
+                &SlotPath::single("deep2k"),
+                AutoParConfig::default(),
+            )
+            .expect("R1V-S2-14: 2000-deep Let chain must succeed without stack overflow");
+            assert!(matches!(arena.node(rw_root), IrNode::Lam { .. }));
+            assert!(
+                t0.elapsed().as_secs_f64() < 1.0,
+                "R1V-S2-14: 2000-deep Let chain took {:.2}s (must be << 1s)",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
 }
