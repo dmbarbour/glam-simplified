@@ -27,13 +27,13 @@ use crate::spec::{ReadDep, SpecStore};
 /// Per-`check_resolved` memoized `Arc<Decl>` + proof-builtin table so `insert_impl_dep_transitive`
 /// and `ReadDep::Interface` reuse elaborated slot declarations in `O(1)` (`R2H-HC-04`).
 #[derive(Default)]
-struct SlotDeclCache {
+pub(crate) struct SlotDeclCache {
     opaque: HashMap<SlotPath, (Arc<Decl>, Vec<BuiltinId>)>,
     transparent: HashMap<SlotPath, (Arc<Decl>, Vec<BuiltinId>)>,
 }
 
 impl SlotDeclCache {
-    fn insert_opaque(&mut self, env: &mut Env, dp: &SlotPath, ct: &Term) {
+    pub(crate) fn insert_opaque(&mut self, env: &mut Env, dp: &SlotPath, ct: &Term) {
         let (decl, builtins) = self.opaque.entry(dp.clone()).or_insert_with(|| {
             let mut bset = BTreeSet::new();
             crate::abelian::collect_used_proof_builtins(ct, &mut bset);
@@ -49,7 +49,7 @@ impl SlotDeclCache {
         env.insert_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
     }
 
-    fn insert_transparent(
+    pub(crate) fn insert_transparent(
         &mut self,
         env: &mut Env,
         dp: &SlotPath,

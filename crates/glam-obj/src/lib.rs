@@ -12515,4 +12515,87 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r3v_s2_02_prior_impl_synth_hash_and_print_bounded() {
+        // 1. Multi-layer slots unfolding a large `big` slot via `ReadDep::Impl` must resolve,
+        //    compute `prior_mult` hashes (`resolve.rs`), synthesize (`infer.rs`), check (`cache.rs`),
+        //    AND print (`sexpr.rs::print_resolved_object`) rapidly via hoisted `Arc<Decl>` caches!
+        {
+            let mut base_src = String::from(
+                "(:tx\n  (:data Box () (Mk ($v : :U64)))\n  (:introduce big : :U64 = (:let* ((($x0 : :U64) 1)\n",
+            );
+            for i in 1..400 {
+                base_src.push_str(&format!(
+                    "    (($x{i} : :U64) (:u64.add.wrap $x{} 1))\n",
+                    i - 1
+                ));
+            }
+            base_src.push_str("  ) $x399))\n");
+            for i in 0..120 {
+                base_src.push_str(&format!(
+                    "  (:introduce s{i} : :U64 = (:u64.add.wrap (:unfold big) {i}))\n"
+                ));
+            }
+            base_src.push(')');
+            let mut ov_src = String::from("(:tx\n");
+            for i in 0..120 {
+                ov_src.push_str(&format!(
+                    "  (:override s{i} = (:u64.add.wrap (:unfold _s{i}) 1))\n"
+                ));
+            }
+            ov_src.push(')');
+
+            let doc0 = parse_tx_sexpr(&base_src).expect("parse base");
+            let doc1 = parse_tx_sexpr(&ov_src).expect("parse override");
+            let mut store = SpecStore::new();
+            let h0 = store.insert(SpecNode {
+                parents: doc0.delta.add_parents,
+                clauses: doc0.delta.clauses,
+            });
+            let h1 = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(h0)],
+                clauses: doc1.delta.clauses,
+            });
+            let t0 = std::time::Instant::now();
+            let rep =
+                check_object(&mut store, &mut CheckCache::new(), &Env::new(), h1).expect("check");
+            let printed = crate::print_resolved_object(&rep.resolved);
+            assert!(printed.contains("s119"));
+            assert!(
+                t0.elapsed().as_secs_f64() < 3.0,
+                "R3V-S2-02b: 120 2-layer slots unfolding big must resolve/check/print fast, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // 2. Pass 1 `try_synth_early_alias`: a 150-layer cooperative `:alias` WITHOUT `PriorImpl`
+        //    must NOT re-elaborate all prefix layers `O(L^2)` in Stage 1/Pass 1 and must resolve fast!
+        {
+            let mut store = SpecStore::new();
+            let base_doc = parse_tx_sexpr(
+                "(:tx\n  (:data Wrap () (Mk ($v : A)))\n  (:introduce A : (:Type 0) = :U64))",
+            )
+            .expect("parse base alias");
+            let mut cur = store.insert(SpecNode {
+                parents: base_doc.delta.add_parents,
+                clauses: base_doc.delta.clauses,
+            });
+            let ov_doc = parse_tx_sexpr("(:tx (:override A = _A))").expect("parse ov alias");
+            for _ in 0..150 {
+                cur = store.insert(SpecNode {
+                    parents: vec![ParentEdge::static_parent(cur)],
+                    clauses: ov_doc.delta.clauses.clone(),
+                });
+            }
+            let t0 = std::time::Instant::now();
+            let res = resolve_object(&mut store, cur).expect("resolve 150-layer alias");
+            assert!(res.slots.contains_key(&SlotPath::single("A")));
+            assert!(
+                t0.elapsed().as_secs_f64() < 2.0,
+                "R3V-S2-02a: 150-layer non-PriorImpl cooperative alias must stay O(L), took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
 }

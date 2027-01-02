@@ -9090,6 +9090,9 @@ fn compute_layer_and_impl_hashes(
     let mut layer_out: LayerMap = BTreeMap::new();
     let mut visiting: BTreeSet<SlotPath> = BTreeSet::new();
     let mut stack: Vec<HashFrame<'_>> = Vec::new();
+    // `R3V-S2-02`: hoist `SlotDeclCache` (`Arc<Decl>` + cached `Vec<BuiltinId>`) across all slots
+    // and layers so `elaborate_layers` + builtin scanning runs at most once per dependency slot!
+    let mut prior_decl_cache = crate::cache::SlotDeclCache::default();
 
     // Iterative post-order DFS over the slot dependency DAG (`O(1)` Rust stack even for
     // 10,000+ chained slots, `R8-S2-04`) while preserving exact cycle & missing-dep errors!
@@ -9163,7 +9166,6 @@ fn compute_layer_and_impl_hashes(
                     let mut prev_iface: Option<InterfaceHash> = None;
                     let mut prev_impl: Option<ImplHash> = None;
 
-                    let mut prior_decl_cache: HashMap<SlotPath, Term> = HashMap::new();
                     for (layer_idx, layer) in slot.layers.iter().enumerate() {
                         let layer_iface = hash_interface(&layer.contract);
                         let mut h = ImplHash::hasher();
@@ -9270,41 +9272,33 @@ fn compute_layer_and_impl_hashes(
                             );
                             let mut impl_work: Vec<SlotPath> = Vec::new();
                             let mut visited_impls: HashSet<SlotPath> = HashSet::new();
-                            let mut seed_dep = |d: &ReadDep, env: &mut glam_kernel::Env| match d {
-                                ReadDep::Interface { path: dp, .. } => {
-                                    if !visited_impls.contains(dp) {
-                                        if let Some(ct) = abstracts.get(dp) {
-                                            crate::abelian::insert_used_proof_builtins(env, ct);
-                                            env.insert_opaque(
-                                                GlobalKey::slot(dp.env_symbol()),
-                                                ct.clone(),
-                                            );
-                                        } else if let Some(pt) = terms.get(dp) {
-                                            crate::abelian::insert_used_proof_builtins(
-                                                env,
-                                                &pt.contract,
-                                            );
-                                            env.insert_opaque(
-                                                GlobalKey::slot(dp.env_symbol()),
-                                                pt.contract.clone(),
-                                            );
+                            let mut seed_dep =
+                                |d: &ReadDep,
+                                 env: &mut glam_kernel::Env,
+                                 decl_cache: &mut crate::cache::SlotDeclCache| match d {
+                                    ReadDep::Interface { path: dp, .. } => {
+                                        if !visited_impls.contains(dp) {
+                                            if let Some(ct) = abstracts.get(dp) {
+                                                decl_cache.insert_opaque(env, dp, ct);
+                                            } else if let Some(pt) = terms.get(dp) {
+                                                decl_cache.insert_opaque(env, dp, &pt.contract);
+                                            }
                                         }
                                     }
-                                }
-                                ReadDep::Impl { path: dp, .. } => {
-                                    impl_work.push(dp.clone());
-                                }
-                                _ => {}
-                            };
+                                    ReadDep::Impl { path: dp, .. } => {
+                                        impl_work.push(dp.clone());
+                                    }
+                                    _ => {}
+                                };
                             if transparent_prior {
                                 for lower in &slot.layers[..scope_idx] {
                                     for ld in &lower.deps {
-                                        seed_dep(ld, &mut layer_env);
+                                        seed_dep(ld, &mut layer_env, &mut prior_decl_cache);
                                     }
                                 }
                             }
                             for nd in &scope_layer.deps {
-                                seed_dep(nd, &mut layer_env);
+                                seed_dep(nd, &mut layer_env, &mut prior_decl_cache);
                             }
                             while let Some(dp) = impl_work.pop() {
                                 if !visited_impls.insert(dp.clone()) {
@@ -9325,22 +9319,16 @@ fn compute_layer_and_impl_hashes(
                                                     if !visited_impls.contains(sp) =>
                                                 {
                                                     if let Some(ct) = abstracts.get(sp) {
-                                                        crate::abelian::insert_used_proof_builtins(
+                                                        prior_decl_cache.insert_opaque(
                                                             &mut layer_env,
+                                                            sp,
                                                             ct,
                                                         );
-                                                        layer_env.insert_opaque(
-                                                            GlobalKey::slot(sp.env_symbol()),
-                                                            ct.clone(),
-                                                        );
                                                     } else if let Some(spt) = terms.get(sp) {
-                                                        crate::abelian::insert_used_proof_builtins(
+                                                        prior_decl_cache.insert_opaque(
                                                             &mut layer_env,
+                                                            sp,
                                                             &spt.contract,
-                                                        );
-                                                        layer_env.insert_opaque(
-                                                            GlobalKey::slot(sp.env_symbol()),
-                                                            spt.contract.clone(),
                                                         );
                                                     }
                                                 }
@@ -9348,29 +9336,14 @@ fn compute_layer_and_impl_hashes(
                                             }
                                         }
                                     }
-                                    let body = prior_decl_cache
-                                        .entry(dp.clone())
-                                        .or_insert_with(|| elaborate_layers(&dp, dlayers))
-                                        .clone();
-                                    crate::abelian::insert_used_proof_builtins(
+                                    prior_decl_cache.insert_transparent(
                                         &mut layer_env,
+                                        &dp,
                                         &pt.contract,
-                                    );
-                                    crate::abelian::insert_used_proof_builtins(
-                                        &mut layer_env,
-                                        &body,
-                                    );
-                                    layer_env.insert_transparent(
-                                        GlobalKey::slot(dp.env_symbol()),
-                                        pt.contract.clone(),
-                                        body,
+                                        dlayers,
                                     );
                                 } else if let Some(ct) = abstracts.get(&dp) {
-                                    crate::abelian::insert_used_proof_builtins(&mut layer_env, ct);
-                                    layer_env.insert_opaque(
-                                        GlobalKey::slot(dp.env_symbol()),
-                                        ct.clone(),
-                                    );
+                                    prior_decl_cache.insert_opaque(&mut layer_env, &dp, ct);
                                 }
                             }
                             crate::abelian::insert_used_proof_builtins(
