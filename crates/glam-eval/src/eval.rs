@@ -290,6 +290,12 @@ pub struct CompiledIr {
     local_slots: HashMap<String, IrId>,
     local_layers: HashMap<(String, u32), IrId>,
     statics: Vec<OnceLock<Value>>,
+    /// Per-`IrStatic` cached canonical structural `Digest` (`R1V-S3-02`).
+    static_hashes: Vec<OnceLock<Digest>>,
+    /// Per-`IrNode::Lazy` body cached structural `Digest` (`R1V-S3-02`).
+    lazy_hashes: RwLock<HashMap<IrId, Digest>>,
+    /// Memoized non-callable `local_slots`/`local_layers` values (without `Dir`) (`R1V-S3-07`).
+    local_cache: RwLock<HashMap<IrId, Value>>,
 }
 
 impl CompiledIr {
@@ -297,60 +303,263 @@ impl CompiledIr {
         Self::with_local_roots(arena, HashMap::new(), HashMap::new())
     }
 
+    #[inline(never)]
     pub fn with_local_roots(
         arena: IrArena,
         local_slots: HashMap<String, IrId>,
         local_layers: HashMap<(String, u32), IrId>,
     ) -> Arc<Self> {
-        let statics = (0..arena.statics.len()).map(|_| OnceLock::new()).collect();
+        let n = arena.statics.len();
+        let statics = (0..n).map(|_| OnceLock::new()).collect();
+        let static_hashes = (0..n).map(|_| OnceLock::new()).collect();
         Arc::new(Self {
             arena,
             local_slots,
             local_layers,
             statics,
+            static_hashes,
+            lazy_hashes: RwLock::new(HashMap::new()),
+            local_cache: RwLock::new(HashMap::new()),
         })
     }
 
-    /// Materialize an immutable constant entry from `arena.statics` (memoized via `OnceLock`).
-    pub fn materialize_static(&self, sid: u32) -> Value {
-        self.statics[sid as usize]
-            .get_or_init(|| self.build_static(sid))
-            .clone()
-    }
-
-    fn build_static(&self, sid: u32) -> Value {
-        match &self.arena.statics[sid as usize] {
-            IrStatic::Str(s) => Value::str(s.as_ref()),
-            IrStatic::Bytes(b) => Value::bytes(b.as_ref()),
-            IrStatic::Ctor {
-                data,
-                ctor_idx,
-                fields,
-            } => {
-                let name = self.arena.string(*data).as_ref();
-                let vals: Vec<Value> = self
-                    .arena
-                    .id_slice(*fields)
-                    .iter()
-                    .map(|&id| self.eval_const_node(id))
-                    .collect();
-                Value::data(name, *ctor_idx as usize, vals)
-            }
-            IrStatic::Pair { fst, snd } => {
-                Value::pair(self.eval_const_node(*fst), self.eval_const_node(*snd))
-            }
+    /// Materialize an immutable constant entry from `arena.statics` iteratively post-order
+    /// with bounds checks and cycle detection (`R1V-S3-04`: zero nested `OnceLock`, `O(1)` stack).
+    #[inline(never)]
+    pub fn materialize_static(&self, sid: u32) -> Result<Value, EvalError> {
+        let idx = sid as usize;
+        if idx >= self.statics.len() {
+            return Err(EvalError::PrimOpError(format!(
+                "IrStatic index {sid} out of bounds (len={})",
+                self.statics.len()
+            )));
         }
+        if let Some(v) = self.statics[idx].get() {
+            return Ok(v.clone());
+        }
+        let mut stack: Vec<(u32, bool)> = vec![(sid, false)];
+        let mut in_progress: HashSet<u32> = HashSet::new();
+        while let Some((cur, ready)) = stack.pop() {
+            let cidx = cur as usize;
+            if cidx >= self.statics.len() {
+                return Err(EvalError::PrimOpError(format!(
+                    "IrStatic index {cur} out of bounds (len={})",
+                    self.statics.len()
+                )));
+            }
+            if self.statics[cidx].get().is_some() {
+                in_progress.remove(&cur);
+                continue;
+            }
+            if !ready {
+                if !in_progress.insert(cur) {
+                    return Err(EvalError::TypeError(format!(
+                        "cyclic IrStatic reference at index {cur}"
+                    )));
+                }
+                stack.push((cur, true));
+                match &self.arena.statics[cidx] {
+                    IrStatic::Str(_) | IrStatic::Bytes(_) => {}
+                    IrStatic::Ctor { fields, .. } => {
+                        for &fid in self.arena.id_slice(*fields) {
+                            if let IrNode::StaticRef(child) = self.arena.node(fid)
+                                && self
+                                    .statics
+                                    .get(child as usize)
+                                    .is_none_or(|c| c.get().is_none())
+                            {
+                                stack.push((child, false));
+                            }
+                        }
+                    }
+                    IrStatic::Pair { fst, snd } => {
+                        for fid in [*fst, *snd] {
+                            if let IrNode::StaticRef(child) = self.arena.node(fid)
+                                && self
+                                    .statics
+                                    .get(child as usize)
+                                    .is_none_or(|c| c.get().is_none())
+                            {
+                                stack.push((child, false));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            in_progress.remove(&cur);
+            let val = match &self.arena.statics[cidx] {
+                IrStatic::Str(s) => Value::str(s.as_ref()),
+                IrStatic::Bytes(b) => Value::bytes(b.as_ref()),
+                IrStatic::Ctor {
+                    data,
+                    ctor_idx,
+                    fields,
+                } => {
+                    let name = self.arena.string(*data).as_ref();
+                    let mut vals = Vec::with_capacity(fields.len as usize);
+                    for &fid in self.arena.id_slice(*fields) {
+                        vals.push(self.eval_const_node_ready(fid)?);
+                    }
+                    Value::data(name, *ctor_idx as usize, vals)
+                }
+                IrStatic::Pair { fst, snd } => Value::pair(
+                    self.eval_const_node_ready(*fst)?,
+                    self.eval_const_node_ready(*snd)?,
+                ),
+            };
+            let _ = self.statics[cidx].set(val);
+        }
+        Ok(self.statics[idx].get().expect("initialized").clone())
     }
 
-    fn eval_const_node(&self, id: IrId) -> Value {
+    fn eval_const_node_ready(&self, id: IrId) -> Result<Value, EvalError> {
         match self.arena.node(id) {
-            IrNode::Erased => Value::Erased,
-            IrNode::Unit => Value::Unit,
-            IrNode::Bool(b) => Value::Bool(b),
-            IrNode::Int(k, v) => Value::Int(k, v),
-            IrNode::StaticRef(s) => self.materialize_static(s),
-            _ => Value::Erased,
+            IrNode::Erased => Ok(Value::Erased),
+            IrNode::Unit => Ok(Value::Unit),
+            IrNode::Bool(b) => Ok(Value::Bool(b)),
+            IrNode::Int(k, v) => Ok(Value::Int(k, v)),
+            IrNode::StaticRef(s) => self
+                .statics
+                .get(s as usize)
+                .and_then(|c| c.get())
+                .cloned()
+                .ok_or_else(|| EvalError::TypeError(format!("uninitialized IrStatic {s}"))),
+            _ => Ok(Value::Erased),
         }
+    }
+
+    /// Compute and cache the canonical structural BLAKE3-256 `Digest` of `arena.statics[sid]`
+    /// iteratively post-order (`R1V-S3-02`).
+    #[inline(never)]
+    pub fn static_hash(&self, sid: u32) -> Result<(Digest, usize), EvalError> {
+        let idx = sid as usize;
+        if idx >= self.static_hashes.len() {
+            return Err(EvalError::PrimOpError(format!(
+                "IrStatic index {sid} out of bounds (len={})",
+                self.static_hashes.len()
+            )));
+        }
+        if let Some(&d) = self.static_hashes[idx].get() {
+            return Ok((d, 1));
+        }
+        let mut stack: Vec<(u32, bool)> = vec![(sid, false)];
+        let mut in_progress: HashSet<u32> = HashSet::new();
+        let mut work = 0usize;
+        while let Some((cur, ready)) = stack.pop() {
+            let cidx = cur as usize;
+            if cidx >= self.static_hashes.len() {
+                return Err(EvalError::PrimOpError(format!(
+                    "IrStatic index {cur} out of bounds (len={})",
+                    self.static_hashes.len()
+                )));
+            }
+            if self.static_hashes[cidx].get().is_some() {
+                in_progress.remove(&cur);
+                continue;
+            }
+            if !ready {
+                if !in_progress.insert(cur) {
+                    return Err(EvalError::TypeError(format!(
+                        "cyclic IrStatic reference at index {cur}"
+                    )));
+                }
+                stack.push((cur, true));
+                match &self.arena.statics[cidx] {
+                    IrStatic::Str(_) | IrStatic::Bytes(_) => {}
+                    IrStatic::Ctor { fields, .. } => {
+                        for &fid in self.arena.id_slice(*fields) {
+                            if let IrNode::StaticRef(child) = self.arena.node(fid)
+                                && self
+                                    .static_hashes
+                                    .get(child as usize)
+                                    .is_none_or(|c| c.get().is_none())
+                            {
+                                stack.push((child, false));
+                            }
+                        }
+                    }
+                    IrStatic::Pair { fst, snd } => {
+                        for fid in [*fst, *snd] {
+                            if let IrNode::StaticRef(child) = self.arena.node(fid)
+                                && self
+                                    .static_hashes
+                                    .get(child as usize)
+                                    .is_none_or(|c| c.get().is_none())
+                            {
+                                stack.push((child, false));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            in_progress.remove(&cur);
+            work = work.saturating_add(1);
+            let mut h = CanonicalHasher::new(b"glam:ir_static:v1");
+            let encode_const_child = |h: &mut CanonicalHasher,
+                                      fid: IrId|
+             -> Result<(), EvalError> {
+                match self.arena.node(fid) {
+                    IrNode::Erased => {
+                        h.write_u8(0);
+                    }
+                    IrNode::Unit => {
+                        h.write_u8(1);
+                    }
+                    IrNode::Bool(b) => {
+                        h.write_u8(2).write_bool(b);
+                    }
+                    IrNode::Int(k, v) => {
+                        h.write_u8(3).write_u8(k.tag()).write_u64(v);
+                    }
+                    IrNode::StaticRef(child) => {
+                        let d = self
+                            .static_hashes
+                            .get(child as usize)
+                            .and_then(|c| c.get())
+                            .copied()
+                            .ok_or_else(|| {
+                                EvalError::TypeError(format!("uninitialized IrStatic hash {child}"))
+                            })?;
+                        h.write_u8(4).write_digest(d);
+                    }
+                    _ => {
+                        h.write_u8(0);
+                    }
+                }
+                Ok(())
+            };
+            match &self.arena.statics[cidx] {
+                IrStatic::Str(s) => {
+                    h.write_u8(0).write_str(s);
+                }
+                IrStatic::Bytes(b) => {
+                    h.write_u8(1).write_bytes(b);
+                }
+                IrStatic::Ctor {
+                    data,
+                    ctor_idx,
+                    fields,
+                } => {
+                    let fs = self.arena.id_slice(*fields);
+                    h.write_u8(2)
+                        .write_str(self.arena.string(*data))
+                        .write_u32(*ctor_idx as u32)
+                        .write_usize(fs.len());
+                    for &f in fs {
+                        encode_const_child(&mut h, f)?;
+                    }
+                }
+                IrStatic::Pair { fst, snd } => {
+                    h.write_u8(3);
+                    encode_const_child(&mut h, *fst)?;
+                    encode_const_child(&mut h, *snd)?;
+                }
+            }
+            let _ = self.static_hashes[cidx].set(h.finish());
+        }
+        Ok((*self.static_hashes[idx].get().expect("initialized"), work))
     }
 }
 
@@ -805,6 +1014,7 @@ impl ObjectEvaluator {
 
     /// Evaluate a slot or explicit layer, preferring locally rewritten roots inside `unit`
     /// (for whole-cone `AutoParProgram`s) before falling back to `self.eval_slot_or_layer`.
+    #[inline(never)]
     fn eval_unit_slot_or_layer(
         self: &Arc<Self>,
         unit: &Arc<CompiledIr>,
@@ -844,8 +1054,19 @@ impl ObjectEvaluator {
                     });
                 }
                 _ => {
+                    // `R1V-S3-07`: memoize non-callable local slot/layer values inside `CompiledIr`
+                    // (skipping `Dir`-containing values so `LazyArtifact` handles never pin `Arc<Self>`).
+                    if let Some(cached) = unit
+                        .local_cache
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&root)
+                        .cloned()
+                    {
+                        return Ok(EnvSlot::val(cached));
+                    }
                     let mut frame = Vec::new();
-                    return self.eval_trampoline(
+                    let res = self.eval_trampoline(
                         Arc::clone(unit),
                         root,
                         &mut frame,
@@ -853,7 +1074,20 @@ impl ObjectEvaluator {
                         true,
                         depth + 1,
                         task_live,
-                    );
+                    )?;
+                    if let EnvSlot::Val { ref val, .. } = res {
+                        let (has_dir, work) = value_contains_dir_with_work(val);
+                        if work >= 16 {
+                            self.charge_steps(work / 16)?;
+                        }
+                        if !has_dir {
+                            unit.local_cache
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(root, val.clone());
+                        }
+                    }
+                    return Ok(res);
                 }
             }
         }
@@ -1069,7 +1303,7 @@ impl ObjectEvaluator {
             }
             IrNode::StaticRef(sid) => {
                 self.charge_steps(1)?;
-                return Ok(EnvSlot::val(unit.materialize_static(sid)));
+                return Ok(EnvSlot::val(unit.materialize_static(sid)?));
             }
             IrNode::Var(idx) => {
                 self.charge_steps(1)?;
@@ -1173,7 +1407,7 @@ impl ObjectEvaluator {
                     IrNode::Bool(b) => return Ok(EnvSlot::val(Value::Bool(b))),
                     IrNode::Int(k, v) => return Ok(EnvSlot::val(Value::Int(k, v))),
                     IrNode::StaticRef(sid) => {
-                        return Ok(EnvSlot::val(unit.materialize_static(sid)));
+                        return Ok(EnvSlot::val(unit.materialize_static(sid)?));
                     }
                     IrNode::Var(idx) => {
                         return Self::read_env_var(env, frame_base, idx as usize);
@@ -1387,10 +1621,12 @@ impl ObjectEvaluator {
                             )));
                         }
                         for (fv, &own) in fields.into_iter().zip(field_owns.iter()) {
-                            env.push(EnvSlot::Val {
-                                val: fv,
-                                linear: own == IrOwn::Move,
-                            });
+                            if own != IrOwn::Erased {
+                                env.push(EnvSlot::Val {
+                                    val: fv,
+                                    linear: own == IrOwn::Move,
+                                });
+                            }
                         }
                         node = arm.body;
                     }
@@ -1702,7 +1938,26 @@ impl ObjectEvaluator {
             }
             data
         };
-        let body_hash = hash_ir_subgraph(&unit.arena, body);
+        let body_hash = {
+            if let Some(&cached) = unit
+                .lazy_hashes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&body)
+            {
+                cached
+            } else {
+                let (d, work) = hash_ir_subgraph(unit, body)?;
+                if work >= 16 {
+                    self.charge_steps(work / 16)?;
+                }
+                unit.lazy_hashes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(body, d);
+                d
+            }
+        };
         self.arena.alloc_symbolic(task_live, 1);
         Ok(Value::lazy(LazyHandle {
             root_spec: None,
@@ -1755,7 +2010,10 @@ impl ObjectEvaluator {
             match cur_fun {
                 EnvSlot::Val {
                     val: Value::Erased, ..
-                } => return Ok(Value::Erased),
+                } => {
+                    self.charge_steps(1)?;
+                    return Ok(Value::Erased);
+                }
                 EnvSlot::Val { val, .. } => {
                     return Err(EvalError::TypeError(format!(
                         "cannot invoke non-callable value {val}"
@@ -1919,9 +2177,19 @@ impl ObjectEvaluator {
                         self.charge_steps(cow_cost)?;
                     }
                 }
-                Arc::make_mut(&mut arc_buf)
-                    .set_in_place(idx, val)
-                    .map_err(EvalError::PrimOpError)?;
+                let arr_len = arc_buf.len();
+                let dst_buf = Arc::make_mut(&mut arc_buf);
+                if let Err(val_back) = dst_buf
+                    .try_set_in_place_no_promote(idx, val)
+                    .map_err(EvalError::PrimOpError)?
+                {
+                    // `R1V-S3-05`: meter `Flat -> Generic` promotion BEFORE allocating `Vec<Value>`!
+                    self.charge_steps((arr_len / 8).max(1))?;
+                    self.arena.alloc_symbolic(task_live, arr_len);
+                    dst_buf
+                        .set_in_place(idx, val_back)
+                        .map_err(EvalError::PrimOpError)?;
+                }
                 Value::Array(arc_buf)
             }
             BuiltinId::ArrayReduce => {
@@ -2367,6 +2635,13 @@ impl ObjectEvaluator {
         if n == 0 {
             return Ok(Vec::new());
         }
+        let remaining_steps = self
+            .config
+            .max_steps
+            .saturating_sub(self.steps.load(Ordering::Relaxed));
+        if n > remaining_steps {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        }
         let guard = if n >= self.config.par_threshold {
             self.acquire_worker_slots(
                 n.saturating_sub(1)
@@ -2448,6 +2723,13 @@ impl ObjectEvaluator {
         let n = buf.len();
         if n == 0 {
             return Ok(empty);
+        }
+        let remaining_steps = self
+            .config
+            .max_steps
+            .saturating_sub(self.steps.load(Ordering::Relaxed));
+        if n.saturating_sub(1) > remaining_steps {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
         }
         let guard = if n >= self.config.par_threshold {
             self.acquire_worker_slots(
@@ -2538,6 +2820,13 @@ impl ObjectEvaluator {
         let n = buf.len();
         if n == 0 {
             return Ok((Vec::new(), empty));
+        }
+        let remaining_steps = self
+            .config
+            .max_steps
+            .saturating_sub(self.steps.load(Ordering::Relaxed));
+        if n > remaining_steps {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
         }
         let guard = if n >= self.config.par_threshold {
             self.acquire_worker_slots(
@@ -2740,60 +3029,90 @@ impl ObjectEvaluator {
         let guard = self.acquire_worker_slots(k.saturating_sub(1));
         let mut ordered_res: Vec<Option<Result<Value, EvalError>>> = (0..k).map(|_| None).collect();
         if guard.reserved > 0 && k >= 2 {
-            let first_idx = order[0];
-            let (e0, mut env0, _) = task_slots[first_idx].take().unwrap();
-            let mut spawned_tasks = Vec::with_capacity(k - 1);
-            for (rank, &bi) in order[1..].iter().enumerate() {
-                let (expr, br_env, _) = task_slots[bi].take().unwrap();
-                spawned_tasks.push((bi, rank + 1, expr, br_env));
+            // `R1V-S3-06`: partition `order` into at most `guard.reserved + 1` worker chunks
+            // so we NEVER spawn more than `guard.reserved` OS threads even when `k >> threads`!
+            let chunks = plan_chunk_ranges(k, (guard.reserved + 1).min(k));
+            let mut local_chunk = Vec::new();
+            let mut spawned_chunks = Vec::with_capacity(chunks.len().saturating_sub(1));
+            for (ci, (start, end)) in chunks.into_iter().enumerate() {
+                let mut batch = Vec::with_capacity(end - start);
+                for &bi in &order[start..end] {
+                    let (expr, br_env, _) = task_slots[bi].take().unwrap();
+                    batch.push((bi, expr, br_env));
+                }
+                if ci == 0 {
+                    local_chunk = batch;
+                } else {
+                    spawned_chunks.push((ci, batch));
+                }
             }
-            let (r0, rest_res) = thread::scope(|s| {
-                let mut handles = Vec::with_capacity(spawned_tasks.len());
-                for (bi, rank, expr, mut br_env) in spawned_tasks {
+            let (local_res, rest_res) = thread::scope(|s| {
+                let mut handles = Vec::with_capacity(spawned_chunks.len());
+                for (rank, batch) in spawned_chunks {
                     let me = Arc::clone(self);
                     let u = Arc::clone(unit);
                     let skew = yield_skew.saturating_mul(rank);
-                    handles.push((
-                        bi,
-                        s.spawn(move || {
-                            for _ in 0..skew {
-                                thread::yield_now();
-                            }
-                            let mut wl = 0usize;
+                    handles.push(s.spawn(move || {
+                        for _ in 0..skew {
+                            thread::yield_now();
+                        }
+                        let mut wl = 0usize;
+                        let mut out = Vec::with_capacity(batch.len());
+                        for (bi, expr, mut br_env) in batch {
                             let r = me
-                                .eval_trampoline(u, expr, &mut br_env, 0, true, depth + 1, &mut wl)
+                                .eval_trampoline(
+                                    Arc::clone(&u),
+                                    expr,
+                                    &mut br_env,
+                                    0,
+                                    true,
+                                    depth + 1,
+                                    &mut wl,
+                                )
                                 .and_then(EnvSlot::into_value);
-                            (r, wl)
-                        }),
-                    ));
+                            out.push((bi, r));
+                        }
+                        (out, wl)
+                    }));
                 }
-                let r0 = self
-                    .eval_trampoline(
-                        Arc::clone(unit),
-                        e0,
-                        &mut env0,
-                        0,
-                        true,
-                        depth + 1,
-                        task_live,
-                    )
-                    .and_then(EnvSlot::into_value);
-                let mut rest_out = Vec::with_capacity(handles.len());
-                for (bi, h) in handles {
-                    let (r, wl) = h.join().unwrap_or_else(|_| {
-                        (
-                            Err(EvalError::PrimOpError("par_state worker panicked".into())),
+                let mut local_out = Vec::with_capacity(local_chunk.len());
+                for (bi, expr, mut br_env) in local_chunk {
+                    let r = self
+                        .eval_trampoline(
+                            Arc::clone(unit),
+                            expr,
+                            &mut br_env,
                             0,
+                            true,
+                            depth + 1,
+                            task_live,
                         )
-                    });
-                    rest_out.push((bi, r, wl));
+                        .and_then(EnvSlot::into_value);
+                    local_out.push((bi, r));
                 }
-                (r0, rest_out)
+                let mut rest_out = Vec::with_capacity(handles.len());
+                for h in handles {
+                    match h.join() {
+                        Ok((batch_out, wl)) => rest_out.push((batch_out, wl)),
+                        Err(_) => {
+                            return (
+                                local_out,
+                                Err(EvalError::PrimOpError("par_state worker panicked".into())),
+                            );
+                        }
+                    }
+                }
+                (local_out, Ok(rest_out))
             });
-            ordered_res[first_idx] = Some(r0);
-            for (bi, r, wl) in rest_res {
-                *task_live = task_live.saturating_add(wl);
+            let rest_res = rest_res?;
+            for (bi, r) in local_res {
                 ordered_res[bi] = Some(r);
+            }
+            for (batch_out, wl) in rest_res {
+                *task_live = task_live.saturating_add(wl);
+                for (bi, r) in batch_out {
+                    ordered_res[bi] = Some(r);
+                }
             }
         } else {
             for &bi in &order {
@@ -2891,6 +3210,12 @@ impl ObjectEvaluator {
                         "ArrayDisjointMerge expected Array base".into(),
                     ));
                 };
+                if Arc::strong_count(&base_arc) > 1 {
+                    let cow_cost = base_arc.cow_clone_step_cost();
+                    if cow_cost > 0 {
+                        self.charge_steps(cow_cost)?;
+                    }
+                }
                 let dst_buf = Arc::make_mut(&mut base_arc);
                 for (bi, spec) in patches {
                     let src_v = branch_outs[*bi].take().ok_or_else(|| {
@@ -2901,7 +3226,7 @@ impl ObjectEvaluator {
                             "ArrayDisjointMerge expected Array patch".into(),
                         ));
                     };
-                    apply_array_patch(dst_buf, &src_arc, spec, outer_env)?;
+                    self.apply_array_patch(dst_buf, &src_arc, spec, outer_env, task_live)?;
                 }
                 Ok(Value::Array(base_arc))
             }
@@ -2911,13 +3236,22 @@ impl ObjectEvaluator {
                 fields,
             } => {
                 let arity = fields.len();
+                let expected_name = unit.arena.string(*data).as_ref();
+                let expected_ctor = *ctor_idx as usize;
                 let mut pres_fields: Vec<Option<Value>> = match preserved {
                     Some(v) if !v.is_erased() => {
-                        let Some((_, _, fs)) = v.into_data() else {
+                        let Some((dn, ci, fs)) = v.into_data() else {
                             return Err(EvalError::TypeError(
                                 "StitchCtor preserved input expected Data".into(),
                             ));
                         };
+                        if dn.as_str() != expected_name || ci != expected_ctor || fs.len() != arity
+                        {
+                            return Err(EvalError::TypeError(format!(
+                                "StitchCtor preserved mismatch: got {dn}#{ci}({}), expected {expected_name}#{expected_ctor}({arity})",
+                                fs.len()
+                            )));
+                        }
                         fs.into_iter().map(Some).collect()
                     }
                     _ => vec![None; arity],
@@ -2928,14 +3262,15 @@ impl ObjectEvaluator {
                     if let Some(v) = opt_v.take()
                         && !v.is_erased()
                     {
-                        let Some((_, _, fs)) = v.into_data() else {
+                        let Some((dn, ci, fs)) = v.into_data() else {
                             return Err(EvalError::TypeError(
                                 "StitchCtor branch output expected Data".into(),
                             ));
                         };
-                        if fs.len() != arity {
+                        if dn.as_str() != expected_name || ci != expected_ctor || fs.len() != arity
+                        {
                             return Err(EvalError::TypeError(format!(
-                                "StitchCtor field arity mismatch: got {}, expected {arity}",
+                                "StitchCtor branch output mismatch: got {dn}#{ci}({}), expected {expected_name}#{expected_ctor}({arity})",
                                 fs.len()
                             )));
                         }
@@ -2958,11 +3293,113 @@ impl ObjectEvaluator {
                     )?);
                 }
                 self.arena.alloc_symbolic(task_live, 1);
-                Ok(Value::data(
-                    unit.arena.string(*data).as_ref(),
-                    *ctor_idx as usize,
-                    out_fields,
-                ))
+                Ok(Value::data(expected_name, expected_ctor, out_fields))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn apply_array_patch(
+        self: &Arc<Self>,
+        dst: &mut ArrayBuf,
+        src: &ArrayBuf,
+        spec: &ArrayPatchSpec,
+        outer_env: &[EnvSlot],
+        task_live: &mut usize,
+    ) -> Result<(), EvalError> {
+        let len = dst.len();
+        if src.len() != len {
+            return Err(EvalError::TypeError(format!(
+                "ArrayDisjointMerge length mismatch: {} vs {}",
+                len,
+                src.len()
+            )));
+        }
+        match spec {
+            ArrayPatchSpec::Range { lo, hi } => {
+                let lo_u = eval_sym_bound(*lo, outer_env)?.min(len);
+                let hi_u = eval_sym_bound(*hi, outer_env)?.min(len);
+                if lo_u >= hi_u {
+                    return Ok(());
+                }
+                let count = hi_u - lo_u;
+                if let (ArrayBuf::Flat(ds), ArrayBuf::Flat(ss)) = (&mut *dst, src)
+                    && ds.codec.canonical_layout().is_some()
+                    && ds.codec.canonical_layout() == ss.codec.canonical_layout()
+                {
+                    let stride = ds.codec.stride();
+                    let byte_len = count.saturating_mul(stride);
+                    self.charge_steps((byte_len / 64).max(count / 64).max(1))?;
+                    ds.data[lo_u * stride..hi_u * stride]
+                        .copy_from_slice(&ss.data[lo_u * stride..hi_u * stride]);
+                    return Ok(());
+                }
+                self.charge_steps(count.max(1))?;
+                for i in lo_u..hi_u {
+                    let v = src.get(i).ok_or_else(|| {
+                        EvalError::PrimOpError(format!("ArrayDisjointMerge OOB read at {i}"))
+                    })?;
+                    if let Err(v_back) = dst
+                        .try_set_in_place_no_promote(i, v)
+                        .map_err(EvalError::PrimOpError)?
+                    {
+                        self.charge_steps((len / 8).max(1))?;
+                        self.arena.alloc_symbolic(task_live, len);
+                        dst.set_in_place(i, v_back)
+                            .map_err(EvalError::PrimOpError)?;
+                    }
+                }
+                Ok(())
+            }
+            ArrayPatchSpec::Stride { stride, rem } => {
+                if *stride == 0 {
+                    return Err(EvalError::PrimOpError(
+                        "ArrayDisjointMerge stride must be > 0".into(),
+                    ));
+                }
+                let step = usize::try_from(*stride).unwrap_or(usize::MAX).max(1);
+                let mut i = usize::try_from(*rem).unwrap_or(len);
+                if i >= len {
+                    return Ok(());
+                }
+                let count = 1 + (len - 1 - i) / step;
+                if let (ArrayBuf::Flat(ds), ArrayBuf::Flat(ss)) = (&mut *dst, src)
+                    && ds.codec.canonical_layout().is_some()
+                    && ds.codec.canonical_layout() == ss.codec.canonical_layout()
+                {
+                    let es = ds.codec.stride();
+                    self.charge_steps((count.saturating_mul(es) / 64).max(count / 64).max(1))?;
+                    while i < len {
+                        let off = i * es;
+                        ds.data[off..off + es].copy_from_slice(&ss.data[off..off + es]);
+                        i = i.saturating_add(step);
+                    }
+                    return Ok(());
+                }
+                self.charge_steps(count.max(1))?;
+                while i < len {
+                    let v = src.get(i).ok_or_else(|| {
+                        EvalError::PrimOpError(format!("ArrayDisjointMerge OOB read at {i}"))
+                    })?;
+                    if let Err(v_back) = dst
+                        .try_set_in_place_no_promote(i, v)
+                        .map_err(EvalError::PrimOpError)?
+                    {
+                        self.charge_steps((len / 8).max(1))?;
+                        self.arena.alloc_symbolic(task_live, len);
+                        dst.set_in_place(i, v_back)
+                            .map_err(EvalError::PrimOpError)?;
+                    }
+                    i = i.saturating_add(step);
+                }
+                Ok(())
+            }
+            ArrayPatchSpec::Multi(specs) => {
+                self.charge_steps(specs.len().max(1))?;
+                for s in specs {
+                    self.apply_array_patch(dst, src, s, outer_env, task_live)?;
+                }
+                Ok(())
             }
         }
     }
@@ -2992,14 +3429,30 @@ fn project_all_branches(
         } => Some((*data, *ctor_idx, fields.len())),
         _ => None,
     }) {
-        let Some((_, _, in_fields)) = input.into_data() else {
+        // `R1V-S3-08`: validate sibling `ProjPlan::Ctor` shape compatibility AND runtime `Data` tag!
+        for p in plans {
+            if let ProjPlan::Ctor {
+                data: d2,
+                ctor_idx: c2,
+                fields: fs2,
+            } = p
+                && (*d2 != data || *c2 != ctor_idx || fs2.len() != arity)
+            {
+                return Err(EvalError::TypeError(format!(
+                    "ParState Ctor projection sibling mismatch: got ({d2},{c2},{}) vs ({data},{ctor_idx},{arity})",
+                    fs2.len()
+                )));
+            }
+        }
+        let expected_name = arena.string(data).as_ref();
+        let Some((dn, ci, in_fields)) = input.into_data() else {
             return Err(EvalError::TypeError(
                 "ParState Ctor projection expected Data".into(),
             ));
         };
-        if in_fields.len() != arity {
+        if dn.as_str() != expected_name || ci != ctor_idx as usize || in_fields.len() != arity {
             return Err(EvalError::TypeError(format!(
-                "ParState Ctor projection arity mismatch: got {}, expected {arity}",
+                "ParState Ctor projection mismatch: got {dn}#{ci}({}), expected {expected_name}#{ctor_idx}({arity})",
                 in_fields.len()
             )));
         }
@@ -3072,7 +3525,12 @@ fn project_all_branches(
     for p in plans {
         match p {
             ProjPlan::Erase => br_vals.push(Value::Erased),
-            ProjPlan::ConfluentEmpty(idx) => br_vals.push(empties[*idx].clone()),
+            ProjPlan::ConfluentEmpty(idx) => {
+                let empty = empties.get(*idx).ok_or_else(|| {
+                    EvalError::TypeError(format!("ParState ConfluentEmpty index {idx} OOB"))
+                })?;
+                br_vals.push(empty.clone());
+            }
             ProjPlan::MoveOrClone => br_vals.push(take_or_clone(&mut need_input)),
             ProjPlan::Ctor { .. } => unreachable!(),
         }
@@ -3109,83 +3567,17 @@ fn eval_sym_bound(bound: SymBound, outer_env: &[EnvSlot]) -> Result<usize, EvalE
     })
 }
 
-fn apply_array_patch(
-    dst: &mut ArrayBuf,
-    src: &ArrayBuf,
-    spec: &ArrayPatchSpec,
-    outer_env: &[EnvSlot],
-) -> Result<(), EvalError> {
-    let len = dst.len();
-    if src.len() != len {
-        return Err(EvalError::TypeError(format!(
-            "ArrayDisjointMerge length mismatch: {} vs {}",
-            len,
-            src.len()
-        )));
-    }
-    match spec {
-        ArrayPatchSpec::Range { lo, hi } => {
-            let lo_u = eval_sym_bound(*lo, outer_env)?.min(len);
-            let hi_u = eval_sym_bound(*hi, outer_env)?.min(len);
-            if lo_u >= hi_u {
-                return Ok(());
-            }
-            if let (ArrayBuf::Flat(ds), ArrayBuf::Flat(ss)) = (&mut *dst, src)
-                && ds.codec.canonical_layout().is_some()
-                && ds.codec.canonical_layout() == ss.codec.canonical_layout()
-            {
-                let stride = ds.codec.stride();
-                ds.data[lo_u * stride..hi_u * stride]
-                    .copy_from_slice(&ss.data[lo_u * stride..hi_u * stride]);
-                return Ok(());
-            }
-            for i in lo_u..hi_u {
-                let v = src.get(i).ok_or_else(|| {
-                    EvalError::PrimOpError(format!("ArrayDisjointMerge OOB read at {i}"))
-                })?;
-                dst.set_in_place(i, v).map_err(EvalError::PrimOpError)?;
-            }
-            Ok(())
-        }
-        ArrayPatchSpec::Stride { stride, rem } => {
-            let step = usize::try_from(*stride).unwrap_or(1).max(1);
-            let mut i = usize::try_from(*rem).unwrap_or(len);
-            if let (ArrayBuf::Flat(ds), ArrayBuf::Flat(ss)) = (&mut *dst, src)
-                && ds.codec.canonical_layout().is_some()
-                && ds.codec.canonical_layout() == ss.codec.canonical_layout()
-            {
-                let es = ds.codec.stride();
-                while i < len {
-                    let off = i * es;
-                    ds.data[off..off + es].copy_from_slice(&ss.data[off..off + es]);
-                    i = i.saturating_add(step);
-                }
-                return Ok(());
-            }
-            while i < len {
-                let v = src.get(i).ok_or_else(|| {
-                    EvalError::PrimOpError(format!("ArrayDisjointMerge OOB read at {i}"))
-                })?;
-                dst.set_in_place(i, v).map_err(EvalError::PrimOpError)?;
-                i = i.saturating_add(step);
-            }
-            Ok(())
-        }
-        ArrayPatchSpec::Multi(specs) => {
-            for s in specs {
-                apply_array_patch(dst, src, s, outer_env)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-/// Iteratively collect free runtime `Var` indices referenced inside `root` in `arena`.
+/// Iteratively collect free runtime `Var` indices referenced inside `root` in `arena`
+/// (deduplicated over `(IrId, depth)` so shared DAGs stay linear, `R1V-S3-02`).
 fn ir_free_vars(arena: &IrArena, root: IrId) -> (HashSet<usize>, usize) {
     let mut free = HashSet::new();
+    let mut visited: HashSet<(IrId, usize)> = HashSet::new();
     let mut stack: Vec<(IrId, usize)> = vec![(root, 0)];
     let mut scanned = 0usize;
     while let Some((id, d)) = stack.pop() {
+        if !visited.insert((id, d)) {
+            continue;
+        }
         scanned = scanned.saturating_add(1);
         match arena.node(id) {
             IrNode::Erased
@@ -3307,10 +3699,121 @@ fn ir_free_vars(arena: &IrArena, root: IrId) -> (HashSet<usize>, usize) {
     (free, scanned)
 }
 
-/// Deterministic structural BLAKE3-256 digest of a reachable `IrArena` subgraph (for `LazyHandle`).
-fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
-    let mut h = CanonicalHasher::new(b"glam:ir_lazy:v1");
-    let mut stack = vec![root];
+fn encode_sym_bound(h: &mut CanonicalHasher, b: SymBound) {
+    match b {
+        SymBound::Const(c) => {
+            h.write_u8(0)
+                .write_u64(c as u64)
+                .write_u64((c >> 64) as u64);
+        }
+        SymBound::VarPlus { outer_db, off } => {
+            h.write_u8(1)
+                .write_u32(outer_db)
+                .write_u64(off as u64)
+                .write_u64((off >> 64) as u64);
+        }
+        SymBound::HalfVar { outer_db } => {
+            h.write_u8(2).write_u32(outer_db);
+        }
+    }
+}
+
+fn encode_array_patch_spec(h: &mut CanonicalHasher, spec: &ArrayPatchSpec) {
+    match spec {
+        ArrayPatchSpec::Range { lo, hi } => {
+            h.write_u8(0);
+            encode_sym_bound(h, *lo);
+            encode_sym_bound(h, *hi);
+        }
+        ArrayPatchSpec::Stride { stride, rem } => {
+            h.write_u8(1).write_u64(*stride).write_u64(*rem);
+        }
+        ArrayPatchSpec::Multi(specs) => {
+            h.write_u8(2).write_usize(specs.len());
+            for s in specs {
+                encode_array_patch_spec(h, s);
+            }
+        }
+    }
+}
+
+fn encode_proj_plan(arena: &IrArena, h: &mut CanonicalHasher, plan: &ProjPlan) {
+    match plan {
+        ProjPlan::Erase => {
+            h.write_u8(0);
+        }
+        ProjPlan::MoveOrClone => {
+            h.write_u8(1);
+        }
+        ProjPlan::ConfluentEmpty(idx) => {
+            h.write_u8(2).write_usize(*idx);
+        }
+        ProjPlan::Ctor {
+            data,
+            ctor_idx,
+            fields,
+        } => {
+            h.write_u8(3)
+                .write_str(arena.string(*data))
+                .write_u32(*ctor_idx as u32)
+                .write_usize(fields.len());
+            for f in fields {
+                encode_proj_plan(arena, h, f);
+            }
+        }
+    }
+}
+
+fn encode_join_plan(arena: &IrArena, h: &mut CanonicalHasher, plan: &JoinPlan) {
+    match plan {
+        JoinPlan::KeepInput => {
+            h.write_u8(0);
+        }
+        JoinPlan::TakeBranch(bi) => {
+            h.write_u8(1).write_usize(*bi);
+        }
+        JoinPlan::ConfluentFold { op_slot, branches } => {
+            h.write_u8(2)
+                .write_str(arena.string(*op_slot))
+                .write_usize(branches.len());
+            for &b in branches {
+                h.write_usize(b);
+            }
+        }
+        JoinPlan::ArrayDisjointMerge {
+            base_branch,
+            patches,
+        } => {
+            h.write_u8(3)
+                .write_usize(*base_branch)
+                .write_usize(patches.len());
+            for (b, spec) in patches {
+                h.write_usize(*b);
+                encode_array_patch_spec(h, spec);
+            }
+        }
+        JoinPlan::StitchCtor {
+            data,
+            ctor_idx,
+            fields,
+        } => {
+            h.write_u8(4)
+                .write_str(arena.string(*data))
+                .write_u32(*ctor_idx as u32)
+                .write_usize(fields.len());
+            for f in fields {
+                encode_join_plan(arena, h, f);
+            }
+        }
+    }
+}
+
+/// Deterministic structural BLAKE3-256 Merkle-DAG digest of a reachable `IrArena` subgraph
+/// (`R1V-S3-01` complete encoding of `PrimOp`, `Match` arity, `ParState` `join`/`proj`/`free_outer_vars`;
+/// `R1V-S3-02` `O(|DAG|)` post-order memoization + cached `CompiledIr::static_hash` + work count).
+#[inline(never)]
+fn hash_ir_subgraph(unit: &CompiledIr, root: IrId) -> Result<(Digest, usize), EvalError> {
+    let arena = &unit.arena;
     let encode_own = |h: &mut CanonicalHasher, o: IrOwn| {
         h.write_u8(match o {
             IrOwn::Erased => 0,
@@ -3319,7 +3822,123 @@ fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
             IrOwn::Borrow => 3,
         });
     };
-    while let Some(id) = stack.pop() {
+    let mut memo: HashMap<IrId, Digest> = HashMap::new();
+    let mut stack: Vec<(IrId, bool)> = vec![(root, false)];
+    let mut work = 0usize;
+    while let Some((id, ready)) = stack.pop() {
+        if memo.contains_key(&id) {
+            continue;
+        }
+        if !ready {
+            stack.push((id, true));
+            match arena.node(id) {
+                IrNode::Prim { args, .. } | IrNode::Ctor { fields: args, .. } => {
+                    for &a in arena.id_slice(args) {
+                        if !memo.contains_key(&a) {
+                            stack.push((a, false));
+                        }
+                    }
+                }
+                IrNode::Lam { body, .. }
+                | IrNode::Rec { body, .. }
+                | IrNode::Lazy { body }
+                | IrNode::Force(body) => {
+                    if !memo.contains_key(&body) {
+                        stack.push((body, false));
+                    }
+                }
+                IrNode::App { fun, args, .. } => {
+                    if !memo.contains_key(&fun) {
+                        stack.push((fun, false));
+                    }
+                    for &a in arena.id_slice(args) {
+                        if !memo.contains_key(&a) {
+                            stack.push((a, false));
+                        }
+                    }
+                }
+                IrNode::Let { val, body, .. }
+                | IrNode::LetPair {
+                    scrut: val, body, ..
+                } => {
+                    for c in [val, body] {
+                        if !memo.contains_key(&c) {
+                            stack.push((c, false));
+                        }
+                    }
+                }
+                IrNode::Pair { fst, snd } => {
+                    for c in [fst, snd] {
+                        if !memo.contains_key(&c) {
+                            stack.push((c, false));
+                        }
+                    }
+                }
+                IrNode::Match { scrut, arms } => {
+                    if !memo.contains_key(&scrut) {
+                        stack.push((scrut, false));
+                    }
+                    for a in arena.arm_slice(arms) {
+                        if !memo.contains_key(&a.body) {
+                            stack.push((a.body, false));
+                        }
+                    }
+                }
+                IrNode::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    for c in [cond, then_br, else_br] {
+                        if !memo.contains_key(&c) {
+                            stack.push((c, false));
+                        }
+                    }
+                }
+                IrNode::Borrow {
+                    target,
+                    obs,
+                    cont,
+                    obs_erased,
+                    ..
+                } => {
+                    if !memo.contains_key(&target) {
+                        stack.push((target, false));
+                    }
+                    if !obs_erased && !memo.contains_key(&obs) {
+                        stack.push((obs, false));
+                    }
+                    if !memo.contains_key(&cont) {
+                        stack.push((cont, false));
+                    }
+                }
+                IrNode::TryAlt { primary, fallback } => {
+                    for c in [primary, fallback] {
+                        if !memo.contains_key(&c) {
+                            stack.push((c, false));
+                        }
+                    }
+                }
+                IrNode::ParState { plan } => {
+                    let p = arena.par_plan(plan);
+                    if !memo.contains_key(&p.state_in) {
+                        stack.push((p.state_in, false));
+                    }
+                    for br in &p.branches {
+                        if !memo.contains_key(&br.expr) {
+                            stack.push((br.expr, false));
+                        }
+                    }
+                    if !memo.contains_key(&p.cont) {
+                        stack.push((p.cont, false));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        work = work.saturating_add(1);
+        let mut h = CanonicalHasher::new(b"glam:ir_lazy_node:v2");
         match arena.node(id) {
             IrNode::Erased => {
                 h.write_u8(0);
@@ -3331,34 +3950,9 @@ fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
                 h.write_u8(2).write_u32(v);
             }
             IrNode::StaticRef(sid) => {
-                h.write_u8(3);
-                match &arena.statics[sid as usize] {
-                    IrStatic::Str(s) => {
-                        h.write_u8(0).write_str(s);
-                    }
-                    IrStatic::Bytes(b) => {
-                        h.write_u8(1).write_bytes(b);
-                    }
-                    IrStatic::Ctor {
-                        data,
-                        ctor_idx,
-                        fields,
-                    } => {
-                        let fs = arena.id_slice(*fields);
-                        h.write_u8(2)
-                            .write_str(arena.string(*data))
-                            .write_u32(*ctor_idx as u32)
-                            .write_usize(fs.len());
-                        for &f in fs.iter().rev() {
-                            stack.push(f);
-                        }
-                    }
-                    IrStatic::Pair { fst, snd } => {
-                        h.write_u8(3);
-                        stack.push(*snd);
-                        stack.push(*fst);
-                    }
-                }
+                let (sd, sw) = unit.static_hash(sid)?;
+                work = work.saturating_add(sw);
+                h.write_u8(3).write_digest(sd);
             }
             IrNode::Slot(sid) => {
                 h.write_u8(4).write_str(arena.string(sid));
@@ -3381,11 +3975,11 @@ fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
             }
             IrNode::Prim { op, args } => {
                 let ids = arena.id_slice(args);
-                h.write_u8(10)
-                    .write_u8(op.tag() as u8)
-                    .write_usize(ids.len());
-                for &a in ids.iter().rev() {
-                    stack.push(a);
+                h.write_u8(10);
+                op.encode(&mut h);
+                h.write_usize(ids.len());
+                for &a in ids {
+                    h.write_digest(memo[&a]);
                 }
             }
             IrNode::Lam { params, body } => {
@@ -3394,26 +3988,27 @@ fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
                 for &p in ps {
                     encode_own(&mut h, p);
                 }
-                stack.push(body);
+                h.write_digest(memo[&body]);
             }
             IrNode::App { fun, args, is_tail } => {
                 let ids = arena.id_slice(args);
-                h.write_u8(12).write_bool(is_tail).write_usize(ids.len());
-                for &a in ids.iter().rev() {
-                    stack.push(a);
+                h.write_u8(12)
+                    .write_bool(is_tail)
+                    .write_digest(memo[&fun])
+                    .write_usize(ids.len());
+                for &a in ids {
+                    h.write_digest(memo[&a]);
                 }
-                stack.push(fun);
             }
             IrNode::Let { own, val, body } => {
                 h.write_u8(13);
                 encode_own(&mut h, own);
-                stack.push(body);
-                stack.push(val);
+                h.write_digest(memo[&val]).write_digest(memo[&body]);
             }
             IrNode::Pair { fst, snd } => {
-                h.write_u8(14);
-                stack.push(snd);
-                stack.push(fst);
+                h.write_u8(14)
+                    .write_digest(memo[&fst])
+                    .write_digest(memo[&snd]);
             }
             IrNode::LetPair {
                 own1,
@@ -3424,8 +4019,7 @@ fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
                 h.write_u8(15);
                 encode_own(&mut h, own1);
                 encode_own(&mut h, own2);
-                stack.push(body);
-                stack.push(scrut);
+                h.write_digest(memo[&scrut]).write_digest(memo[&body]);
             }
             IrNode::Ctor {
                 data,
@@ -3437,31 +4031,33 @@ fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
                     .write_str(arena.string(data))
                     .write_u32(ctor_idx as u32)
                     .write_usize(fs.len());
-                for &f in fs.iter().rev() {
-                    stack.push(f);
+                for &f in fs {
+                    h.write_digest(memo[&f]);
                 }
             }
             IrNode::Match { scrut, arms } => {
                 let aslice = arena.arm_slice(arms);
-                h.write_u8(17).write_usize(aslice.len());
-                for a in aslice.iter().rev() {
-                    h.write_u32(a.ctor_idx as u32);
-                    for &o in arena.own_slice(a.field_owns) {
+                h.write_u8(17)
+                    .write_digest(memo[&scrut])
+                    .write_usize(aslice.len());
+                for a in aslice {
+                    let fowns = arena.own_slice(a.field_owns);
+                    h.write_u32(a.ctor_idx as u32).write_usize(fowns.len());
+                    for &o in fowns {
                         encode_own(&mut h, o);
                     }
-                    stack.push(a.body);
+                    h.write_digest(memo[&a.body]);
                 }
-                stack.push(scrut);
             }
             IrNode::If {
                 cond,
                 then_br,
                 else_br,
             } => {
-                h.write_u8(18);
-                stack.push(else_br);
-                stack.push(then_br);
-                stack.push(cond);
+                h.write_u8(18)
+                    .write_digest(memo[&cond])
+                    .write_digest(memo[&then_br])
+                    .write_digest(memo[&else_br]);
             }
             IrNode::Borrow {
                 target,
@@ -3474,24 +4070,22 @@ fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
                 h.write_u8(19).write_bool(obs_erased);
                 encode_own(&mut h, target_own);
                 encode_own(&mut h, obs_own);
-                stack.push(cont);
+                h.write_digest(memo[&target]);
                 if !obs_erased {
-                    stack.push(obs);
+                    h.write_digest(memo[&obs]);
                 }
-                stack.push(target);
+                h.write_digest(memo[&cont]);
             }
             IrNode::Lazy { body } => {
-                h.write_u8(20);
-                stack.push(body);
+                h.write_u8(20).write_digest(memo[&body]);
             }
             IrNode::Force(inner) => {
-                h.write_u8(21);
-                stack.push(inner);
+                h.write_u8(21).write_digest(memo[&inner]);
             }
             IrNode::TryAlt { primary, fallback } => {
-                h.write_u8(22);
-                stack.push(fallback);
-                stack.push(primary);
+                h.write_u8(22)
+                    .write_digest(memo[&primary])
+                    .write_digest(memo[&fallback]);
             }
             IrNode::Rec { params, body } => {
                 let ps = arena.own_slice(params);
@@ -3499,34 +4093,43 @@ fn hash_ir_subgraph(arena: &IrArena, root: IrId) -> Digest {
                 for &p in ps {
                     encode_own(&mut h, p);
                 }
-                stack.push(body);
+                h.write_digest(memo[&body]);
             }
             IrNode::ParState { plan } => {
                 let p = arena.par_plan(plan);
                 h.write_u8(24)
                     .write_bool(p.state_in_linear)
-                    .write_usize(p.branches.len());
+                    .write_digest(memo[&p.state_in])
+                    .write_digest(memo[&p.cont]);
                 encode_own(&mut h, p.state_own);
+                h.write_usize(p.side_owns.len());
                 for &so in &p.side_owns {
                     encode_own(&mut h, so);
                 }
+                h.write_usize(p.empty_slots.len());
                 for &es in &p.empty_slots {
                     h.write_str(arena.string(es));
                 }
-                stack.push(p.cont);
-                for br in p.branches.iter().rev() {
+                encode_join_plan(arena, &mut h, &p.join);
+                h.write_usize(p.branches.len());
+                for br in &p.branches {
                     h.write_u8(match br.ret_shape {
                         StateRetShape::Direct => 0,
                         StateRetShape::PairFst => 1,
                     });
                     encode_own(&mut h, br.branch_state_own);
-                    stack.push(br.expr);
+                    encode_proj_plan(arena, &mut h, &br.input_proj);
+                    h.write_usize(br.free_outer_vars.len());
+                    for &fv in &br.free_outer_vars {
+                        h.write_u32(fv);
+                    }
+                    h.write_digest(memo[&br.expr]);
                 }
-                stack.push(p.state_in);
             }
         }
+        memo.insert(id, h.finish());
     }
-    h.finish()
+    Ok((memo[&root], work))
 }
 
 /// Iteratively check if `val` transitively holds a `Value::Dir`, memoizing `Arc`-shared DAG nodes
