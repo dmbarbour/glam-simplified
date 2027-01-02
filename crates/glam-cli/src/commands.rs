@@ -246,6 +246,8 @@ fn cmd_init(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     let proj = ctx.primary_project("init")?;
     let user = ctx.primary_user("init")?;
+    validate_ref_target(proj, "head").map_err(|e| e.to_string())?;
+    validate_ref_target(user, "head").map_err(|e| e.to_string())?;
     db.init_defaults_for(proj, user)
         .map_err(|e| e.to_string())?;
     println!("Initialized glam store at {}", ctx.home.display());

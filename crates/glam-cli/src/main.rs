@@ -1978,4 +1978,46 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r3v_s5_03_cmd_init_validates_project_and_user_names() {
+        let home = std::env::temp_dir().join(format!(
+            "glam_r3v_s5_03_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+
+        for (bad_p, bad_u) in [("..", "user"), ("bad space", "user"), ("main", "..")] {
+            let ctx = CliContext {
+                home: home.clone(),
+                projects: vec![bad_p.into()],
+                users: vec![bad_u.into()],
+                pure: false,
+                macro_stack: Vec::new(),
+            };
+            let err = dispatch(&ctx, &["init".into()])
+                .expect_err("R3V-S5-03: cmd_init must reject invalid ref project/user names");
+            assert!(
+                err.to_lowercase().contains("invalid")
+                    || err.contains("name")
+                    || err.contains("ref"),
+                "R3V-S5-03: unexpected error for ({bad_p}, {bad_u}): {err}"
+            );
+        }
+
+        // Negative control: valid project & user names succeed cleanly.
+        let ok_ctx = CliContext {
+            home: home.clone(),
+            projects: vec!["valid_proj".into()],
+            users: vec!["valid_user".into()],
+            pure: false,
+            macro_stack: Vec::new(),
+        };
+        dispatch(&ok_ctx, &["init".into()]).expect("R3V-S5-03 negative control: valid init");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

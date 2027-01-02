@@ -367,6 +367,42 @@ impl SymExpr {
         SymExpr::Select(Box::new(mem), Box::new(addr)).simplify()
     }
 
+    /// McCarthy read-over-write select borrowing `mem` without upfront cloning (`R3V-S4-04`).
+    pub fn select_ref(mem: &SymMem, addr: &SymExpr) -> SymExpr {
+        simplify_select(mem, &addr.simplify())
+    }
+
+    /// Fast iterative read-over-write select over an ALREADY-presimplified `SymMem` (built via
+    /// `SymMem::store_presimplified`) and already-simplified `addr`, returning `(result, walk_work)`
+    /// without cloning `mem` on hits or disjoint skips (`R3V-S4-04`).
+    pub(crate) fn select_ref_presimplified(mem: &SymMem, addr: &SymExpr) -> (SymExpr, usize) {
+        let mut cur = mem;
+        let mut work = 0usize;
+        loop {
+            work = work.saturating_add(1);
+            match cur {
+                SymMem::Init(s) => {
+                    return (
+                        SymExpr::Select(Box::new(SymMem::Init(s.clone())), Box::new(addr.clone())),
+                        work,
+                    );
+                }
+                SymMem::Store(inner, store_addr, val) => {
+                    match linear_const_diff_presimplified_metered(store_addr, addr, &mut work) {
+                        Some(0) => return (val.as_ref().clone(), work),
+                        Some(_) => cur = inner,
+                        None => {
+                            return (
+                                SymExpr::Select(Box::new(cur.clone()), Box::new(addr.clone())),
+                                work,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Single exhaustive immediate-child visitor over `SymExpr` (zero wildcards, `H1`).
     pub fn try_visit_children<'a, E>(
         &'a self,
@@ -509,118 +545,10 @@ impl SymExpr {
     }
 
     /// Canonical algebraic & McCarthy read-over-write simplification in `Z / 2^64 Z`.
+    /// Single-pass `LinearForm` avoids `O(D * N)` re-simplification & subtree cloning on nested
+    /// `Mul(const, ...)` chains (`R3V-S4-03`).
     pub fn simplify(&self) -> SymExpr {
-        // First reduce non-linear bitvector & array operations bottom-up.
-        match self {
-            SymExpr::And(a, b) => {
-                let (sa, sb) = (a.simplify(), b.simplify());
-                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
-                    return SymExpr::Const(x & y);
-                }
-                if sa == SymExpr::Const(0) || sb == SymExpr::Const(0) {
-                    return SymExpr::Const(0);
-                }
-                if sa == sb {
-                    return sa;
-                }
-                return SymExpr::And(Box::new(sa), Box::new(sb));
-            }
-            SymExpr::Or(a, b) => {
-                let (sa, sb) = (a.simplify(), b.simplify());
-                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
-                    return SymExpr::Const(x | y);
-                }
-                if sa == SymExpr::Const(0) {
-                    return sb;
-                }
-                if sb == SymExpr::Const(0) {
-                    return sa;
-                }
-                if sa == sb {
-                    return sa;
-                }
-                return SymExpr::Or(Box::new(sa), Box::new(sb));
-            }
-            SymExpr::Xor(a, b) => {
-                let (sa, sb) = (a.simplify(), b.simplify());
-                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
-                    return SymExpr::Const(x ^ y);
-                }
-                if sa == sb {
-                    return SymExpr::Const(0);
-                }
-                if sa == SymExpr::Const(0) {
-                    return sb;
-                }
-                if sb == SymExpr::Const(0) {
-                    return sa;
-                }
-                return SymExpr::Xor(Box::new(sa), Box::new(sb));
-            }
-            SymExpr::Shl(a, b) => {
-                let (sa, sb) = (a.simplify(), b.simplify());
-                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
-                    return SymExpr::Const(if *y >= 64 {
-                        0
-                    } else {
-                        x.wrapping_shl(*y as u32)
-                    });
-                }
-                return SymExpr::Shl(Box::new(sa), Box::new(sb));
-            }
-            SymExpr::LShr(a, b) => {
-                let (sa, sb) = (a.simplify(), b.simplify());
-                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
-                    return SymExpr::Const(if *y >= 64 { 0 } else { x >> (*y as u32) });
-                }
-                return SymExpr::LShr(Box::new(sa), Box::new(sb));
-            }
-            SymExpr::AShr(a, b) => {
-                let (sa, sb) = (a.simplify(), b.simplify());
-                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
-                    let sh = (*y).min(63) as u32;
-                    return SymExpr::Const(((*x as i64) >> sh) as u64);
-                }
-                return SymExpr::AShr(Box::new(sa), Box::new(sb));
-            }
-            SymExpr::Mul(a, b) => {
-                let (sa, sb) = (a.simplify(), b.simplify());
-                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
-                    return SymExpr::Const(x.wrapping_mul(*y));
-                }
-                if sa == SymExpr::Const(0) || sb == SymExpr::Const(0) {
-                    return SymExpr::Const(0);
-                }
-                if sa == SymExpr::Const(1) {
-                    return sb;
-                }
-                if sb == SymExpr::Const(1) {
-                    return sa;
-                }
-                if let SymExpr::Const(k) = sa {
-                    let mut coeffs: BTreeMap<SymAtom, u64> = BTreeMap::new();
-                    let mut const_acc: u64 = 0;
-                    collect_linear_presimplified(&sb, k, &mut coeffs, &mut const_acc);
-                    return rebuild_linear(coeffs, const_acc);
-                }
-                if let SymExpr::Const(k) = sb {
-                    let mut coeffs: BTreeMap<SymAtom, u64> = BTreeMap::new();
-                    let mut const_acc: u64 = 0;
-                    collect_linear_presimplified(&sa, k, &mut coeffs, &mut const_acc);
-                    return rebuild_linear(coeffs, const_acc);
-                }
-                return SymExpr::Mul(Box::new(sa), Box::new(sb));
-            }
-            SymExpr::Select(m, addr) => {
-                return simplify_select(m, &addr.simplify());
-            }
-            _ => {}
-        }
-
-        let mut coeffs: BTreeMap<SymAtom, u64> = BTreeMap::new();
-        let mut const_acc: u64 = 0;
-        collect_linear(self, 1, &mut coeffs, &mut const_acc);
-        rebuild_linear(coeffs, const_acc)
+        simplify_to_linear(self).into_expr()
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
@@ -780,10 +708,19 @@ impl SymExpr {
 /// simplified, without re-invoking `.simplify()` on opaque subexpressions (`O(N)` linear on nested
 /// `Select`s and `Mul(Const(k), x)` linear combinations, `R9-S4-02`, `R10-S4-01`).
 fn linear_const_diff_presimplified(a: &SymExpr, b: &SymExpr) -> Option<u64> {
+    let mut work = 0usize;
+    linear_const_diff_presimplified_metered(a, b, &mut work)
+}
+
+fn linear_const_diff_presimplified_metered(
+    a: &SymExpr,
+    b: &SymExpr,
+    work: &mut usize,
+) -> Option<u64> {
     let mut coeffs: BTreeMap<SymAtom, u64> = BTreeMap::new();
     let mut const_acc: u64 = 0;
-    collect_linear_presimplified(a, 1, &mut coeffs, &mut const_acc);
-    collect_linear_presimplified(b, u64::MAX, &mut coeffs, &mut const_acc);
+    collect_linear_presimplified(a, 1, &mut coeffs, &mut const_acc, work);
+    collect_linear_presimplified(b, u64::MAX, &mut coeffs, &mut const_acc, work);
     if coeffs.values().all(|&c| c == 0) {
         Some(const_acc)
     } else {
@@ -1072,12 +1009,14 @@ fn collect_linear_presimplified(
     init_scale: u64,
     coeffs: &mut BTreeMap<SymAtom, u64>,
     const_acc: &mut u64,
+    work: &mut usize,
 ) {
     if init_scale == 0 {
         return;
     }
     let mut stack: Vec<(&SymExpr, u64)> = vec![(root, init_scale)];
     while let Some((expr, scale)) = stack.pop() {
+        *work = work.saturating_add(1);
         if scale == 0 {
             continue;
         }
@@ -1128,40 +1067,303 @@ fn collect_linear_presimplified(
     }
 }
 
-fn collect_linear(
-    root: &SymExpr,
-    init_scale: u64,
-    coeffs: &mut BTreeMap<SymAtom, u64>,
-    const_acc: &mut u64,
-) {
-    if init_scale == 0 {
-        return;
+/// Multiplicative inverse of an odd `u64` in `Z / 2^64 Z` (5 Newton-Raphson iterations).
+#[inline]
+fn mod_inv_odd_u64(a: u64) -> u64 {
+    debug_assert!(a & 1 == 1);
+    let mut x = a;
+    for _ in 0..5 {
+        x = x.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(x)));
     }
-    let mut stack: Vec<(&SymExpr, u64)> = vec![(root, init_scale)];
+    x
+}
+
+/// Lazy-scaled linear form `const_acc + scale * sum(c * atom)` in `Z / 2^64 Z` (`R3V-S4-03`).
+/// Constant scaling is `O(1)` with zero cloning; small-to-large merging + 2-adic even-scale
+/// flushing guarantees `O(N log^2 N)` worst-case across arbitrary `Add`/`Sub`/`Mul` trees.
+struct LinearForm {
+    scale: u64,
+    coeffs: BTreeMap<SymAtom, u64>,
+    const_acc: u64,
+}
+
+impl LinearForm {
+    fn const_val(v: u64) -> Self {
+        Self {
+            scale: 1,
+            coeffs: BTreeMap::new(),
+            const_acc: v,
+        }
+    }
+
+    fn flush_scale(&mut self) {
+        if self.scale == 1 {
+            return;
+        }
+        let s = self.scale;
+        self.scale = 1;
+        if s == 0 {
+            self.coeffs.clear();
+            return;
+        }
+        self.coeffs.retain(|_, c| {
+            *c = c.wrapping_mul(s);
+            *c != 0
+        });
+    }
+
+    fn is_const(&mut self) -> bool {
+        if self.scale & 1 == 0 {
+            self.flush_scale();
+        }
+        self.coeffs.is_empty()
+    }
+
+    fn mul_const(&mut self, k: u64) {
+        if k == 0 {
+            self.coeffs.clear();
+            self.scale = 1;
+            self.const_acc = 0;
+        } else {
+            self.scale = self.scale.wrapping_mul(k);
+            self.const_acc = self.const_acc.wrapping_mul(k);
+            if self.scale == 0 {
+                self.coeffs.clear();
+                self.scale = 1;
+            }
+        }
+    }
+
+    fn add_atom(&mut self, atom: SymAtom, eff_coeff: u64) {
+        if eff_coeff == 0 {
+            return;
+        }
+        if self.coeffs.is_empty() {
+            self.scale = 1;
+            self.coeffs.insert(atom, eff_coeff);
+            return;
+        }
+        if self.scale & 1 == 0 {
+            self.flush_scale();
+        }
+        let stored_delta = if self.scale == 1 {
+            eff_coeff
+        } else {
+            eff_coeff.wrapping_mul(mod_inv_odd_u64(self.scale))
+        };
+        if stored_delta == 0 {
+            return;
+        }
+        match self.coeffs.entry(atom) {
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                let next = o.get().wrapping_add(stored_delta);
+                if next == 0 {
+                    o.remove();
+                } else {
+                    *o.get_mut() = next;
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(stored_delta);
+            }
+        }
+    }
+
+    fn add_scaled(&mut self, mut other: LinearForm, factor: u64) {
+        if factor == 0 {
+            return;
+        }
+        other.mul_const(factor);
+        self.const_acc = self.const_acc.wrapping_add(other.const_acc);
+        if other.coeffs.is_empty() {
+            return;
+        }
+        if self.coeffs.is_empty() {
+            self.scale = other.scale;
+            self.coeffs = other.coeffs;
+            return;
+        }
+        if other.coeffs.len() > self.coeffs.len() {
+            std::mem::swap(&mut self.scale, &mut other.scale);
+            std::mem::swap(&mut self.coeffs, &mut other.coeffs);
+        }
+        if self.scale & 1 == 0 {
+            self.flush_scale();
+        }
+        let inv = if self.scale == 1 {
+            1
+        } else {
+            mod_inv_odd_u64(self.scale)
+        };
+        let other_scale = other.scale;
+        for (atom, oc) in other.coeffs {
+            let eff = oc.wrapping_mul(other_scale);
+            if eff == 0 {
+                continue;
+            }
+            let stored_delta = if inv == 1 { eff } else { eff.wrapping_mul(inv) };
+            match self.coeffs.entry(atom) {
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    let next = o.get().wrapping_add(stored_delta);
+                    if next == 0 {
+                        o.remove();
+                    } else {
+                        *o.get_mut() = next;
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(stored_delta);
+                }
+            }
+        }
+    }
+
+    fn add_presimplified_owned(&mut self, expr: SymExpr, init_scale: u64) {
+        if init_scale == 0 {
+            return;
+        }
+        let mut stack: Vec<(SymExpr, u64)> = vec![(expr, init_scale)];
+        while let Some((mut cur, scale)) = stack.pop() {
+            if scale == 0 {
+                continue;
+            }
+            match &mut cur {
+                SymExpr::Const(v) => {
+                    self.const_acc = self.const_acc.wrapping_add(scale.wrapping_mul(*v));
+                }
+                SymExpr::InitReg(r) => self.add_atom(SymAtom::InitReg(*r), scale),
+                SymExpr::Param(s) => self.add_atom(SymAtom::Param(std::mem::take(s)), scale),
+                SymExpr::PoolAddr(k) => self.add_atom(SymAtom::PoolAddr(*k), scale),
+                SymExpr::Sym(s) => self.add_atom(SymAtom::Sym(std::mem::take(s)), scale),
+                SymExpr::Add(a, b) => {
+                    let lhs = std::mem::replace(a.as_mut(), SymExpr::Const(0));
+                    let rhs = std::mem::replace(b.as_mut(), SymExpr::Const(0));
+                    stack.push((rhs, scale));
+                    stack.push((lhs, scale));
+                }
+                SymExpr::Sub(a, b) => {
+                    let lhs = std::mem::replace(a.as_mut(), SymExpr::Const(0));
+                    let rhs = std::mem::replace(b.as_mut(), SymExpr::Const(0));
+                    stack.push((rhs, scale.wrapping_neg()));
+                    stack.push((lhs, scale));
+                }
+                SymExpr::Mul(a, b) => {
+                    if let SymExpr::Const(k) = a.as_ref() {
+                        let k = *k;
+                        let rhs = std::mem::replace(b.as_mut(), SymExpr::Const(0));
+                        stack.push((rhs, scale.wrapping_mul(k)));
+                    } else if let SymExpr::Const(k) = b.as_ref() {
+                        let k = *k;
+                        let lhs = std::mem::replace(a.as_mut(), SymExpr::Const(0));
+                        stack.push((lhs, scale.wrapping_mul(k)));
+                    } else {
+                        self.add_atom(SymAtom::Opaque(cur), scale);
+                    }
+                }
+                _ => self.add_atom(SymAtom::Opaque(cur), scale),
+            }
+        }
+    }
+
+    fn into_expr(mut self) -> SymExpr {
+        self.flush_scale();
+        rebuild_linear(self.coeffs, self.const_acc)
+    }
+}
+
+fn simplify_nonlinear(expr: &SymExpr) -> SymExpr {
+    match expr {
+        SymExpr::And(a, b) => {
+            let (sa, sb) = (a.simplify(), b.simplify());
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                return SymExpr::Const(x & y);
+            }
+            if sa == SymExpr::Const(0) || sb == SymExpr::Const(0) {
+                return SymExpr::Const(0);
+            }
+            if sa == sb {
+                return sa;
+            }
+            SymExpr::And(Box::new(sa), Box::new(sb))
+        }
+        SymExpr::Or(a, b) => {
+            let (sa, sb) = (a.simplify(), b.simplify());
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                return SymExpr::Const(x | y);
+            }
+            if sa == SymExpr::Const(0) {
+                return sb;
+            }
+            if sb == SymExpr::Const(0) {
+                return sa;
+            }
+            if sa == sb {
+                return sa;
+            }
+            SymExpr::Or(Box::new(sa), Box::new(sb))
+        }
+        SymExpr::Xor(a, b) => {
+            let (sa, sb) = (a.simplify(), b.simplify());
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                return SymExpr::Const(x ^ y);
+            }
+            if sa == sb {
+                return SymExpr::Const(0);
+            }
+            if sa == SymExpr::Const(0) {
+                return sb;
+            }
+            if sb == SymExpr::Const(0) {
+                return sa;
+            }
+            SymExpr::Xor(Box::new(sa), Box::new(sb))
+        }
+        SymExpr::Shl(a, b) => {
+            let (sa, sb) = (a.simplify(), b.simplify());
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                return SymExpr::Const(if *y >= 64 {
+                    0
+                } else {
+                    x.wrapping_shl(*y as u32)
+                });
+            }
+            SymExpr::Shl(Box::new(sa), Box::new(sb))
+        }
+        SymExpr::LShr(a, b) => {
+            let (sa, sb) = (a.simplify(), b.simplify());
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                return SymExpr::Const(if *y >= 64 { 0 } else { x >> (*y as u32) });
+            }
+            SymExpr::LShr(Box::new(sa), Box::new(sb))
+        }
+        SymExpr::AShr(a, b) => {
+            let (sa, sb) = (a.simplify(), b.simplify());
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                let sh = (*y).min(63) as u32;
+                return SymExpr::Const(((*x as i64) >> sh) as u64);
+            }
+            SymExpr::AShr(Box::new(sa), Box::new(sb))
+        }
+        SymExpr::Select(m, addr) => simplify_select(m, &addr.simplify()),
+        other => other.clone(),
+    }
+}
+
+fn simplify_to_linear(root: &SymExpr) -> LinearForm {
+    let mut out = LinearForm::const_val(0);
+    let mut stack: Vec<(&SymExpr, u64)> = vec![(root, 1)];
     while let Some((expr, scale)) = stack.pop() {
         if scale == 0 {
             continue;
         }
         match expr {
             SymExpr::Const(v) => {
-                *const_acc = const_acc.wrapping_add(scale.wrapping_mul(*v));
+                out.const_acc = out.const_acc.wrapping_add(scale.wrapping_mul(*v));
             }
-            SymExpr::InitReg(r) => {
-                let e = coeffs.entry(SymAtom::InitReg(*r)).or_insert(0);
-                *e = e.wrapping_add(scale);
-            }
-            SymExpr::Param(s) => {
-                let e = coeffs.entry(SymAtom::Param(s.clone())).or_insert(0);
-                *e = e.wrapping_add(scale);
-            }
-            SymExpr::PoolAddr(k) => {
-                let e = coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0);
-                *e = e.wrapping_add(scale);
-            }
-            SymExpr::Sym(s) => {
-                let e = coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0);
-                *e = e.wrapping_add(scale);
-            }
+            SymExpr::InitReg(r) => out.add_atom(SymAtom::InitReg(*r), scale),
+            SymExpr::Param(s) => out.add_atom(SymAtom::Param(s.clone()), scale),
+            SymExpr::PoolAddr(k) => out.add_atom(SymAtom::PoolAddr(*k), scale),
+            SymExpr::Sym(s) => out.add_atom(SymAtom::Sym(s.clone()), scale),
             SymExpr::Add(a, b) => {
                 stack.push((b, scale));
                 stack.push((a, scale));
@@ -1176,16 +1378,31 @@ fn collect_linear(
                 } else if let SymExpr::Const(k) = b.as_ref() {
                     stack.push((a, scale.wrapping_mul(*k)));
                 } else {
-                    let simp = expr.simplify();
-                    collect_linear_presimplified(&simp, scale, coeffs, const_acc);
+                    let mut la = simplify_to_linear(a);
+                    if la.is_const() {
+                        stack.push((b, scale.wrapping_mul(la.const_acc)));
+                    } else {
+                        let mut lb = simplify_to_linear(b);
+                        if lb.is_const() {
+                            out.add_scaled(la, scale.wrapping_mul(lb.const_acc));
+                        } else {
+                            let sa = la.into_expr();
+                            let sb = lb.into_expr();
+                            out.add_atom(
+                                SymAtom::Opaque(SymExpr::Mul(Box::new(sa), Box::new(sb))),
+                                scale,
+                            );
+                        }
+                    }
                 }
             }
             other => {
-                let simp = other.simplify();
-                collect_linear_presimplified(&simp, scale, coeffs, const_acc);
+                let simp = simplify_nonlinear(other);
+                out.add_presimplified_owned(simp, scale);
             }
         }
     }
+    out
 }
 
 /// First-order machine-state predicate (SMT-LIB2 `QF_ABV` aligned, erased `0` at runtime).

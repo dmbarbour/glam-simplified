@@ -365,7 +365,8 @@ fn eval_hoare_prog(
                     assumptions.clone(),
                     align_pred,
                 ));
-                let loaded = SymExpr::select(st.mem.clone(), addr);
+                let (loaded, walk_work) = SymExpr::select_ref_presimplified(&st.mem, &addr);
+                charge_spec_nodes(total_nodes, walk_work, &label)?;
                 // Bind unresolved `Select(Store(..), ..)` and pointer-chasing `Select(Init(..), ..)`
                 // to a fresh symbolic `Param` + exact equality assumption (`R10-S4-02`, `R11-S4-03`)!
                 let (reg_val, reg_cost) = if crate::vc::needs_load_binding(&loaded) {
