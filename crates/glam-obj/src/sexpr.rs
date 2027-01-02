@@ -5627,7 +5627,8 @@ pub fn print_resolved_slot(
         own_schema: None,
         shift_carets: None,
     };
-    print_resolved_slot_with_data(path, slot, known_slots, &lookup, None)
+    let mut decl_cache = crate::cache::SlotDeclCache::default();
+    print_resolved_slot_with_data(path, slot, known_slots, &lookup, None, &mut decl_cache)
 }
 
 fn print_resolved_slot_with_data(
@@ -5636,6 +5637,7 @@ fn print_resolved_slot_with_data(
     known_slots: &BTreeSet<SlotPath>,
     known_data: &PrintLookup<'_>,
     obj_opt: Option<&ResolvedObject>,
+    decl_cache: &mut crate::cache::SlotDeclCache,
 ) -> String {
     let empty = BTreeSet::new();
     match slot {
@@ -5661,6 +5663,8 @@ fn print_resolved_slot_with_data(
                 path.to_dotted()
             };
             let mut out = String::new();
+            let mut prefix_cost = 0usize;
+            let mut prior_elab_nodes = 0usize;
             for (i, layer) in layers.iter().enumerate() {
                 let mut impl_deps = BTreeSet::new();
                 let mut prior_impl_deps = BTreeSet::new();
@@ -5678,7 +5682,7 @@ fn print_resolved_slot_with_data(
                 // Per-layer `@prior.<path>` binding: for `i > 0`, bind `GlobalKey::Prior` to the
                 // exact prefix `layers[..i]` (transparent whenever layer `i` unfolds `_self` via
                 // `ReadDep::PriorImpl` or is a multi-layer type alias) plus lower layers' transitive
-                // `ReadDep::Impl`s (`R15-S2-08`)!
+                // `ReadDep::Impl`s (`R15-S2-08`, `R3V-S2-02`: cached via `SlotDeclCache` + cumulative cap)!
                 let layer_env_owned = if i > 0
                     && layer.uses_prior
                     && let Some(base_env) = known_data.env
@@ -5717,27 +5721,12 @@ fn print_resolved_slot_with_data(
                                             }
                                         }
                                     }
-                                    let body = crate::resolve::elaborate_layers(&dp, dlayers);
-                                    crate::abelian::insert_used_proof_builtins(&mut env, dct);
-                                    crate::abelian::insert_used_proof_builtins(&mut env, &body);
-                                    env.insert_transparent(
-                                        GlobalKey::slot(dp.env_symbol()),
-                                        dct.clone(),
-                                        body,
-                                    );
+                                    decl_cache.insert_transparent(&mut env, &dp, dct, dlayers);
                                 }
                             }
                         }
-                        let prev_cost: usize = layers[..i]
-                            .iter()
-                            .map(|l| {
-                                crate::resolve::count_term_nodes_capped(
-                                    &l.term,
-                                    crate::resolve::MAX_PRIOR_ELAB_NODES,
-                                )
-                            })
-                            .fold(0usize, usize::saturating_add);
-                        if prev_cost <= crate::resolve::MAX_PRIOR_ELAB_NODES / 4 {
+                        prior_elab_nodes = prior_elab_nodes.saturating_add(prefix_cost);
+                        if prior_elab_nodes <= crate::resolve::MAX_PRIOR_ELAB_NODES / 4 {
                             let prev_body = crate::resolve::elaborate_layers(path, &layers[..i]);
                             crate::abelian::insert_used_proof_builtins(&mut env, &prev.contract);
                             crate::abelian::insert_used_proof_builtins(&mut env, &prev_body);
@@ -5764,6 +5753,10 @@ fn print_resolved_slot_with_data(
                 } else {
                     None
                 };
+                prefix_cost = prefix_cost.saturating_add(crate::resolve::count_term_nodes_capped(
+                    &layer.term,
+                    crate::resolve::MAX_PRIOR_ELAB_NODES,
+                ));
                 let layer_lookup = PrintLookup {
                     data: known_data.data,
                     env: layer_env_owned.as_ref().or(known_data.env),
@@ -5982,6 +5975,7 @@ fn fmt_term_shifted(
 pub fn print_resolved_object(obj: &ResolvedObject) -> String {
     let known: BTreeSet<SlotPath> = obj.slots.keys().cloned().collect();
     let (print_env, known_data) = build_print_env_and_data(obj);
+    let mut decl_cache = crate::cache::SlotDeclCache::default();
     let mut lines = Vec::new();
     for (p, slot) in &obj.slots {
         // Collect any non-alias `ReadDep::Impl`s unfolded by this slot so `Term::Match` scrutinee
@@ -6031,14 +6025,7 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
                             }
                         }
                     }
-                    let body = crate::resolve::elaborate_layers(&dp, layers);
-                    crate::abelian::insert_used_proof_builtins(&mut env, contract);
-                    crate::abelian::insert_used_proof_builtins(&mut env, &body);
-                    env.insert_transparent(
-                        GlobalKey::slot(dp.env_symbol()),
-                        contract.clone(),
-                        body,
-                    );
+                    decl_cache.insert_transparent(&mut env, &dp, contract, layers);
                 }
             }
             Some(env)
@@ -6057,6 +6044,7 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
             &known,
             &lookup,
             Some(obj),
+            &mut decl_cache,
         ));
     }
     lines.join("\n")
