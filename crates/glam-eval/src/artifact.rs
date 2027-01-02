@@ -345,6 +345,8 @@ pub(crate) enum LazyThunk {
         /// Always a `Value::Lazy(Arc<LazyHandle>)`.
         handle: Value,
     },
+    /// Sentinel left behind if the thunk panicked during initialization (`R1H-HB-10`).
+    Panicked,
 }
 
 struct LazyArtifactInner {
@@ -406,13 +408,15 @@ impl LazyArtifact {
     /// Force this entry, propagating any evaluation error rather than fabricating empty bytes (AUD-057).
     pub fn try_get(&self) -> Result<&Artifact, String> {
         let res = self.inner.cache.get_or_init(|| {
+            // `R1H-HB-10`: replace with `Panicked` before executing so if the thunk unwinds,
+            // subsequent callers see a truthful `"lazy artifact thunk panicked"` error!
             let thunk = self
                 .inner
                 .thunk
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .take();
-            match thunk {
+                .replace(LazyThunk::Panicked);
+            let out = match thunk {
                 Some(LazyThunk::Generic(f)) => f(),
                 Some(LazyThunk::EvalLazyBlob { ev, handle }) => {
                     let res = match &handle {
@@ -433,8 +437,11 @@ impl LazyArtifact {
                     drop(handle);
                     res
                 }
+                Some(LazyThunk::Panicked) => Err("lazy artifact thunk panicked".into()),
                 None => Err("lazy artifact thunk missing".into()),
-            }
+            };
+            *self.inner.thunk.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            out
         });
         match res {
             Ok(a) => Ok(a),
