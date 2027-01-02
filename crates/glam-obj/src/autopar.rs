@@ -1387,7 +1387,7 @@ impl AbsVal {
         }
     }
 
-    fn join(&self, other: &Self) -> Self {
+    fn join(&self, other: &Self, acc: &mut EffectAcc) -> Self {
         if self == other {
             return self.clone();
         }
@@ -1435,6 +1435,10 @@ impl AbsVal {
             ) if p1 == p2 => {
                 let writes = w1.union(w2);
                 if writes.is_all() {
+                    // `R2V-S2-01`: widening to `Unknown` MUST record both reads and excl write!
+                    acc.mark_read(self);
+                    acc.mark_read(other);
+                    acc.writes_excl.insert(p1.clone());
                     AbsVal::Unknown
                 } else {
                     AbsVal::ArrayMod {
@@ -1458,12 +1462,22 @@ impl AbsVal {
             ) if d1 == d2 && c1 == c2 && f1.len() == f2.len() => AbsVal::Ctor {
                 data: *d1,
                 ctor_idx: *c1,
-                fields: f1.iter().zip(f2.iter()).map(|(a, b)| a.join(b)).collect(),
+                fields: f1
+                    .iter()
+                    .zip(f2.iter())
+                    .map(|(a, b)| a.join(b, acc))
+                    .collect(),
             },
             (AbsVal::Pair(a1, b1), AbsVal::Pair(a2, b2)) => {
-                AbsVal::Pair(Box::new(a1.join(a2)), Box::new(b1.join(b2)))
+                AbsVal::Pair(Box::new(a1.join(a2, acc)), Box::new(b1.join(b2, acc)))
             }
-            _ => AbsVal::Unknown,
+            _ => {
+                // `R2V-S2-01`: whenever disagreeing branches drop provenance to `Unknown`,
+                // conservatively record all discarded state reads/writes in `acc`!
+                acc.mark_read(self);
+                acc.mark_read(other);
+                AbsVal::Unknown
+            }
         }
     }
 }
@@ -2046,7 +2060,7 @@ impl<'a> AnalyzerCtx<'a> {
                     branch_acc.merge_from(&a_acc);
                     joined_ret = Some(match joined_ret {
                         None => rv,
-                        Some(prev) => prev.join(&rv),
+                        Some(prev) => prev.join(&rv, &mut branch_acc),
                     });
                 }
                 acc.merge_from(&branch_acc);
@@ -2065,7 +2079,7 @@ impl<'a> AnalyzerCtx<'a> {
                 let ev = self.eval_abs(else_br, env, &mut e_acc, depth + 1);
                 acc.merge_from(&t_acc);
                 acc.merge_from(&e_acc);
-                tv.join(&ev)
+                tv.join(&ev, acc)
             }
             IrNode::Borrow {
                 target,
@@ -2124,7 +2138,7 @@ impl<'a> AnalyzerCtx<'a> {
                 let fv = self.eval_abs(fallback, env, &mut f_acc, depth + 1);
                 acc.merge_from(&p_acc);
                 acc.merge_from(&f_acc);
-                pv.join(&fv)
+                pv.join(&fv, acc)
             }
             IrNode::ParState { plan } => {
                 let p = self.arena.par_plan(plan);
@@ -2312,13 +2326,22 @@ impl<'a> AnalyzerCtx<'a> {
                     && let Some(ia) = i.to_index_access()
                 {
                     match &arr {
-                        AbsVal::Origin(p) | AbsVal::ArrayMod { path: p, .. } => {
+                        AbsVal::Origin(p) => {
                             acc.array_reads
                                 .entry(p.clone())
                                 .and_modify(|cur| {
                                     *cur = cur.union(&IndexSet::singleton(ia.clone()))
                                 })
                                 .or_insert_with(|| IndexSet::singleton(ia));
+                            return AbsVal::Unknown;
+                        }
+                        AbsVal::ArrayMod { path: p, reads, .. } => {
+                            // `R2V-S2-03`: preserve prior `ArrayMod.reads` when reading from a modified array!
+                            let combined = reads.union(&IndexSet::singleton(ia));
+                            acc.array_reads
+                                .entry(p.clone())
+                                .and_modify(|cur| *cur = cur.union(&combined))
+                                .or_insert(combined);
                             return AbsVal::Unknown;
                         }
                         _ => {}
@@ -2359,6 +2382,12 @@ impl<'a> AnalyzerCtx<'a> {
                                     writes: nw,
                                 };
                             }
+                            if !reads.is_empty() {
+                                acc.array_reads
+                                    .entry(path.clone())
+                                    .and_modify(|cur| *cur = cur.union(&reads))
+                                    .or_insert(reads);
+                            }
                             acc.writes_excl.insert(path);
                             return AbsVal::Unknown;
                         }
@@ -2380,6 +2409,7 @@ impl<'a> AnalyzerCtx<'a> {
                 acc.cost = acc.cost.seq_add(IrCost::Loop(static_n));
                 let init_v = self.eval_abs(arg_ids[2], env, acc, depth + 1);
                 // Inline step lambda `(:lam ($i !acc) body)`:
+                let mut handled_inline = false;
                 if let IrNode::Lam { params, body } = self.arena.node(arg_ids[3]) {
                     let owns = self.arena.own_slice(params);
                     let live: Vec<IrOwn> = owns
@@ -2388,6 +2418,7 @@ impl<'a> AnalyzerCtx<'a> {
                         .filter(|&o| o != IrOwn::Erased)
                         .collect();
                     if live.len() == 2 {
+                        handled_inline = true;
                         let counter_idx = match &bound_v {
                             AbsVal::Idx(AbsIdx::Const(c)) if *c >= 0 => {
                                 AbsVal::Idx(AbsIdx::LoopRange {
@@ -2396,8 +2427,6 @@ impl<'a> AnalyzerCtx<'a> {
                                 })
                             }
                             AbsVal::Idx(AbsIdx::ExactDiff { hi, lo }) => {
-                                // `for-range (n - mid)` with counter `$i` => `$i in [0, n - mid)`
-                                // and we can also recognize `ExactDiff` in `mid + $i`!
                                 let _ = (hi, lo);
                                 AbsVal::Idx(AbsIdx::LoopRange {
                                     lo: SymBound::Const(0),
@@ -2412,8 +2441,6 @@ impl<'a> AnalyzerCtx<'a> {
                             }),
                             _ => AbsVal::Unknown,
                         };
-                        // `R1V-S2-07`: ONLY a `ForRange`/`ForRangeLin` counter bounded by
-                        // `ExactDiff { hi, lo }` becomes `LoopCounterDiff { hi, lo }` (`$i in [0, hi - lo)`).
                         let counter_val = match &bound_v {
                             AbsVal::Idx(AbsIdx::ExactDiff { hi, lo }) => {
                                 AbsVal::Idx(AbsIdx::LoopCounterDiff { hi: *hi, lo: *lo })
@@ -2427,13 +2454,38 @@ impl<'a> AnalyzerCtx<'a> {
                         env.pop();
                         // Idempotent loop invariant: if `body_ret` is `init_v` joined with `Confluent`
                         // or `ArrayMod` on the same path, running `0..bound` iterations stays in that class!
-                        let joined = init_v.join(&body_ret);
+                        let joined = init_v.join(&body_ret, acc);
                         match joined {
                             AbsVal::Origin(_)
                             | AbsVal::Confluent { .. }
                             | AbsVal::ArrayMod { .. } => return joined,
-                            _ => {}
+                            _ => {
+                                // `R2V-S2-01`: flush any provenance in `body_ret` on fallback!
+                                acc.mark_read(&body_ret);
+                            }
                         }
+                    }
+                }
+                if !handled_inline {
+                    // `R2V-S2-02`: ALWAYS analyze non-inline step closures (`arg_ids[3]`) so
+                    // captured state reads, array accesses, and barriers are never dropped!
+                    let step_v = self.eval_abs(arg_ids[3], env, acc, depth + 1);
+                    acc.mark_excl(&step_v);
+                    // Conservatively propagate barrier unless step is a known barrier-free slot/layer.
+                    let known_pure_slot = match self.arena.node(arg_ids[3]) {
+                        IrNode::Slot(s) => self
+                            .top_layer_of_slot
+                            .get(&s)
+                            .and_then(|&l| self.summaries.get(&CallKey { slot: s, layer: l }))
+                            .is_some_and(|sum| !sum.has_barrier),
+                        IrNode::Layer { slot, layer } => self
+                            .summaries
+                            .get(&CallKey { slot, layer })
+                            .is_some_and(|sum| !sum.has_barrier),
+                        _ => false,
+                    };
+                    if !known_pure_slot {
+                        acc.has_barrier = true;
                     }
                 }
                 acc.mark_excl(&init_v);
@@ -2524,9 +2576,18 @@ fn apply_trie_to_absval(trie: &FieldTrie, val: &AbsVal, acc: &mut EffectAcc) -> 
                 reads: r0,
                 writes: w0,
             } => {
+                // `R2V-S2-03`: always merge callee `reads` into `acc.array_reads` immediately so
+                // reads on an intermediate `ArrayMod` are never lost if the returned array is discarded!
                 let nr = r0.union(reads);
+                if !nr.is_empty() {
+                    acc.array_reads
+                        .entry(p.clone())
+                        .and_modify(|cur| *cur = cur.union(&nr))
+                        .or_insert_with(|| nr.clone());
+                }
                 let nw = w0.union(writes);
                 if nw.is_all() {
+                    acc.reads.insert(p.clone());
                     acc.writes_excl.insert(p.clone());
                     AbsVal::Unknown
                 } else {
@@ -4105,10 +4166,11 @@ struct Rewriter<'a> {
 
 impl<'a> Rewriter<'a> {
     /// Iterative post-order bottom-up computation of sorted free runtime de Bruijn indices for
-    /// `root`, cached per immutable `IrId` with total element budget (`R1V-S2-14`, `R1H-HC-05`).
-    fn free_vars_cached(&mut self, root: IrId) -> &[u32] {
+    /// `root`, cached per immutable `IrId` with total element budget (`R1V-S2-14`, `R1H-HC-05`,
+    /// `R2V-S2-04`: returns `None` on budget exhaustion so callers ALWAYS fail closed!).
+    fn free_vars_cached(&mut self, root: IrId) -> Option<&[u32]> {
         if self.free_vars_budget_hit {
-            return &[];
+            return None;
         }
         if !self.free_vars_cache.contains_key(&root) {
             let mut stack: Vec<(IrId, bool)> = vec![(root, false)];
@@ -4357,12 +4419,12 @@ impl<'a> Rewriter<'a> {
                     self.free_vars_cache_elems.saturating_add(out.len().max(1));
                 if self.free_vars_cache_elems > MAX_FREE_VARS_CACHE_ELEMS {
                     self.free_vars_budget_hit = true;
-                    return &[];
+                    return None;
                 }
                 self.free_vars_cache.insert(id, out);
             }
         }
-        self.free_vars_cache.get(&root).map_or(&[], Vec::as_slice)
+        self.free_vars_cache.get(&root).map(Vec::as_slice)
     }
 
     #[inline]
@@ -4370,15 +4432,21 @@ impl<'a> Rewriter<'a> {
         let Some(db) = depth.checked_sub(target_lvl + 1) else {
             return false;
         };
-        self.free_vars_cached(id).binary_search(&db).is_ok()
+        // `R2V-S2-04`: fail CLOSED (`true`) when free-vars budget is exhausted!
+        match self.free_vars_cached(id) {
+            Some(fvs) => fvs.binary_search(&db).is_ok(),
+            None => true,
+        }
     }
 
     #[inline]
-    fn free_lvls_set(&mut self, id: IrId, depth: u32) -> HashSet<u32> {
-        self.free_vars_cached(id)
-            .iter()
-            .filter_map(|&db| depth.checked_sub(db + 1))
-            .collect()
+    fn free_lvls_set(&mut self, id: IrId, depth: u32) -> Option<HashSet<u32>> {
+        let fvs = self.free_vars_cached(id)?;
+        Some(
+            fvs.iter()
+                .filter_map(|&db| depth.checked_sub(db + 1))
+                .collect(),
+        )
     }
 
     #[inline(never)]
@@ -4724,14 +4792,13 @@ impl<'a> Rewriter<'a> {
             _ => return Ok(None),
         };
         let first_free: Vec<u32> = {
-            let mut v: Vec<u32> = self
-                .free_vars_cached(first_val)
+            let Some(fvs) = self.free_vars_cached(first_val) else {
+                return Ok(None);
+            };
+            let mut v: Vec<u32> = fvs
                 .iter()
                 .filter_map(|&db| start_depth.checked_sub(db + 1))
                 .collect();
-            if self.free_vars_budget_hit {
-                return Ok(None);
-            }
             v.sort_unstable();
             v.reverse(); // prefer innermost bound candidate state var first
             v.truncate(MAX_CHAIN_CANDIDATES);
@@ -4763,6 +4830,9 @@ impl<'a> Rewriter<'a> {
             }
             // Candidate state var must NOT remain live in `body` after step 0 consumes it!
             if self.contains_free_lvl(body_id, start_depth + body_add, cand_lvl) {
+                if self.free_vars_budget_hit {
+                    return Ok(None);
+                }
                 continue;
             }
             init_state_lvl = Some(cand_lvl);
@@ -4780,11 +4850,19 @@ impl<'a> Rewriter<'a> {
         let mut state_step_count = 0usize;
 
         while items.len() < MAX_CHAIN_WINDOW {
+            if self.free_vars_budget_hit {
+                return Ok(None);
+            }
             match self.arena.node(cur) {
                 IrNode::Let { own, val, body } => {
-                    let dep_lvls = self.free_lvls_set(val, cur_depth);
+                    let Some(dep_lvls) = self.free_lvls_set(val, cur_depth) else {
+                        return Ok(None);
+                    };
                     if dep_lvls.contains(&cur_state_lvl) {
                         if self.contains_free_lvl(body, cur_depth + 1, cur_state_lvl) {
+                            if self.free_vars_budget_hit {
+                                return Ok(None);
+                            }
                             break; // old state still live -> chain boundary
                         }
                         let (shape, trie, cost, has_barrier) =
@@ -4834,10 +4912,15 @@ impl<'a> Rewriter<'a> {
                     body,
                 } if own1 != IrOwn::Erased => {
                     let add = u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased);
-                    let dep_lvls = self.free_lvls_set(scrut, cur_depth);
+                    let Some(dep_lvls) = self.free_lvls_set(scrut, cur_depth) else {
+                        return Ok(None);
+                    };
                     if !dep_lvls.contains(&cur_state_lvl)
                         || self.contains_free_lvl(body, cur_depth + add, cur_state_lvl)
                     {
+                        if self.free_vars_budget_hit {
+                            return Ok(None);
+                        }
                         break;
                     }
                     let (shape, trie, cost, has_barrier) =
@@ -6046,6 +6129,156 @@ mod tests {
                 cops.is_empty(),
                 "R1H-HC-08: forged law_comm delegating to ill-typed helper slot MUST NOT pass verify_confluent_op_laws: {cops:?}"
             );
+        }
+    }
+
+    #[test]
+    fn audit_r2v_2_autopar_join_forrange_arraymod_and_budget_failclosed() {
+        // 1. `R2V-S2-01`: `AbsVal::join` MUST preserve state provenance when branches disagree!
+        {
+            let mut acc = EffectAcc::new();
+            let j = AbsVal::Origin(vec![0]).join(&AbsVal::Idx(AbsIdx::Const(0)), &mut acc);
+            assert_eq!(j, AbsVal::Unknown);
+            assert!(
+                acc.reads.contains(&vec![0]),
+                "R2V-S2-01: joining Origin([0]) with Idx(0) must record read on [0]!"
+            );
+
+            // End-to-end AutoPar check: Step 0 writes `a`, Step 1 does `if flag then s1.a else 0` -> MUST NOT parallelize!
+            let src = r#"(:tx
+              (:struct :linear S (a : :U64) (b : :U64))
+              (:introduce heavy : (:-> ($ :U64) :U64) =
+                (:lam (($n : :U64))
+                  (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+              (:introduce run : (:-> (! S) ($ :Bool) S) =
+                (:lam ((!s0 : S) ($flag : :Bool))
+                  (:let (!s1 : S) (:focus S !s0 a ($a) (heavy $a))
+                    (:let (!s2 : S)
+                      (:match !s1 S S
+                        (:arm Mk ($a $b)
+                          (:let ($v : :U64) (:if $flag $a 0)
+                            (:ctor S.Mk $a $v))))
+                      !s2)))))"#;
+            let tx = crate::parse_tx_sexpr(src).expect("parse S2-01");
+            let mut store = crate::SpecStore::new();
+            let sh = store.insert(crate::SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = crate::CheckCache::new();
+            let env = builtin_runtime_env();
+            let rep = crate::check_object(&mut store, &mut cache, &env, sh).expect("check S2-01");
+            let prog = compile_and_autopar_slot(
+                &rep.resolved,
+                &env,
+                &SlotPath::single("run"),
+                AutoParConfig {
+                    par_cost_threshold: 1,
+                    ..AutoParConfig::default()
+                },
+            )
+            .expect("autopar S2-01");
+            assert_eq!(
+                prog.stats.inferred_forks, 0,
+                "R2V-S2-01: Step 1 reading s1.a inside an `if` branch MUST NOT parallelize with Step 0 writing a!"
+            );
+        }
+
+        // 2. `R2V-S2-02`: `ForRange` with non-inline step closure MUST analyze `arg_ids[3]`!
+        {
+            let src = r#"(:tx
+              (:struct :linear S (a : :U64) (b : :U64))
+              (:introduce heavy : (:-> ($ :U64) :U64) =
+                (:lam (($n : :U64))
+                  (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+              (:introduce make_step : (:-> ($ :U64) (:-> ($ :U64) ($ :U64) :U64)) =
+                (:lam (($x : :U64) ($i : :U64) ($acc : :U64)) (:u64.add.wrap $x $acc)))
+              (:introduce run : (:-> (! S) S) =
+                (:lam ((!s0 : S))
+                  (:let (!s1 : S) (:focus S !s0 a ($a) (heavy $a))
+                    (:let (!s2 : S)
+                      (:match !s1 S S
+                        (:arm Mk ($a $b)
+                          (:let ($nb : :U64) (:for-range :U64 20 $b (make_step $a))
+                            (:ctor S.Mk $a $nb))))
+                      !s2)))))"#;
+            let tx = crate::parse_tx_sexpr(src).expect("parse S2-02");
+            let mut store = crate::SpecStore::new();
+            let sh = store.insert(crate::SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = crate::CheckCache::new();
+            let env = builtin_runtime_env();
+            let rep = crate::check_object(&mut store, &mut cache, &env, sh).expect("check S2-02");
+            let prog = compile_and_autopar_slot(
+                &rep.resolved,
+                &env,
+                &SlotPath::single("run"),
+                AutoParConfig {
+                    par_cost_threshold: 1,
+                    ..AutoParConfig::default()
+                },
+            )
+            .expect("autopar S2-02");
+            assert_eq!(
+                prog.stats.inferred_forks, 0,
+                "R2V-S2-02: non-inline ForRange step closure capturing s1.a MUST NOT parallelize with Step 0 writing a!"
+            );
+        }
+
+        // 3. `R2V-S2-03`: `apply_trie_to_absval` on `ArrayMod` MUST flush callee `reads` into `acc.array_reads`!
+        {
+            let pt = |k: i128| IndexAccess::Range {
+                lo: SymBound::Const(k),
+                hi: SymBound::Const(k + 1),
+            };
+            let mut acc = EffectAcc::new();
+            let arr_mod = AbsVal::ArrayMod {
+                path: vec![0],
+                reads: IndexSet::Empty,
+                writes: IndexSet::singleton(pt(1)),
+            };
+            let callee_trie = FieldTrie::Leaf(FieldAccess::ArrayIndexed {
+                reads: IndexSet::singleton(pt(0)),
+                writes: IndexSet::singleton(pt(2)),
+            });
+            let _ = apply_trie_to_absval(&callee_trie, &arr_mod, &mut acc);
+            assert!(
+                acc.array_reads
+                    .get(&vec![0])
+                    .is_some_and(|s| !s.is_disjoint(&IndexSet::singleton(pt(0)))),
+                "R2V-S2-03: apply_trie_to_absval on ArrayMod must immediately record callee reads {{0}} in acc.array_reads!"
+            );
+        }
+
+        // 4. `R2V-S2-04`: `free_vars_cached` MUST fail CLOSED (`None` / `contains_free_lvl == true`) on budget hit!
+        {
+            let mut arena = IrArena::new();
+            let v0 = arena.push_node(IrNode::Var(0)).unwrap();
+            let top = HashMap::new();
+            let sums = HashMap::new();
+            let conf = HashMap::new();
+            let mut rw = Rewriter {
+                arena: &mut arena,
+                top_layer_of_slot: &top,
+                summaries: &sums,
+                confluent_by_slot: &conf,
+                confluent_op_strs: Vec::new(),
+                cfg: AutoParConfig::default(),
+                stats: AutoParStats::default(),
+                free_vars_cache: HashMap::new(),
+                free_vars_cache_elems: MAX_FREE_VARS_CACHE_ELEMS + 1,
+                free_vars_budget_hit: true,
+                abs_env_buf: Vec::new(),
+                unknown_env_buf: Vec::new(),
+            };
+            assert!(rw.free_vars_cached(v0).is_none());
+            assert!(
+                rw.contains_free_lvl(v0, 2, 0),
+                "R2V-S2-04: contains_free_lvl must fail CLOSED (true) when free_vars_budget_hit is set"
+            );
+            assert!(rw.free_lvls_set(v0, 2).is_none());
         }
     }
 }

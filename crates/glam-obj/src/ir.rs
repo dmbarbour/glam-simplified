@@ -2325,25 +2325,45 @@ enum SpecVal {
     /// Statically known pair with atomic non-`Move` halves.
     KnownPair(Box<SpecVal>, Box<SpecVal>),
     /// Statically known `Lam` or `Rec` closure with `Arc`-shared captured env & partial args.
-    /// `has_move` is precomputed at construction so `contains_move()` is `O(1)` (`R1V-S2-03`/`11`).
+    /// `has_move` and `depth` are precomputed at construction so `clone()`, `contains_move()`,
+    /// and nesting-depth checks are all strictly `O(1)` (`R1V-S2-03`/`11`, `R2V-S2-05`).
     Closure {
         node: IrId,
         env: Arc<[SpecVal]>,
-        applied: Vec<SpecVal>,
+        applied: Arc<[SpecVal]>,
         has_move: bool,
+        depth: u8,
     },
 }
 
+const MAX_SPEC_CLOSURE_DEPTH: u8 = 32;
+
 impl SpecVal {
     #[inline]
-    fn closure(node: IrId, env: Arc<[SpecVal]>, applied: Vec<SpecVal>) -> Self {
+    fn closure(node: IrId, env: Arc<[SpecVal]>, applied: Arc<[SpecVal]>) -> Self {
         let has_move =
             env.iter().any(Self::contains_move) || applied.iter().any(Self::contains_move);
+        let depth = env
+            .iter()
+            .chain(applied.iter())
+            .map(Self::closure_depth)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         Self::Closure {
             node,
             env,
             applied,
             has_move,
+            depth,
+        }
+    }
+
+    #[inline]
+    fn closure_depth(&self) -> u8 {
+        match self {
+            Self::Closure { depth, .. } => *depth,
+            _ => 0,
         }
     }
 
@@ -2355,6 +2375,38 @@ impl SpecVal {
             Self::Const(_) | Self::KnownCtor { .. } | Self::KnownPair(_, _) => false,
             Self::ResidualVar { own, .. } => *own == IrOwn::Move,
             Self::Closure { has_move, .. } => *has_move,
+        }
+    }
+}
+
+impl Drop for SpecVal {
+    fn drop(&mut self) {
+        let mut stack: Vec<SpecVal> = Vec::new();
+        let drain_into = |v: &mut SpecVal, stack: &mut Vec<SpecVal>| match v {
+            SpecVal::KnownCtor { fields, .. } => stack.extend(std::mem::take(fields)),
+            SpecVal::KnownPair(a, b) => {
+                stack.push(std::mem::replace(a.as_mut(), SpecVal::Const(IrId::ERASED)));
+                stack.push(std::mem::replace(b.as_mut(), SpecVal::Const(IrId::ERASED)));
+            }
+            SpecVal::Closure { env, applied, .. } => {
+                let mut old_env = std::mem::replace(env, Arc::from([]));
+                if let Some(slice) = Arc::get_mut(&mut old_env) {
+                    for item in slice.iter_mut() {
+                        stack.push(std::mem::replace(item, SpecVal::Const(IrId::ERASED)));
+                    }
+                }
+                let mut old_app = std::mem::replace(applied, Arc::from([]));
+                if let Some(slice) = Arc::get_mut(&mut old_app) {
+                    for item in slice.iter_mut() {
+                        stack.push(std::mem::replace(item, SpecVal::Const(IrId::ERASED)));
+                    }
+                }
+            }
+            SpecVal::Const(_) | SpecVal::ResidualVar { .. } => {}
+        };
+        drain_into(self, &mut stack);
+        while let Some(mut next) = stack.pop() {
+            drain_into(&mut next, &mut stack);
         }
     }
 }
@@ -2663,6 +2715,7 @@ impl<'a> Specializer<'a> {
         let base = match self.arena.node(node) {
             IrNode::Lam { params, body } => {
                 let owns: Vec<IrOwn> = self.arena.own_slice(params).to_vec();
+                self.charge_env_work(captured.len().saturating_add(applied.len()))?;
                 let mut inner_env = captured.to_vec();
                 let mut cur_depth = depth;
                 for &o in &owns {
@@ -2683,6 +2736,7 @@ impl<'a> Specializer<'a> {
             }
             IrNode::Rec { params, body } => {
                 let owns: Vec<IrOwn> = self.arena.own_slice(params).to_vec();
+                self.charge_env_work(captured.len().saturating_add(applied.len()))?;
                 let mut inner_env = captured.to_vec();
                 let mut cur_depth = depth;
                 inner_env.push(SpecVal::ResidualVar {
@@ -3043,6 +3097,7 @@ impl<'a> Specializer<'a> {
                 } else {
                     &[]
                 };
+                self.charge_env_work(captured.len().saturating_add(applied.len()))?;
                 let mut inner_env = captured.to_vec();
                 for (&o, av) in owns.iter().zip(applied.iter()) {
                     if o != IrOwn::Erased {
@@ -3072,6 +3127,7 @@ impl<'a> Specializer<'a> {
             }
             IrNode::Rec { params, body } if applied.is_empty() => {
                 let owns: Vec<IrOwn> = self.arena.own_slice(params).to_vec();
+                self.charge_env_work(captured.len())?;
                 let mut inner_env = captured.to_vec();
                 // Bind `self_rec` as a residual var (prevents infinite self-materialization!).
                 let mut cur_depth = depth;
@@ -3124,7 +3180,10 @@ impl<'a> Specializer<'a> {
         spec_depth: usize,
     ) -> Result<IrId, ObjError> {
         if let Some(SpecVal::Closure {
-            node, env, applied, ..
+            node,
+            ref env,
+            ref applied,
+            ..
         }) = out.known
         {
             // Preserve untouched top-level `Slot` references when `applied` and `env` are empty
@@ -3135,6 +3194,8 @@ impl<'a> Specializer<'a> {
             {
                 return Ok(out.ir);
             }
+            let env = Arc::clone(env);
+            let applied = Arc::clone(applied);
             return self.materialize_closure(node, &env, &applied, depth, spec_depth);
         }
         Ok(out.ir)
@@ -3375,7 +3436,7 @@ impl<'a> Specializer<'a> {
                 self.charge_env_work(env.len())?;
                 Ok(SpecOut {
                     ir: id,
-                    known: Some(SpecVal::closure(id, Arc::from(env), Vec::new())),
+                    known: Some(SpecVal::closure(id, Arc::from(env), Arc::from([]))),
                 })
             }
             IrNode::App { fun, args, .. } => {
@@ -3459,7 +3520,7 @@ impl<'a> Specializer<'a> {
         match self.arena.node(sroot) {
             IrNode::Lam { .. } | IrNode::Rec { .. } => Ok(SpecOut {
                 ir: id,
-                known: Some(SpecVal::closure(sroot, Arc::from([]), Vec::new())),
+                known: Some(SpecVal::closure(sroot, Arc::from([]), Arc::from([]))),
             }),
             _ => {
                 if let Some(&cached) = self.slot_const_cache.get(&sym) {
@@ -3481,16 +3542,18 @@ impl<'a> Specializer<'a> {
                     }
                     Some(SpecVal::Closure {
                         node,
-                        env,
-                        applied,
+                        ref env,
+                        ref applied,
                         has_move,
+                        depth,
                     }) if env.is_empty() && !has_move => Ok(SpecOut {
                         ir: id,
                         known: Some(SpecVal::Closure {
                             node,
-                            env,
-                            applied,
+                            env: Arc::clone(env),
+                            applied: Arc::clone(applied),
                             has_move,
+                            depth,
                         }),
                     }),
                     _ => {
@@ -3904,12 +3967,23 @@ impl<'a> Specializer<'a> {
         spec_depth: usize,
     ) -> Result<SpecOut, ObjError> {
         self.check_arena_budget()?;
-        if let Some(SpecVal::Closure {
-            node,
-            env: captured,
-            applied,
-            has_move,
-        }) = fun_out.known.clone()
+        let closure_info = match fun_out.known.as_ref() {
+            Some(SpecVal::Closure {
+                node,
+                env,
+                applied,
+                has_move,
+                depth,
+            }) => Some((
+                *node,
+                Arc::clone(env),
+                Arc::clone(applied),
+                *has_move,
+                *depth,
+            )),
+            _ => None,
+        };
+        if let Some((node, captured, applied, has_move, c_depth)) = closure_info
             && self.fuel > 0
             && spec_depth < MAX_SPECIALIZE_DEPTH
         {
@@ -3926,9 +4000,17 @@ impl<'a> Specializer<'a> {
             let owns: Vec<IrOwn> = self.arena.own_slice(params_range).to_vec();
             let total_args = applied.len() + args.len();
             if total_args < owns.len() {
-                // Partial application (`R1V-S2-03`): ONLY accumulate when neither closure nor
-                // partial args contain `Move` values and no matched param is `Move`!
+                // Partial application (`R1V-S2-03`, `R2V-S2-05`): ONLY accumulate when neither
+                // closure nor partial args contain `Move`, closure nesting depth is bounded,
+                // and work/fuel are metered!
+                let arg_max_depth = args
+                    .iter()
+                    .filter_map(|a| a.known.as_ref().map(SpecVal::closure_depth))
+                    .max()
+                    .unwrap_or(0);
+                let next_depth = c_depth.max(arg_max_depth.saturating_add(1));
                 if !has_move
+                    && next_depth <= MAX_SPEC_CLOSURE_DEPTH
                     && owns[applied.len()..total_args]
                         .iter()
                         .all(|&o| o != IrOwn::Move)
@@ -3936,14 +4018,17 @@ impl<'a> Specializer<'a> {
                         .iter()
                         .all(|a| a.known.as_ref().is_some_and(|v| !v.contains_move()))
                 {
-                    let mut next_applied = applied;
+                    self.fuel -= 1;
+                    self.charge_env_work(applied.len().saturating_add(args.len()))?;
+                    let mut next_applied = Vec::with_capacity(total_args);
+                    next_applied.extend(applied.iter().cloned());
                     for a in &args {
                         next_applied.push(a.known.clone().unwrap());
                     }
                     let res = self.emit_residual_app(fun_out, args, depth, false, spec_depth)?;
                     return Ok(SpecOut {
                         ir: res.ir,
-                        known: Some(SpecVal::closure(node, captured, next_applied)),
+                        known: Some(SpecVal::closure(node, captured, Arc::from(next_applied))),
                     });
                 }
                 return self.emit_residual_app(fun_out, args, depth, in_tail, spec_depth);
@@ -3986,9 +4071,10 @@ impl<'a> Specializer<'a> {
             // Bind any non-atomic runtime arguments via `IrNode::Let` to preserve CBV & linearity!
             let mut let_bindings: Vec<(IrOwn, IrId)> = Vec::new();
             let mut cur_depth = depth;
+            self.charge_env_work(captured.len().saturating_add(applied.len()))?;
             let mut inner_env = captured.to_vec();
             if is_rec {
-                inner_env.push(SpecVal::closure(node, Arc::clone(&captured), Vec::new()));
+                inner_env.push(SpecVal::closure(node, Arc::clone(&captured), Arc::from([])));
             }
             let mut live_pos = 0u32;
             for (&o, av) in owns.iter().zip(applied.iter()) {
@@ -5506,5 +5592,91 @@ mod tests {
                 "R1H-HC-06: 3000-deep closure capture chain must trip env_work_budget, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn audit_r2v_2_specializer_partial_app_closure_bomb() {
+        // `R2V-S2-05`: 29-deep doubling partial-application chain `k_{i} = g k_{i-1} k_{i-1}`
+        // MUST complete quickly in O(N) memory (Arc-shared `applied` + depth cap + iterative Drop)
+        // instead of allocating 2^29 SpecVal::Closure nodes!
+        let mut arena = IrArena::new();
+        let p3 = arena
+            .push_owns(&[IrOwn::Copy, IrOwn::Copy, IrOwn::Copy])
+            .unwrap();
+        let v0 = arena.push_node(IrNode::Var(0)).unwrap();
+        let g_lam = arena
+            .push_node(IrNode::Lam {
+                params: p3,
+                body: v0,
+            })
+            .unwrap();
+        let p1 = arena.push_owns(&[IrOwn::Copy]).unwrap();
+        let id_lam = arena
+            .push_node(IrNode::Lam {
+                params: p1,
+                body: v0,
+            })
+            .unwrap();
+        let zero = arena.push_node(IrNode::Int(IntKind::U64, 0)).unwrap();
+        let app_zero_args = arena.push_ids(&[zero]).unwrap();
+        let mut body = arena
+            .push_node(IrNode::App {
+                fun: v0,
+                args: app_zero_args,
+                is_tail: true,
+            })
+            .unwrap();
+        for depth in (1..=29u32).rev() {
+            // `g` is at de Bruijn index `depth` (outermost Let); previous `k_{i-1}` is `Var(0)`!
+            let g_var = arena.push_node(IrNode::Var(depth)).unwrap();
+            let args2 = arena.push_ids(&[v0, v0]).unwrap();
+            let val = arena
+                .push_node(IrNode::App {
+                    fun: g_var,
+                    args: args2,
+                    is_tail: false,
+                })
+                .unwrap();
+            body = arena
+                .push_node(IrNode::Let {
+                    own: IrOwn::Copy,
+                    val,
+                    body,
+                })
+                .unwrap();
+        }
+        // Bind `k0 = id_lam` and outermost `g = g_lam`.
+        body = arena
+            .push_node(IrNode::Let {
+                own: IrOwn::Copy,
+                val: id_lam,
+                body,
+            })
+            .unwrap();
+        let root = arena
+            .push_node(IrNode::Let {
+                own: IrOwn::Copy,
+                val: g_lam,
+                body,
+            })
+            .unwrap();
+        let mut slots = BTreeMap::new();
+        slots.insert(SlotPath::single("bomb"), root);
+        let t0 = std::time::Instant::now();
+        let res = specialize_ir(
+            &mut arena,
+            root,
+            &slots,
+            &HashSet::new(),
+            DEFAULT_SPECIALIZE_FUEL,
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "R2V-S2-05: doubling partial-app chain must finish in O(N) time"
+        );
+        assert!(
+            res.is_ok() || matches!(res, Err(ObjError::ResourceLimitExceeded(_))),
+            "R2V-S2-05: unexpected error: {res:?}"
+        );
     }
 }
