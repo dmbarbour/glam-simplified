@@ -14,7 +14,7 @@
 //! resource modes, and structural `&T` borrow non-escape are checked by `glam-kernel` (whose
 //! metatheory is independently machine-checked in `formal/lean/GlamKernel/`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 
 use glam_hash::{CanonicalHasher, Digest, GoalHash};
@@ -1290,12 +1290,28 @@ struct TermExporter<'a> {
     work_budget: usize,
 }
 
-/// If `ty` reduces (through `k >= 0` leading `Pi` binders) to `Term::Sort(s)`, return `Some((k, s))`.
+/// Normalize `ty` to WHNF while peeling Lean-erased `LazyTy` / `BorrowTy` wrappers (`R3H-HA-01`).
+/// Because `TermExporter::emit_term` erases both `(:Lazy T)` and `(:& T)` directly to `T`,
+/// every expected-type / codomain analyzer must look through arbitrary `LazyTy`/`BorrowTy` chains.
+fn whnf_unwrap_erased_ty(env: &Env, ty: &Term) -> Term {
+    let mut cur = ty.clone();
+    for _ in 0..MAX_TERM_EXPORT_DEPTH {
+        let w = whnf(env, &cur, EXPORT_WHNF_FUEL).unwrap_or(cur);
+        match w {
+            Term::LazyTy(ref inner) | Term::BorrowTy(ref inner) => cur = (**inner).clone(),
+            other => return other,
+        }
+    }
+    cur
+}
+
+/// If `ty` reduces (through `k >= 0` leading `Pi` binders and erased `LazyTy`/`BorrowTy` wrappers)
+/// to `Term::Sort(s)`, return `Some((k, s))`.
 fn sort_codomain_arity_and_sort(env: &Env, ty: &Term) -> Option<(usize, Sort)> {
     let mut cur = ty.clone();
     let mut arity = 0usize;
     for _ in 0..MAX_TERM_EXPORT_DEPTH {
-        let w = whnf(env, &cur, EXPORT_WHNF_FUEL).unwrap_or(cur);
+        let w = whnf_unwrap_erased_ty(env, &cur);
         match &w {
             Term::Sort(s) => return Some((arity, *s)),
             Term::Pi { body_ty, .. } => {
@@ -1308,13 +1324,13 @@ fn sort_codomain_arity_and_sort(env: &Env, ty: &Term) -> Option<(usize, Sort)> {
     None
 }
 
-/// If `ty` reduces (through `Pi` binders) to `Sort::Comp(_, _) | Sort::Borrow(_)`, return the
-/// number of stripped `Pi` binders; otherwise `None`.
+/// If `ty` reduces (through `Pi` binders and erased `LazyTy`/`BorrowTy` wrappers) to
+/// `Sort::Comp(_, _) | Sort::Borrow(_)`, return the number of stripped `Pi` binders; else `None`.
 fn comp_borrow_codomain_arity(env: &Env, ty: &Term) -> Option<usize> {
     let mut cur = ty.clone();
     let mut arity = 0usize;
     for _ in 0..MAX_TERM_EXPORT_DEPTH {
-        let w = whnf(env, &cur, EXPORT_WHNF_FUEL).unwrap_or(cur);
+        let w = whnf_unwrap_erased_ty(env, &cur);
         match &w {
             Term::Sort(Sort::Comp(_, _) | Sort::Borrow(_)) => return Some(arity),
             Term::Pi { body_ty, .. } => {
@@ -1327,13 +1343,13 @@ fn comp_borrow_codomain_arity(env: &Env, ty: &Term) -> Option<usize> {
     None
 }
 
-/// If `ty` reduces (through `Pi` binders) to `Sort::Prop`, return the number of stripped `Pi`
-/// binders; otherwise `None`.
+/// If `ty` reduces (through `Pi` binders and erased `LazyTy`/`BorrowTy` wrappers) to `Sort::Prop`,
+/// return the number of stripped `Pi` binders; otherwise `None`.
 fn native_prop_codomain_arity(env: &Env, ty: &Term) -> Option<usize> {
     let mut cur = ty.clone();
     let mut arity = 0usize;
     for _ in 0..MAX_TERM_EXPORT_DEPTH {
-        let w = whnf(env, &cur, EXPORT_WHNF_FUEL).unwrap_or(cur);
+        let w = whnf_unwrap_erased_ty(env, &cur);
         match &w {
             Term::Sort(Sort::Prop) => return Some(arity),
             Term::Pi { body_ty, .. } => {
@@ -1907,7 +1923,7 @@ impl<'a> TermExporter<'a> {
         // sort is `Prop` or `Val(0, _)`) can never carry or supply a promoted higher-universe type
         // (covers scalars AND level-0 inductives like `Box`, `Nat`, etc., `R19-S4-01`, `R20-HC-03`).
         if let Ok(ity) = infer_with_locals(self.env, &self.locals, term) {
-            let w_ity = whnf(self.env, &ity, EXPORT_WHNF_FUEL).unwrap_or(ity);
+            let w_ity = whnf_unwrap_erased_ty(self.env, &ity);
             if !matches!(w_ity, Term::Sort(_))
                 && let Ok(sort_ty) = infer_with_locals(self.env, &self.locals, &w_ity)
                 && matches!(
@@ -1942,8 +1958,7 @@ impl<'a> TermExporter<'a> {
                                 return true;
                             }
                         } else {
-                            let w_ty = whnf(self.env, &decl.ty, EXPORT_WHNF_FUEL)
-                                .unwrap_or_else(|_| decl.ty.clone());
+                            let w_ty = whnf_unwrap_erased_ty(self.env, &decl.ty);
                             let is_level0_val = !matches!(w_ty, Term::Sort(_))
                                 && infer_with_locals(self.env, &[], &w_ty).is_ok_and(|st| {
                                     matches!(
@@ -2556,7 +2571,7 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Rewrite a `k`-arg `Pi` telescope ending in `Sort::Comp(_, _) | Sort::Borrow(_)` so its
-    /// codomain becomes `Prop`.
+    /// codomain becomes `Prop` (peeling Lean-erased `LazyTy`/`BorrowTy` wrappers, `R3H-HA-01`).
     fn rewrite_pi_codomain_to_prop(
         &mut self,
         ty: &Term,
@@ -2567,7 +2582,7 @@ impl<'a> TermExporter<'a> {
         if depth > MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
-        let ty_w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
+        let ty_w = whnf_unwrap_erased_ty(self.env, ty);
         if k == 0 {
             return if matches!(ty_w, Term::Sort(Sort::Comp(_, _) | Sort::Borrow(_))) {
                 Ok(Some("Prop".into()))
@@ -2594,7 +2609,8 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Rewrite `ty`'s `Comp(u)`/`Borrow(u)` codomain (including across matching `Pi`/`Lam`
-    /// telescopes) to `Prop` when `val` is Lean-`Prop`-valued (`R15-S4-02`, `R16-HB-07`).
+    /// telescopes and erased `LazyTy`/`BorrowTy`/`LazyVal`/`Force` wrappers) to `Prop` when `val`
+    /// is Lean-`Prop`-valued (`R15-S4-02`, `R16-HB-07`, `R3H-HA-01`).
     fn rewrite_lean_prop_type_for_val(
         &mut self,
         ty: &Term,
@@ -2605,7 +2621,7 @@ impl<'a> TermExporter<'a> {
         if depth > MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
-        let ty_w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
+        let ty_w = whnf_unwrap_erased_ty(self.env, ty);
         match ty_w {
             Term::Sort(Sort::Comp(_, _) | Sort::Borrow(_)) => {
                 if self.is_lean_prop_valued_type_inner(val, depth)? {
@@ -2620,7 +2636,14 @@ impl<'a> TermExporter<'a> {
                 ref body_ty,
                 ..
             } => {
-                if let Term::Lam { body, .. } = val {
+                let mut val_unwrapped = val;
+                for _ in 0..MAX_TERM_EXPORT_DEPTH {
+                    match val_unwrapped {
+                        Term::LazyVal(inner) | Term::Force(inner) => val_unwrapped = inner,
+                        _ => break,
+                    }
+                }
+                if let Term::Lam { body, .. } = val_unwrapped {
                     let vname = format!("v{}", self.locals.len());
                     let pt = self.emit_term(param_ty, depth + 1)?;
                     self.push_local(mult, (**param_ty).clone(), None);
@@ -2631,7 +2654,7 @@ impl<'a> TermExporter<'a> {
                     }
                     return Ok(None);
                 }
-                if let Some(k) = self.term_emitted_prop_arity(val, depth + 1)?
+                if let Some(k) = self.term_emitted_prop_arity(val_unwrapped, depth + 1)?
                     && k > 0
                     && let Some(rewritten) =
                         self.rewrite_pi_codomain_to_prop(&ty_w, k, depth + 1)?
@@ -2799,7 +2822,7 @@ impl<'a> TermExporter<'a> {
             Term::Global(_) => Ok(0),
             Term::Var(_) => {
                 if let Ok(s_ty) = infer_with_locals(self.env, &self.locals, ty)
-                    && let Ok(Term::Sort(s)) = whnf(self.env, &s_ty, EXPORT_WHNF_FUEL)
+                    && let Term::Sort(s) = whnf_unwrap_erased_ty(self.env, &s_ty)
                 {
                     return Ok(if s.is_prop() { 0 } else { s.level() });
                 }
@@ -2808,7 +2831,7 @@ impl<'a> TermExporter<'a> {
             Term::App { fun, .. } => {
                 let infer_u = |env: &Env, locals: &[(Usage, Term)]| -> u32 {
                     if let Ok(s_ty) = infer_with_locals(env, locals, ty)
-                        && let Ok(Term::Sort(s)) = whnf(env, &s_ty, EXPORT_WHNF_FUEL)
+                        && let Term::Sort(s) = whnf_unwrap_erased_ty(env, &s_ty)
                     {
                         if s.is_prop() { 0 } else { s.level() }
                     } else {
@@ -3046,8 +3069,7 @@ impl<'a> TermExporter<'a> {
                 } else if let Ok(mut ty) = infer_with_locals(self.env, &self.locals, term) {
                     let mut rem = applied;
                     while rem > 0 {
-                        let tw =
-                            whnf(self.env, &ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
+                        let tw = whnf_unwrap_erased_ty(self.env, &ty);
                         if let Term::Pi { ref body_ty, .. } = tw {
                             ty = (**body_ty).clone();
                             rem -= 1;
@@ -3056,7 +3078,7 @@ impl<'a> TermExporter<'a> {
                         }
                     }
                     if rem == 0
-                        && let Ok(Term::Sort(s)) = whnf(self.env, &ty, EXPORT_WHNF_FUEL)
+                        && let Term::Sort(s) = whnf_unwrap_erased_ty(self.env, &ty)
                     {
                         Ok(if s.is_prop() { 0 } else { s.level() })
                     } else {
@@ -3079,7 +3101,7 @@ impl<'a> TermExporter<'a> {
                 if let Ok(mut ty) = infer_with_locals(self.env, &self.locals, term) {
                     let mut rem = applied;
                     while rem > 0 {
-                        let tw = whnf(self.env, &ty, EXPORT_WHNF_FUEL).unwrap_or(ty);
+                        let tw = whnf_unwrap_erased_ty(self.env, &ty);
                         if let Term::Pi { ref body_ty, .. } = tw {
                             ty = (**body_ty).clone();
                             rem -= 1;
@@ -3087,7 +3109,7 @@ impl<'a> TermExporter<'a> {
                             return Ok(0);
                         }
                     }
-                    if let Ok(Term::Sort(s)) = whnf(self.env, &ty, EXPORT_WHNF_FUEL) {
+                    if let Term::Sort(s) = whnf_unwrap_erased_ty(self.env, &ty) {
                         return Ok(if s.is_prop() { 0 } else { s.level() });
                     }
                 }
@@ -3097,8 +3119,8 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Reject passing or annotating a promoted higher-universe inductive where Lean 4 pins a lower
-    /// fixed `Type u` (`R15-S4-01`, `R16-HB-08`, `R17-S4-02`). Zero-cost fast path when
-    /// `self.promoted_levels` is empty.
+    /// fixed `Type u` (`R15-S4-01`, `R16-HB-08`, `R17-S4-02`, `R3H-HA-01`). Zero-cost fast path
+    /// when `self.promoted_levels` is empty.
     fn check_no_promoted_universe_clash(
         &mut self,
         expected_ty: &Term,
@@ -3112,8 +3134,7 @@ impl<'a> TermExporter<'a> {
         if depth >= MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
-        let exp_w =
-            whnf(self.env, expected_ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| expected_ty.clone());
+        let exp_w = whnf_unwrap_erased_ty(self.env, expected_ty);
         match exp_w {
             Term::Sort(s) if !s.is_prop() => {
                 let u_exp = s.level();
@@ -3249,12 +3270,13 @@ impl<'a> TermExporter<'a> {
                     if w != *expr {
                         self.check_no_promoted_universe_clash(&exp_w, &w, depth + 1)?;
                     } else {
-                        // Blocked `App` expected to have a `Pi(..., Type u)` type (`R17-S4-02`):
-                        // peel `exp_w`'s `Pi` arity and check effective Lean codomain universe!
+                        // Blocked `App` expected to have a `Pi(..., Type u)` type (`R17-S4-02`,
+                        // `R3H-HA-01`): peel `exp_w`'s `Pi` arity (and erased `LazyTy`/`BorrowTy`)
+                        // and check effective Lean codomain universe!
                         let mut arity = 0usize;
                         let mut cur_e = exp_w.clone();
-                        while let Ok(Term::Pi { ref body_ty, .. }) =
-                            whnf(self.env, &cur_e, EXPORT_WHNF_FUEL)
+                        while let Term::Pi { ref body_ty, .. } =
+                            whnf_unwrap_erased_ty(self.env, &cur_e)
                         {
                             arity += 1;
                             cur_e = (**body_ty).clone();
@@ -3262,7 +3284,7 @@ impl<'a> TermExporter<'a> {
                                 break;
                             }
                         }
-                        if let Ok(Term::Sort(s)) = whnf(self.env, &cur_e, EXPORT_WHNF_FUEL)
+                        if let Term::Sort(s) = whnf_unwrap_erased_ty(self.env, &cur_e)
                             && !s.is_prop()
                         {
                             let u_act =
@@ -3632,13 +3654,12 @@ impl<'a> TermExporter<'a> {
                 if !self.promoted_levels.is_empty()
                     && let Ok(t_sort) = infer_with_locals(self.env, &self.locals, then_br)
                 {
-                    // Strip leading `Pi` binders from `t_sort` so `If` returning `Pi(..., Type u)`
-                    // (e.g. `(:if $b (:lam (~T) NonUnif) (:lam (~T) :U64))`) also detects mixed
-                    // promoted Lean universes (`R17-S4-03`)!
+                    // Strip leading `Pi` binders (and erased `LazyTy`/`BorrowTy` wrappers) from
+                    // `t_sort` so `If` returning `Pi(..., Type u)` or `(:Lazy (:Type u))` also
+                    // detects mixed promoted Lean universes (`R17-S4-03`, `R3H-HA-01`)!
                     let mut arity = 0usize;
                     let mut cur_s = t_sort;
-                    while let Ok(Term::Pi { ref body_ty, .. }) =
-                        whnf(self.env, &cur_s, EXPORT_WHNF_FUEL)
+                    while let Term::Pi { ref body_ty, .. } = whnf_unwrap_erased_ty(self.env, &cur_s)
                     {
                         arity += 1;
                         cur_s = (**body_ty).clone();
@@ -3646,7 +3667,7 @@ impl<'a> TermExporter<'a> {
                             break;
                         }
                     }
-                    if let Ok(Term::Sort(s)) = whnf(self.env, &cur_s, EXPORT_WHNF_FUEL)
+                    if let Term::Sort(s) = whnf_unwrap_erased_ty(self.env, &cur_s)
                         && !s.is_prop()
                     {
                         let u1 =
@@ -4791,40 +4812,58 @@ pub fn export_resolved_object_to_lean(
         }
     }
 
-    // 4. Fixed-point propagation: skip any slot depending on a skipped or missing slot.
+    // 4. `O(V + E)` reverse-adjacency worklist propagation (`R3H-HC-04`): skip any slot with a
+    //    non-inductive self-reference, an unresolved external dep, or a transitive dep on a
+    //    skipped slot (replacing the previous `O(N^2)` fixed-point scan).
     let all_slot_names: BTreeSet<String> = obj.slots.keys().map(SlotPath::env_symbol).collect();
-    loop {
-        let mut newly_skipped = Vec::new();
-        for (sym, deps) in &slot_deps {
-            if skipped.contains_key(sym) {
+    let mut rev_deps: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut skip_queue: VecDeque<String> = skipped.keys().cloned().collect();
+    for (sym, deps) in &slot_deps {
+        if skipped.contains_key(sym) {
+            continue;
+        }
+        let mut initial_reason: Option<String> = None;
+        for dep in deps {
+            if dep == sym {
+                // Self-reference is allowed ONLY for `DataDecl` (recursive inductive).
+                let sp = SlotPath::from_dotted(sym);
+                if !matches!(obj.slots.get(&sp), Some(ResolvedSlot::DataDecl { .. })) {
+                    initial_reason = Some(format!("non-inductive self-reference '{dep}'"));
+                    break;
+                }
                 continue;
             }
+            if !all_slot_names.contains(dep) {
+                initial_reason = Some(format!("unresolved external slot '{dep}'"));
+                break;
+            }
+            if skipped.contains_key(dep) {
+                initial_reason = Some(format!("depends on skipped slot '{dep}'"));
+                break;
+            }
+        }
+        if let Some(reason) = initial_reason {
+            skipped.insert(sym.clone(), reason);
+            skip_queue.push_back(sym.clone());
+        } else {
             for dep in deps {
-                if dep == sym {
-                    // Self-reference is allowed ONLY for `DataDecl` (recursive inductive).
-                    let sp = SlotPath::from_dotted(sym);
-                    if !matches!(obj.slots.get(&sp), Some(ResolvedSlot::DataDecl { .. })) {
-                        newly_skipped
-                            .push((sym.clone(), format!("non-inductive self-reference '{dep}'")));
-                        break;
-                    }
-                    continue;
-                }
-                if !all_slot_names.contains(dep) {
-                    newly_skipped.push((sym.clone(), format!("unresolved external slot '{dep}'")));
-                    break;
-                }
-                if skipped.contains_key(dep) {
-                    newly_skipped.push((sym.clone(), format!("depends on skipped slot '{dep}'")));
-                    break;
+                if dep != sym {
+                    rev_deps.entry(dep.as_str()).or_default().push(sym.as_str());
                 }
             }
         }
-        if newly_skipped.is_empty() {
-            break;
-        }
-        for (sym, reason) in newly_skipped {
-            skipped.insert(sym, reason);
+    }
+    while let Some(bad) = skip_queue.pop_front() {
+        if let Some(dependents) = rev_deps.get(bad.as_str()) {
+            for &dependent in dependents {
+                if !skipped.contains_key(dependent) {
+                    skipped.insert(
+                        dependent.to_string(),
+                        format!("depends on skipped slot '{bad}'"),
+                    );
+                    skip_queue.push_back(dependent.to_string());
+                }
+            }
         }
     }
 
@@ -8082,5 +8121,123 @@ mod tests {
             "R3V-S4-02 negative control: `q_u64` must still be emitted"
         );
         maybe_dump_lean("audit_r3v_3_ret_idx_and_quot.lean", &exp.lean_source);
+    }
+
+    #[test]
+    fn audit_r3h_ha_01_and_hc_04_erased_lazy_borrow_guards_and_linear_skip_worklist() {
+        use glam_eval::std_eval_env;
+        use glam_obj::{CheckCache, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        // 1. `R3H-HA-01`: Erased `LazyTy` / `BorrowTy` wrappers must NOT bypass promoted-universe
+        //    or `Comp`/`Borrow`->`Prop` checks across slot defs, `Term::If`, ctor `ret_indices`,
+        //    or `Term::App` (`(:& (:Comp 0))`), while valid `(:lazy :U64)` and `(:Lazy (:Comp 0))`
+        //    rewritten to `Prop` export cleanly to valid Lean 4.37.1!
+        let src = r#"(:tx
+          (:data NonUnif ((~A : (:Type 0)))
+            (Leaf ($x : ~A))
+            (Nest ($sub : (. (:sigma ($x : ~A) ~A)))))
+          (:introduce lazy_bad : (:Lazy (:Type 0)) =
+            (:lazy (:Data NonUnif :U64)))
+          (:introduce if_lazy_bad : (:pi (($b : :Bool)) (:Lazy (:Type 0))) =
+            (:lam (($b : :Bool))
+              (:if $b (:lazy (:Data NonUnif :U64)) (:lazy :U64))))
+          (:data BadLazyIdx () : ((~T : (:Lazy (:Type 0))))
+            (Mk : ((:lazy (:Data ^NonUnif :U64)))))
+          (:introduce take_bcomp : (:pi ((&T : (:& (:Comp 0)))) :U64) =
+            (:lam ((&T : (:& (:Comp 0)))) 0))
+          (:introduce bad_bcomp_thm :
+            (:Eq :U64
+              (:borrow (:pi (($u : (:& :U64))) (:Eq :U64 0 0)) &b (!t $v) (take_bcomp &b) $v)
+              (:borrow (:pi (($u : (:& :U64))) (:Eq :U64 0 0)) &b (!t $v) (take_bcomp &b) $v)) =
+            (:refl :U64
+              (:borrow (:pi (($u : (:& :U64))) (:Eq :U64 0 0)) &b (!t $v) (take_bcomp &b) $v)))
+          (:introduce lazy_u64 : (:Lazy (:Type 0)) = (:lazy :U64))
+          (:introduce lazy_prop : (:Lazy :Prop) = (:lazy (:Eq :U64 0 0)))
+          (:introduce ok_bcomp_thm :
+            (:Eq :U64
+              (:borrow (:pi (($u : :U64)) :U64) &b (!t $v) (take_bcomp &b) $v)
+              (:borrow (:pi (($u : :U64)) :U64) &b (!t $v) (take_bcomp &b) $v)) =
+            (:refl :U64
+              (:borrow (:pi (($u : :U64)) :U64) &b (!t $v) (take_bcomp &b) $v)))
+        )"#;
+        let doc = parse_tx_sexpr(src).expect("parse R3H-HA-01");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check R3H-HA-01");
+        let exp = export_resolved_object_to_lean(&rep.resolved, "audit_r3h_3/lazy_borrow_guards");
+
+        for bad in ["lazy_bad", "if_lazy_bad", "BadLazyIdx", "bad_bcomp_thm"] {
+            assert!(
+                exp.skipped_slots.iter().any(|(k, _)| k == bad),
+                "R3H-HA-01: `{bad}` MUST fail closed into skipped_slots; skipped={:?}",
+                exp.skipped_slots
+            );
+            assert!(
+                !exp.lean_source
+                    .contains(&format!("inductive {}", slot_lean_name(bad)))
+                    && !exp
+                        .lean_source
+                        .contains(&format!("def {}", slot_lean_name(bad)))
+                    && !exp
+                        .lean_source
+                        .contains(&format!("theorem {}", slot_lean_name(bad))),
+                "R3H-HA-01: skipped `{bad}` must not be emitted:\n{}",
+                exp.lean_source
+            );
+        }
+        assert!(
+            exp.lean_source
+                .contains(&format!("def {} : Type", slot_lean_name("lazy_u64"))),
+            "R3H-HA-01 negative control: `lazy_u64` must still export cleanly:\n{}",
+            exp.lean_source
+        );
+        assert!(
+            exp.lean_source
+                .contains(&format!("def {} : Prop", slot_lean_name("lazy_prop"))),
+            "R3H-HA-01 negative control: `lazy_prop` (:Lazy :Prop) must export cleanly:\n{}",
+            exp.lean_source
+        );
+        assert!(
+            exp.lean_source
+                .contains(&format!("theorem {}", slot_lean_name("ok_bcomp_thm"))),
+            "R3H-HA-01 negative control: `ok_bcomp_thm` applying `take_bcomp` to `:U64` must still export cleanly:\n{}",
+            exp.lean_source
+        );
+        maybe_dump_lean("audit_r3h_3_lazy_borrow_guards.lean", &exp.lean_source);
+
+        // 2. `R3H-HC-04`: `O(V + E)` skip-propagation worklist on a 1,500-slot linear dependency
+        //    chain rooted at an unexportable `:Dir` slot must skip all 1,500 slots in << 1.5s!
+        let mut chain_src = String::from("(:tx\n  (:introduce s0 : :Dir = (:dir-empty))\n");
+        for i in 1..1500 {
+            chain_src.push_str(&format!("  (:introduce s{i} : :Dir = s{})\n", i - 1));
+        }
+        chain_src.push_str("  (:introduce ok_leaf : :U64 = 7)\n)");
+        let cdoc = parse_tx_sexpr(&chain_src).expect("parse HC-04 chain");
+        let mut cstore = SpecStore::new();
+        let croot = cstore.insert(SpecNode {
+            parents: cdoc.delta.add_parents,
+            clauses: cdoc.delta.clauses,
+        });
+        let cobj = glam_obj::resolve_object(&mut cstore, croot).expect("resolve HC-04 chain");
+        let t0 = std::time::Instant::now();
+        let cexp = export_resolved_object_to_lean(&cobj, "audit_r3h_3/skip_worklist");
+        assert_eq!(
+            cexp.skipped_slots.len(),
+            1500,
+            "R3H-HC-04: all 1,500 :Dir-chain slots must be skipped"
+        );
+        assert!(
+            cexp.exported_terms.iter().any(|s| s == "ok_leaf"),
+            "R3H-HC-04: independent `ok_leaf` must still export"
+        );
+        assert!(
+            t0.elapsed().as_secs_f64() < 1.5,
+            "R3H-HC-04: 1,500-slot skip propagation must be O(V+E), took {:?}",
+            t0.elapsed()
+        );
     }
 }

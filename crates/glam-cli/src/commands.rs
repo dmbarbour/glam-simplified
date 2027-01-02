@@ -1,7 +1,6 @@
 //! CLI command dispatcher shared by one-shot `glam` invocations, `conf.cli.*` macros,
 //! composable multi-layer `-p`/`-u` flavors, and the warm interactive `glam shell`.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +15,7 @@ use glam_eval::EvalConfig;
 use glam_hash::{ContentHash, NodeKind};
 use glam_obj::{
     ClauseKind, ObjTerm, ResolvedObject, ResolvedSlot, SlotBody, SlotClause, SlotPath, SpecDelta,
-    blast_radius, parse_tx_sexpr, print_resolved_object, print_resolved_slot,
+    blast_radius, parse_tx_sexpr, print_resolved_object, print_resolved_slot_in_object,
 };
 
 use crate::http_client::{RemoteRefStatus, fetch_remote_ref};
@@ -1404,12 +1403,11 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
     if src_mode {
         if let Some(slot_arg) = slot_arg {
-            let sp = SlotPath::new(slot_arg.split('.'));
-            let Some(slot) = obj.slots.get(&sp) else {
+            let sp = SlotPath::from_dotted(slot_arg);
+            let Some(rendered) = print_resolved_slot_in_object(&obj, &sp) else {
                 return Err(format!("slot '{slot_arg}' not found in {proj}/{ref_name}"));
             };
-            let known: BTreeSet<SlotPath> = obj.slots.keys().cloned().collect();
-            println!("{}", print_resolved_slot(&sp, slot, &known));
+            println!("{rendered}");
         } else {
             println!("{}", print_resolved_object(&obj));
         }
@@ -1421,7 +1419,7 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .and_then(|(lbl, u)| get_str_slot(&u, &["conf", "view", "asm_regs"]).map(|s| (lbl, s)));
 
     if let Some(slot_arg) = slot_arg {
-        let sp = SlotPath::new(slot_arg.split('.'));
+        let sp = SlotPath::from_dotted(slot_arg);
         let Some(slot) = obj.slots.get(&sp) else {
             return Err(format!("slot '{slot_arg}' not found in {proj}/{ref_name}"));
         };
@@ -1619,7 +1617,7 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             let obj = db
                 .resolve_spec(&resolved.root_spec_cas)
                 .map_err(|e| e.to_string())?;
-            let sp = SlotPath::new(slot_str.split('.'));
+            let sp = SlotPath::from_dotted(slot_str);
             let slot = obj
                 .slots
                 .get(&sp)
@@ -1659,7 +1657,7 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             let obj = db
                 .resolve_spec(&resolved.root_spec_cas)
                 .map_err(|e| e.to_string())?;
-            let sp = SlotPath::new(slot_str.split('.'));
+            let sp = SlotPath::from_dotted(slot_str);
             let (iface_deps, impl_deps) = blast_radius(&obj, &sp);
             let if_s: Vec<String> = iface_deps.iter().map(SlotPath::to_dotted).collect();
             let im_s: Vec<String> = impl_deps.iter().map(SlotPath::to_dotted).collect();
@@ -1691,7 +1689,7 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 .check_spec(&resolved.root_spec_cas, &resolved.project_label, None)
                 .map_err(|e| e.to_string())?
                 .resolved;
-            let sp = SlotPath::new(slot_str.split('.'));
+            let sp = SlotPath::from_dotted(slot_str);
             let mut cfg = glam_obj::AutoParConfig::default();
             if let Some(t) = threshold {
                 cfg.par_cost_threshold = t;
@@ -2942,7 +2940,7 @@ fn cmd_serve(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn parse_slot_arg(arg: Option<&String>) -> Result<SlotPath, String> {
     let s = arg.ok_or("missing slot path (e.g. abi.stack_align)")?;
-    Ok(SlotPath::new(s.split('.')))
+    Ok(SlotPath::from_dotted(s))
 }
 
 fn get_str_slot(obj: &ResolvedObject, segs: &[&str]) -> Option<String> {

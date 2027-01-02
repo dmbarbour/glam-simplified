@@ -6055,6 +6055,107 @@ fn fmt_term_shifted(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn print_single_slot_in_env(
+    obj: &ResolvedObject,
+    p: &SlotPath,
+    slot: &ResolvedSlot,
+    known: &BTreeSet<SlotPath>,
+    known_data: &BTreeMap<String, Vec<CtorDecl>>,
+    print_env: &mut glam_kernel::Env,
+    decl_cache: &mut crate::cache::SlotDeclCache,
+) -> String {
+    // Collect any non-alias `ReadDep::Impl`s unfolded by this slot so `Term::Match` scrutinee
+    // inference unfolds `(:unfold tag)` cleanly when printing (`R9-S2-08`, `R3H-HA-02`).
+    let mut slot_impls: BTreeSet<SlotPath> = BTreeSet::new();
+    match slot {
+        ResolvedSlot::Abstract { impl_deps, .. }
+        | ResolvedSlot::DataDecl { impl_deps, .. }
+        | ResolvedSlot::StructDecl { impl_deps, .. } => {
+            slot_impls.extend(impl_deps.iter().cloned());
+        }
+        ResolvedSlot::Term { layers, .. } => {
+            for l in layers {
+                for d in &l.deps {
+                    if let ReadDep::Impl { path: dp, .. } = d {
+                        slot_impls.insert(dp.clone());
+                    }
+                }
+            }
+        }
+    }
+    let needs_unfold_env = slot_impls.iter().any(|dp| {
+        matches!(
+            obj.slots.get(dp),
+            Some(ResolvedSlot::Term { contract, .. })
+                if !crate::infer::is_type_alias_contract(contract)
+        )
+    });
+    let mut slot_guard;
+    let slot_env_mut: &mut glam_kernel::Env = if needs_unfold_env {
+        let mut guard = crate::cache::EnvOverlayGuard::new(print_env);
+        let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
+        let mut stack: Vec<SlotPath> = slot_impls.into_iter().collect();
+        while let Some(dp) = stack.pop() {
+            if !visited.insert(dp.clone()) {
+                continue;
+            }
+            if let Some(ResolvedSlot::Term {
+                contract, layers, ..
+            }) = obj.slots.get(&dp)
+            {
+                for l in layers {
+                    for d in &l.deps {
+                        if let ReadDep::Impl { path: sub, .. } = d
+                            && !visited.contains(sub)
+                        {
+                            stack.push(sub.clone());
+                        }
+                    }
+                }
+                decl_cache.insert_transparent(&mut guard, &dp, contract, layers);
+            }
+        }
+        slot_guard = guard;
+        slot_guard.env_mut()
+    } else {
+        print_env
+    };
+    let lookup = PrintLookup {
+        data: known_data,
+        env: None,
+        own_schema: None,
+        shift_carets: None,
+    };
+    print_resolved_slot_with_data(
+        p,
+        slot,
+        known,
+        &lookup,
+        Some(slot_env_mut),
+        Some(obj),
+        decl_cache,
+    )
+}
+
+/// Render a single slot from `obj` into lossless canonical S-expression source with full schema,
+/// environment, and multi-layer `@prior` context (`glam view --src <slot>`, `R3H-HA-02`).
+pub fn print_resolved_slot_in_object(obj: &ResolvedObject, path: &SlotPath) -> Option<String> {
+    let slot = obj.slots.get(path)?;
+    let known: BTreeSet<SlotPath> = obj.slots.keys().cloned().collect();
+    let (mut print_env, known_data) = build_print_env_and_data(obj);
+    let mut decl_cache = crate::cache::SlotDeclCache::default();
+    Some(print_single_slot_in_env(
+        obj,
+        path,
+        slot,
+        &known,
+        &known_data,
+        &mut print_env,
+        &mut decl_cache,
+    ))
+}
+
 /// Render an entire `ResolvedObject` into lossless canonical S-expression source (`glam view --src`).
 pub fn print_resolved_object(obj: &ResolvedObject) -> String {
     let known: BTreeSet<SlotPath> = obj.slots.keys().cloned().collect();
@@ -6062,75 +6163,13 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
     let mut decl_cache = crate::cache::SlotDeclCache::default();
     let mut lines = Vec::new();
     for (p, slot) in &obj.slots {
-        // Collect any non-alias `ReadDep::Impl`s unfolded by this slot so `Term::Match` scrutinee
-        // inference unfolds `(:unfold tag)` cleanly when printing (`R9-S2-08`).
-        let mut slot_impls: BTreeSet<SlotPath> = BTreeSet::new();
-        match slot {
-            ResolvedSlot::Abstract { impl_deps, .. }
-            | ResolvedSlot::DataDecl { impl_deps, .. }
-            | ResolvedSlot::StructDecl { impl_deps, .. } => {
-                slot_impls.extend(impl_deps.iter().cloned());
-            }
-            ResolvedSlot::Term { layers, .. } => {
-                for l in layers {
-                    for d in &l.deps {
-                        if let ReadDep::Impl { path: dp, .. } = d {
-                            slot_impls.insert(dp.clone());
-                        }
-                    }
-                }
-            }
-        }
-        let needs_unfold_env = slot_impls.iter().any(|dp| {
-            matches!(
-                obj.slots.get(dp),
-                Some(ResolvedSlot::Term { contract, .. })
-                    if !crate::infer::is_type_alias_contract(contract)
-            )
-        });
-        let mut slot_guard;
-        let slot_env_mut: &mut glam_kernel::Env = if needs_unfold_env {
-            let mut guard = crate::cache::EnvOverlayGuard::new(&mut print_env);
-            let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
-            let mut stack: Vec<SlotPath> = slot_impls.into_iter().collect();
-            while let Some(dp) = stack.pop() {
-                if !visited.insert(dp.clone()) {
-                    continue;
-                }
-                if let Some(ResolvedSlot::Term {
-                    contract, layers, ..
-                }) = obj.slots.get(&dp)
-                {
-                    for l in layers {
-                        for d in &l.deps {
-                            if let ReadDep::Impl { path: sub, .. } = d
-                                && !visited.contains(sub)
-                            {
-                                stack.push(sub.clone());
-                            }
-                        }
-                    }
-                    decl_cache.insert_transparent(&mut guard, &dp, contract, layers);
-                }
-            }
-            slot_guard = guard;
-            slot_guard.env_mut()
-        } else {
-            &mut print_env
-        };
-        let lookup = PrintLookup {
-            data: &known_data,
-            env: None,
-            own_schema: None,
-            shift_carets: None,
-        };
-        lines.push(print_resolved_slot_with_data(
+        lines.push(print_single_slot_in_env(
+            obj,
             p,
             slot,
             &known,
-            &lookup,
-            Some(slot_env_mut),
-            Some(obj),
+            &known_data,
+            &mut print_env,
             &mut decl_cache,
         ));
     }

@@ -52,7 +52,7 @@ pub use resolve::{ResolvedObject, ResolvedSlot, SlotLayer, resolve_object};
 pub use sexpr::{
     MutantExpect, MutantSpec, Sexpr, SexprError, TxDocument, parse_delta_sexpr, parse_mutant_sexpr,
     parse_sexprs, parse_term_sexpr, parse_tx_sexpr, print_resolved_object, print_resolved_slot,
-    print_term,
+    print_resolved_slot_in_object, print_term,
 };
 pub use spec::{
     ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta, SpecNode, SpecStore,
@@ -12853,5 +12853,71 @@ mod tests {
                 "R3H-HC-03b: expected ResourceLimitExceeded, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn audit_r3h_ha_02_print_resolved_slot_in_object_lossless() {
+        let mut store = SpecStore::new();
+        let d0 = parse_tx_sexpr(
+            r#"(:tx
+              (:data Opt () (None) (Some ($x : :U64)))
+              (:struct Pair (a : :U64) (b : :U64))
+              (:introduce mk : Opt = (:ctor Opt.Some 10))
+              (:introduce f : (:pi (($o : Opt) ($p : Pair)) :U64) =
+                (:lam (($o : Opt) ($p : Pair))
+                  (:match $o Opt :U64
+                    (:arm None () (:proj $p b))
+                    (:arm Some ($x) (:u64.add.wrap $x (:proj $p a))))))
+              (:introduce . : :U64 = 42))"#,
+        )
+        .expect("parse base");
+        let h0 = store.insert(SpecNode {
+            parents: d0.delta.add_parents,
+            clauses: d0.delta.clauses,
+        });
+        let d1 = parse_tx_sexpr(
+            r#"(:tx
+              (:override f =
+                (:lam (($o : Opt) ($p : Pair))
+                  (:u64.add.wrap (_f $o $p) 1))))"#,
+        )
+        .expect("parse override");
+        let h1 = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(h0)],
+            clauses: d1.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), h1).expect("check");
+
+        let mk_src = print_resolved_slot_in_object(&rep.resolved, &SlotPath::single("mk"))
+            .expect("print mk");
+        assert!(
+            mk_src.contains("Opt.Some") && !mk_src.contains("Ctor"),
+            "R3H-HA-02: mk must render real ctor name, got:\n{mk_src}"
+        );
+        let f_src =
+            print_resolved_slot_in_object(&rep.resolved, &SlotPath::single("f")).expect("print f");
+        assert!(
+            f_src.contains("Opt")
+                && f_src.contains("(:arm None")
+                && f_src.contains("(:arm Some")
+                && !f_src.contains("<Data>")
+                && !f_src.contains("(:arm Arm"),
+            "R3H-HA-02: f must render lossless schema/arm/override names, got:\n{f_src}"
+        );
+        // Re-parse printed `f` alongside `Opt` and `Pair` to prove lossless roundtrip!
+        let opt_src = print_resolved_slot_in_object(&rep.resolved, &SlotPath::single("Opt"))
+            .expect("print Opt");
+        let pair_src = print_resolved_slot_in_object(&rep.resolved, &SlotPath::single("Pair"))
+            .expect("print Pair");
+        let root_src = print_resolved_slot_in_object(&rep.resolved, &SlotPath::from_dotted("."))
+            .expect("print root `.`");
+        let re_src = format!("(:tx\n{opt_src}\n{pair_src}\n{mk_src}\n{f_src}\n{root_src}\n)");
+        let re_doc = parse_tx_sexpr(&re_src).expect("re-parse single-slot printed sources");
+        let h_re = store.insert(SpecNode {
+            parents: re_doc.delta.add_parents,
+            clauses: re_doc.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_re)
+            .expect("R3H-HA-02: single-slot printed sources must round-trip through check_object");
     }
 }
