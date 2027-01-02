@@ -50,7 +50,8 @@
         (^logic.vcons
           (^logic.vc "x86_abi_align_ge16_pow2" ^logic.pnil
             (:if (:bool.and (:u64.le 16 ^abi.stack_align)
-                       (:u64.eq (:u64.and ^abi.stack_align (:u64.sub.wrap ^abi.stack_align 1)) 0))
+                   (:bool.and (:u64.le ^abi.stack_align 64)
+                     (:u64.eq (:u64.and ^abi.stack_align (:u64.sub.wrap ^abi.stack_align 1)) 0)))
               ^logic.true
               ^logic.false))
           ^logic.vnil)))
@@ -69,9 +70,12 @@
                   (open_frames (^logic.add (:proj $st open_frames) (^logic.const 1))))
                 $path
                 (^logic.vcons
-                  (^logic.vc "x86_sub_rsp_preserves_align16" $path
-                    (^logic.aligned $new_rsp 16))
-                  $vcs)))))))
+                  (^logic.vc "x86_sub_rsp_imm8_signed_range" $path
+                    (^logic.ult (^logic.const $n64) (^logic.const 128)))
+                  (^logic.vcons
+                    (^logic.vc "x86_sub_rsp_preserves_align16" $path
+                      (^logic.aligned $new_rsp 16))
+                    $vcs))))))))
 
     (:introduce add_rsp_u8 : (:-> (! ^X86Cursor) ($ :U8) ^X86Cursor) =
       (:lam ((!c : ^X86Cursor) ($n : :U8))
@@ -84,7 +88,10 @@
                   (rsp (^logic.add (:proj $st rsp) (^logic.const $n64)))
                   (open_frames (^logic.sub (:proj $st open_frames) (^logic.const 1))))
                 $path
-                $vcs))))))
+                (^logic.vcons
+                  (^logic.vc "x86_add_rsp_imm8_signed_range" $path
+                    (^logic.ult (^logic.const $n64) (^logic.const 128)))
+                  $vcs)))))))
 
     ; `mov [rsp], rbp` (`48 89 2c 24`): stores `rbp` into SMT Array `mem[rsp]` & asserts stack alignment!
     (:introduce save_rbp_rsp : (:-> (! ^X86Cursor) ^X86Cursor) =

@@ -322,5 +322,54 @@ fn stress_test_11_gadt_compiler_staging_and_rv64i() {
         "RV64I ELF64 arith_ast(14, 12) must exit 86!"
     );
 
+    // 7. `R1V-S4-06` negative checks:
+    //    (a) `LitU64 3000` overflows RV64I signed 12-bit `addi` immediate -> MUST fail verify!
+    run_glam(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "gadt_comp/head",
+            "-e",
+            "(:override arith_ast = (:ctor Ast.LitU64 3000))",
+            "-m",
+            "override arith_ast with out-of-range imm12 literal 3000",
+        ],
+    );
+    let out_imm12 = Command::new(glam_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["verify", "gadt_comp/head", "--json"])
+        .output()
+        .expect("spawn glam verify");
+    assert!(
+        !out_imm12.status.success(),
+        "R1V-S4-06: LitU64 3000 must fail lit_u64_fits_imm12 VC"
+    );
+
+    //    (b) `IfE` (branching `poly_ast`) MUST fail straight-line verification (`straight_line_only_if_unverified`)!
+    run_glam(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "gadt_comp/head",
+            "-e",
+            "(:override arith_ast = poly_ast)",
+            "-m",
+            "override arith_ast with branching poly_ast",
+        ],
+    );
+    let out_if = Command::new(glam_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["verify", "gadt_comp/head", "--json"])
+        .output()
+        .expect("spawn glam verify");
+    assert!(
+        !out_if.status.success(),
+        "R1V-S4-06: branching IfE AST must fail straight-line verification instead of falsely verifying!"
+    );
+
     let _ = fs::remove_dir_all(&home);
 }

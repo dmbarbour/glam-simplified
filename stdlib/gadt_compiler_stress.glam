@@ -55,7 +55,7 @@
     (Mul      ($l : (. (:ctor ^AstTy.TU64))) ($r : (. (:ctor ^AstTy.TU64))) : ((:ctor ^AstTy.TU64)))
     (EqU64    ($l : (. (:ctor ^AstTy.TU64))) ($r : (. (:ctor ^AstTy.TU64))) : ((:ctor ^AstTy.TBool)))
     (LtU64    ($l : (. (:ctor ^AstTy.TU64))) ($r : (. (:ctor ^AstTy.TU64))) : ((:ctor ^AstTy.TBool)))
-    (IfE      (~t : ^AstTy) ($c : (. (:ctor ^AstTy.TBool))) ($th : (. ~t)) ($el : (. ~t)) : (~t)))
+    (IfE      ($t : ^AstTy) ($c : (. (:ctor ^AstTy.TBool))) ($th : (. $t)) ($el : (. $t)) : ($t)))
 
   ; ---------------------------------------------------------------------------
   ; 2. Pure GADT Concrete Interpreter & Symbolic QF_ABV Denotation
@@ -90,10 +90,10 @@
             (:u64.lt
               ($self (:ctor AstTy.TU64) $l $x $y)
               ($self (:ctor AstTy.TU64) $r $x $y)))
-          (:arm IfE (~u $c $th $el)
+          (:arm IfE ($u $c $th $el)
             (:if ($self (:ctor AstTy.TBool) $c $x $y)
-              ($self ~u $th $x $y)
-              ($self ~u $el $x $y)))))))
+              ($self $u $th $x $y)
+              ($self $u $el $x $y)))))))
 
   (:introduce sym_eval :
     (:pi ((~t : AstTy) ($e : (:Data Ast ~t)) ($sx : Expr) ($sy : Expr)) (sym_interp ~t)) =
@@ -125,8 +125,13 @@
             (logic.ult
               ($self (:ctor AstTy.TU64) $l $sx $sy)
               ($self (:ctor AstTy.TU64) $r $sx $sy)))
-          (:arm IfE (~u $c $th $el)
-            ($self ~u $th $sx $sy))))))
+          ; `R1V-S4-06`: `stdlib/logic.glam` models straight-line `QF_ABV` without `ite`, so `IfE`
+          ; MUST NOT pretend to equal `$th`: return an explicit unverified symbolic marker (paired
+          ; with `rv64.emit_if_join`'s failing VC so `IfE` cannot vacuously verify!).
+          (:arm IfE ($u $c $th $el)
+            (:match $u AstTy (:motive (~ui) (sym_interp ~ui))
+              (:arm TU64 () (logic.sym "gadt.unverified.if_expr"))
+              (:arm TBool () logic.false)))))))
 
   ; ---------------------------------------------------------------------------
   ; 3. Static GADT Programs + Phase T4 Staging Entrypoints
@@ -339,7 +344,10 @@
               (:bytes.push-le.u32 !buf (enc_addi 5u32 0u32 (:u64.cast.i32 $n)))
               (:with ^Rv64State $st (t0 (^logic.const $n)))
               $path
-              $vcs)))))
+              (^logic.vcons
+                (^logic.vc "gadt_rv64::lit_u64_fits_imm12" $path
+                  (^logic.ult (^logic.const $n) (^logic.const 2048)))
+                $vcs))))))
 
     (:introduce emit_coeff : (:-> ($ :U64) (! ^Rv64Cursor) ^Rv64Cursor) =
       (:lam (($idx : :U64) (!c : ^Rv64Cursor))
@@ -482,13 +490,27 @@
       (:lam (($th_bytes : :Bytes) ($el_bytes : :Bytes) (!c : ^Rv64Cursor))
         (:match !c ^Rv64Cursor ^Rv64Cursor
           (:arm MkRv64Cursor (!buf $st $path $vcs)
-            (:let* (($th_off : :I32 (:u64.cast.i32 (:u64.add.wrap (:bytes.len $th_bytes) 8)))
-                    ($el_off : :I32 (:u64.cast.i32 (:u64.add.wrap (:bytes.len $el_bytes) 4)))
+            (:let* (($th_len : :U64 (:u64.add.wrap (:bytes.len $th_bytes) 8))
+                    ($el_len : :U64 (:u64.add.wrap (:bytes.len $el_bytes) 4))
+                    ($th_off : :I32 (:u64.cast.i32 $th_len))
+                    ($el_off : :I32 (:u64.cast.i32 $el_len))
                     (!b1     : :Bytes (:bytes.push-le.u32 !buf (enc_beqz 5u32 $th_off)))
                     (!b2     : :Bytes (:bytes.concat !b1 $th_bytes))
                     (!b3     : :Bytes (:bytes.push-le.u32 !b2 (enc_jal 0u32 $el_off)))
                     (!b4     : :Bytes (:bytes.concat !b3 $el_bytes)))
-              (:ctor ^Rv64Cursor.MkRv64Cursor !b4 $st $path $vcs))))))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                !b4
+                (:with ^Rv64State $st (t0 (^logic.sym "rv64.if.join.t0")))
+                $path
+                (^logic.vcons
+                  (^logic.vc "gadt_rv64::if_branch_offset_fits_btype" $path
+                    (^logic.ult (^logic.const $th_len) (^logic.const 4096)))
+                  (^logic.vcons
+                    (^logic.vc "gadt_rv64::if_else_offset_fits_jtype" $path
+                      (^logic.ult (^logic.const $el_len) (^logic.const 1048576)))
+                    (^logic.vcons
+                      (^logic.vc "gadt_rv64::straight_line_only_if_unverified" $path ^logic.false)
+                      $vcs)))))))))
 
     (:introduce move_t0_to_a0 : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
       (:lam (!c : ^Rv64Cursor)
@@ -576,9 +598,9 @@
                     (!c2 : Rv64Cursor (rv64.push_t0 !c1))
                     (!c3 : Rv64Cursor ($self (:ctor AstTy.TU64) $r !c2)))
               (rv64.pop_t1_and_eq !c3)))
-          (:arm IfE (~u $cond $th $el)
-            (:let* (($th_bytes : :Bytes (:proj (rv64.finish ($self ~u $th rv64.init_cursor)) bytes))
-                    ($el_bytes : :Bytes (:proj (rv64.finish ($self ~u $el rv64.init_cursor)) bytes))
+          (:arm IfE ($u $cond $th $el)
+            (:let* (($th_bytes : :Bytes (:proj (rv64.finish ($self $u $th rv64.init_cursor)) bytes))
+                    ($el_bytes : :Bytes (:proj (rv64.finish ($self $u $el rv64.init_cursor)) bytes))
                     (!c1 : Rv64Cursor ($self (:ctor AstTy.TBool) $cond !c)))
               (rv64.emit_if_join $th_bytes $el_bytes !c1)))))))
 

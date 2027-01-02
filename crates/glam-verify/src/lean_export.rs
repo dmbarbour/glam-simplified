@@ -844,6 +844,160 @@ fn sort_to_lean(s: Sort) -> String {
     }
 }
 
+/// Iterative check: returns `true` iff `term` contains any free de Bruijn variable strictly
+/// below `cutoff` (`idx < cutoff` at binder depth 0). Used to identify non-dependent indices in
+/// multi-index GADTs (`R1V-S4-02`).
+fn term_mentions_any_below(term: &Term, cutoff: usize) -> bool {
+    if cutoff == 0 {
+        return false;
+    }
+    let mut stack: Vec<(usize, &Term)> = vec![(0, term)];
+    while let Some((depth, cur)) = stack.pop() {
+        if let Term::Var(idx) = cur
+            && *idx >= depth
+            && *idx - depth < cutoff
+        {
+            return true;
+        }
+        let _ = cur.try_visit_children(&mut |delta, ch| {
+            stack.push((depth + delta, ch));
+            Ok::<(), ()>(())
+        });
+    }
+    false
+}
+
+/// Certified discharge strategy for an omitted indexed-`Match` constructor arm (`R1V-S4-02`).
+#[derive(Debug, Clone)]
+enum IndexDisjoint {
+    TopNoMatch,
+    TopDecide,
+    NestedCases,
+    /// Outermost-last sequence of 0-based `injection` field offsets down to a `String` mismatch.
+    NestedInject(Vec<usize>),
+}
+
+impl IndexDisjoint {
+    fn to_lean_discharge(&self) -> String {
+        match self {
+            Self::TopNoMatch => "(nomatch h_absurd)".into(),
+            Self::TopDecide => "(False.elim (absurd h_absurd (by decide)))".into(),
+            Self::NestedCases => "(False.elim (by cases h_absurd))".into(),
+            Self::NestedInject(path) => {
+                let mut steps = String::new();
+                for &skip in path.iter().rev() {
+                    steps.push_str("injection h_absurd with ");
+                    for _ in 0..skip {
+                        steps.push_str("_ ");
+                    }
+                    steps.push_str("h_absurd; ");
+                }
+                format!("(False.elim (by {steps}exact absurd h_absurd (by decide)))")
+            }
+        }
+    }
+}
+
+/// Recursively prove structural disjointness between normalized index terms `ia` and `ra`
+/// (`R1V-S4-02`: handles top-level and nested `Ctor`/`Pair`/`Bool`/`Int`/`Str`/`Bytes`).
+fn check_indices_disjoint(
+    env: &Env,
+    indexed_inds: &BTreeMap<String, usize>,
+    ia: &Term,
+    ra: &Term,
+    depth: usize,
+) -> Option<IndexDisjoint> {
+    if depth >= 32 {
+        return None;
+    }
+    let ia_w = whnf(env, ia, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ia.clone());
+    let ra_w = whnf(env, ra, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ra.clone());
+    match (&ia_w, &ra_w) {
+        (
+            Term::Ctor {
+                data_name: d1,
+                ctor_idx: c1,
+                fields: f1,
+                ..
+            },
+            Term::Ctor {
+                data_name: d2,
+                ctor_idx: c2,
+                fields: f2,
+                ..
+            },
+        ) if d1 == d2 => {
+            if c1 != c2 {
+                return Some(if depth == 0 {
+                    IndexDisjoint::TopNoMatch
+                } else {
+                    IndexDisjoint::NestedCases
+                });
+            }
+            if f1.len() == f2.len() {
+                let idx_skip = indexed_inds.get(d1).copied().unwrap_or(0);
+                for (fi, (a, b)) in f1.iter().zip(f2.iter()).enumerate() {
+                    match check_indices_disjoint(env, indexed_inds, a, b, depth + 1) {
+                        Some(IndexDisjoint::TopDecide) => {
+                            return Some(IndexDisjoint::NestedInject(vec![idx_skip + fi]));
+                        }
+                        Some(IndexDisjoint::NestedInject(mut path)) => {
+                            path.push(idx_skip + fi);
+                            return Some(IndexDisjoint::NestedInject(path));
+                        }
+                        Some(_) => return Some(IndexDisjoint::NestedCases),
+                        None => {}
+                    }
+                }
+            }
+            None
+        }
+        (
+            Term::Pair {
+                fst: a1, snd: b1, ..
+            },
+            Term::Pair {
+                fst: a2, snd: b2, ..
+            },
+        ) => {
+            for (fi, (a, b)) in [(a1.as_ref(), a2.as_ref()), (b1.as_ref(), b2.as_ref())]
+                .into_iter()
+                .enumerate()
+            {
+                match check_indices_disjoint(env, indexed_inds, a, b, depth + 1) {
+                    Some(IndexDisjoint::TopDecide) => {
+                        return Some(IndexDisjoint::NestedInject(vec![fi]));
+                    }
+                    Some(IndexDisjoint::NestedInject(mut path)) => {
+                        path.push(fi);
+                        return Some(IndexDisjoint::NestedInject(path));
+                    }
+                    Some(_) => return Some(IndexDisjoint::NestedCases),
+                    None => {}
+                }
+            }
+            None
+        }
+        (Term::BoolVal(b1), Term::BoolVal(b2)) if b1 != b2 => Some(if depth == 0 {
+            IndexDisjoint::TopNoMatch
+        } else {
+            IndexDisjoint::NestedCases
+        }),
+        (Term::IntVal(k1, v1), Term::IntVal(k2, v2))
+            if k1 == k2 && k1.normalize(*v1) != k2.normalize(*v2) =>
+        {
+            Some(if depth == 0 {
+                IndexDisjoint::TopDecide
+            } else {
+                IndexDisjoint::NestedCases
+            })
+        }
+        (Term::StrVal(s1), Term::StrVal(s2)) if s1 != s2 => Some(IndexDisjoint::TopDecide),
+        (Term::BytesVal(b1), Term::BytesVal(b2)) if b1 != b2 => Some(IndexDisjoint::NestedCases),
+        _ => None,
+    }
+}
+
 fn proof_builtin_to_lean(b: BuiltinId) -> Option<String> {
     Some(match b {
         BuiltinId::EqSubst => "Glam.eqSubst".into(),
@@ -1496,6 +1650,12 @@ impl<'a> TermExporter<'a> {
         if let Some(info) = self.sorts.and_then(|s| s.get(ty)) {
             return info.is_type && info.sort.is_prop();
         }
+        self.is_prop_type_inferred(ty)
+    }
+
+    /// Sort check via direct kernel inference without consulting pointer-keyed `self.sorts`
+    /// (`R1V-S4-01`: safe for stack-allocated clones, `whnf` temporaries, and shifted terms).
+    fn is_prop_type_inferred(&self, ty: &Term) -> bool {
         let Ok(sort_ty) = infer_with_locals(self.env, &self.locals, ty) else {
             return false;
         };
@@ -1503,6 +1663,16 @@ impl<'a> TermExporter<'a> {
             whnf(self.env, &sort_ty, EXPORT_WHNF_FUEL),
             Ok(Term::Sort(Sort::Prop))
         )
+    }
+
+    fn is_prop_sigma_inferred(&mut self, fst_mult: Usage, fst_ty: &Term, snd_ty: &Term) -> bool {
+        if !self.is_prop_type_inferred(fst_ty) {
+            return false;
+        }
+        self.push_local(fst_mult, fst_ty.clone(), None);
+        let res = self.is_prop_type_inferred(snd_ty);
+        self.pop_local();
+        res
     }
 
     /// True iff `term` syntactically contains any inductive in `self.promoted_levels` or any
@@ -1796,7 +1966,7 @@ impl<'a> TermExporter<'a> {
                     fst_ty,
                     snd_ty,
                 } => {
-                    let r = self.is_prop_sigma(*fst_mult, fst_ty, snd_ty);
+                    let r = self.is_prop_sigma_inferred(*fst_mult, fst_ty, snd_ty);
                     break Ok(r);
                 }
                 Term::Pi {
@@ -1827,7 +1997,7 @@ impl<'a> TermExporter<'a> {
                     cur = body_c;
                 }
                 Term::LetPair { pair, body } => {
-                    if self.is_prop_type(&cur) {
+                    if self.is_prop_type_inferred(&cur) {
                         break Ok(true);
                     }
                     let w = whnf(self.env, &cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
@@ -1846,7 +2016,7 @@ impl<'a> TermExporter<'a> {
                     cur = body_c;
                 }
                 Term::Borrow { target, obs, cont } => {
-                    if self.is_prop_type(&cur) {
+                    if self.is_prop_type_inferred(&cur) {
                         break Ok(true);
                     }
                     let w = whnf(self.env, &cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
@@ -1867,7 +2037,7 @@ impl<'a> TermExporter<'a> {
                     if let Some(opt_arity) = self.slot_lean_prop_arity.get(s) {
                         break Ok(*opt_arity == Some(0));
                     }
-                    if self.is_prop_type(&cur) {
+                    if self.is_prop_type_inferred(&cur) {
                         break Ok(true);
                     }
                     let w = whnf(self.env, &cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
@@ -1876,18 +2046,18 @@ impl<'a> TermExporter<'a> {
                     }
                     cur = w;
                 }
-                Term::Global(_) => break Ok(self.is_prop_type(&cur)),
+                Term::Global(_) => break Ok(self.is_prop_type_inferred(&cur)),
                 Term::Var(idx) => {
                     let n = self.locals.len();
                     if *idx < n && self.local_prop_arity[n - 1 - *idx] == Some(0) {
                         break Ok(true);
                     }
-                    break Ok(self.is_prop_type(&cur));
+                    break Ok(self.is_prop_type_inferred(&cur));
                 }
                 Term::If {
                     then_br, else_br, ..
                 } => {
-                    if self.is_prop_type(&cur) {
+                    if self.is_prop_type_inferred(&cur) {
                         break Ok(true);
                     }
                     let w = whnf(self.env, &cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
@@ -1913,7 +2083,7 @@ impl<'a> TermExporter<'a> {
                 Term::Match {
                     scrutinee, arms, ..
                 } => {
-                    if self.is_prop_type(&cur) {
+                    if self.is_prop_type_inferred(&cur) {
                         break Ok(true);
                     }
                     let w = whnf(self.env, &cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
@@ -1972,7 +2142,7 @@ impl<'a> TermExporter<'a> {
                         }
                         pending_memo_keys.push(mk);
                     }
-                    if self.is_prop_type(&cur) {
+                    if self.is_prop_type_inferred(&cur) {
                         break Ok(true);
                     }
                     // Blocked `App` whose head lowers to `k=1` Lean `Prop` (e.g. `((:if $b f1 f2) $x)`,
@@ -2315,7 +2485,7 @@ impl<'a> TermExporter<'a> {
                 fst_ty,
                 snd_ty,
             } => {
-                if self.is_prop_sigma(*fst_mult, fst_ty, snd_ty) {
+                if self.is_prop_sigma_inferred(*fst_mult, fst_ty, snd_ty) {
                     return Ok(0);
                 }
                 let u_fst = if self.is_lean_prop_valued_type_inner(fst_ty, depth + 1)? {
@@ -3155,7 +3325,7 @@ impl<'a> TermExporter<'a> {
                         }
                         self.check_no_promoted_universe_clash(&inst_snd_ty, snd, depth + 1)?;
                     }
-                    let is_prop = self.is_prop_sigma(fst_mult, fst_ty, snd_ty);
+                    let is_prop = self.is_prop_sigma_inferred(fst_mult, fst_ty, snd_ty);
                     let vname = format!("v{}", self.locals.len());
                     let ft = self.emit_term(fst_ty, depth + 1)?;
                     self.push_local(fst_mult, (**fst_ty).clone(), None);
@@ -3189,7 +3359,7 @@ impl<'a> TermExporter<'a> {
                 else {
                     return Err("LetPair scrutinee did not reduce to Sigma".into());
                 };
-                let is_prop = self.is_prop_sigma(fst_mult, fst_ty, snd_ty);
+                let is_prop = self.is_prop_sigma_inferred(fst_mult, fst_ty, snd_ty);
                 let res_ty_s = if is_prop {
                     infer_with_locals(self.env, &self.locals, term)
                         .ok()
@@ -3401,15 +3571,20 @@ impl<'a> TermExporter<'a> {
             } => {
                 let scrut_s = self.emit_term(scrutinee, depth + 1)?;
                 let scrut = self.resolve_match_scrutinee(scrutinee)?;
-                if *motive_arity > 0 {
-                    let decl = self
-                        .env
-                        .get_inductive(&scrut.data_name)
-                        .ok_or_else(|| format!("unknown inductive '{}' in Match", scrut.data_name))?
-                        .clone();
+                let maybe_decl = self.env.get_inductive(&scrut.data_name).cloned();
+                let needs_indexed_motive = *motive_arity > 0
+                    || maybe_decl
+                        .as_ref()
+                        .is_some_and(|d| !d.indices.is_empty() && arms.len() < d.ctors.len());
+                if needs_indexed_motive {
+                    let decl = maybe_decl.ok_or_else(|| {
+                        format!("unknown inductive '{}' in Match", scrut.data_name)
+                    })?;
                     let p = decl.params.len();
                     let m = decl.indices.len();
-                    if *motive_arity != m + 1 || scrut.type_args.len() != p + m {
+                    if (*motive_arity > 0 && *motive_arity != m + 1)
+                        || scrut.type_args.len() != p + m
+                    {
                         return Err(format!(
                             "dependent Match motive arity {} mismatch on '{}'",
                             motive_arity, scrut.data_name
@@ -3418,10 +3593,15 @@ impl<'a> TermExporter<'a> {
                     let param_args = &scrut.type_args[..p];
                     let index_args = &scrut.type_args[p..];
                     let mut subst_budget = MAX_SUBST_NODES;
-                    if arms.is_empty() {
-                        let mut vals = index_args.to_vec();
-                        vals.push((**scrutinee).clone());
-                        let inst_ret = try_subst_params(ret_ty, &vals, &mut subst_budget)?;
+                    let has_omitted = arms.len() < decl.ctors.len() && m > 0;
+                    if arms.is_empty() && !has_omitted {
+                        let inst_ret = if *motive_arity > 0 {
+                            let mut vals = index_args.to_vec();
+                            vals.push((**scrutinee).clone());
+                            try_subst_params(ret_ty, &vals, &mut subst_budget)?
+                        } else {
+                            ret_ty.as_ref().clone()
+                        };
                         let inst_ret_s = self.emit_term(&inst_ret, depth + 1)?;
                         return Ok(format!("((nomatch {scrut_s}) : {inst_ret_s})"));
                     }
@@ -3432,8 +3612,8 @@ impl<'a> TermExporter<'a> {
                         .get(&scrut.data_name)
                         .copied()
                         .unwrap_or(0);
-                    let has_omitted = arms.len() < decl.ctors.len() && m > 0;
                     let mut idx_ty_s = Vec::with_capacity(m);
+                    let mut non_dep_indices = Vec::with_capacity(m);
                     let mut discrs = Vec::with_capacity(m + 1 + if has_omitted { m } else { 0 });
                     let mut idx_expr_s = Vec::with_capacity(m);
                     for idx_a in index_args {
@@ -3458,6 +3638,12 @@ impl<'a> TermExporter<'a> {
                             env_vals.push(Term::Var(j - 1 - k));
                         }
                         let inst_ity = try_subst_params(ity_decl, &env_vals, &mut subst_budget)?;
+                        // `R1V-S4-02`: only indices whose types do NOT reference earlier index
+                        // binders can carry `@Eq` equality witnesses without unbound/ill-typed
+                        // dependent index variables.
+                        if !term_mentions_any_below(&inst_ity, j) {
+                            non_dep_indices.push(j);
+                        }
                         let ity_s = self.emit_term(&inst_ity, depth + 1);
                         let ity_s = match ity_s {
                             Ok(s) => s,
@@ -3499,11 +3685,24 @@ impl<'a> TermExporter<'a> {
                     };
                     motive_binders.push(format!("(v{} : {s_ty_s})", mbase + m));
                     self.push_local(Usage::Many, scrut_binder_ty, None);
-                    let motive_body_s = self.emit_term(ret_ty, depth + 1);
+                    let effective_ret_ty = if *motive_arity > 0 {
+                        ret_ty.as_ref().clone()
+                    } else {
+                        ret_ty.shift((m + 1) as isize, 0)
+                    };
+                    let ret_comp_arity = comp_borrow_codomain_arity(self.env, &effective_ret_ty);
+                    let motive_body_res = self.emit_term(&effective_ret_ty, depth + 1);
+                    let motive_body_prop_res = match (&motive_body_res, ret_comp_arity) {
+                        (Ok(_), Some(k)) => {
+                            self.rewrite_pi_codomain_to_prop(&effective_ret_ty, k, depth + 1)
+                        }
+                        _ => Ok(None),
+                    };
                     self.pop_locals(m + 1);
-                    let motive_body_s = motive_body_s?;
-                    if has_omitted {
-                        for j in 0..m {
+                    let mut motive_body_s = motive_body_res?;
+                    let motive_body_prop_s = motive_body_prop_res?;
+                    let n_eq_witnesses = if has_omitted {
+                        for &j in &non_dep_indices {
                             discrs.push(format!("(@Eq.refl {} {})", idx_ty_s[j], idx_expr_s[j]));
                             motive_binders.push(format!(
                                 "(h{}_{j} : (@Eq {} {} v{}))",
@@ -3513,9 +3712,13 @@ impl<'a> TermExporter<'a> {
                                 mbase + j
                             ));
                         }
-                    }
+                        non_dep_indices.len()
+                    } else {
+                        0
+                    };
                     let mut rendered_arms = Vec::with_capacity(decl.ctors.len());
                     let mut present_ctors: BTreeSet<usize> = BTreeSet::new();
+                    let mut arm_prop_arities: Vec<Option<usize>> = Vec::with_capacity(arms.len());
                     for arm in arms {
                         present_ctors.insert(arm.ctor_idx);
                         let cname = ctor_names.get(arm.ctor_idx).ok_or_else(|| {
@@ -3531,6 +3734,11 @@ impl<'a> TermExporter<'a> {
                         for fi in 0..n_fields {
                             pat_vars.push(format!("v{}", base + fi));
                         }
+                        let arm_arity = if ret_comp_arity.is_some() {
+                            self.term_emitted_prop_arity(&arm.body, depth + 1)
+                        } else {
+                            Ok(None)
+                        };
                         let arm_clash = if self.promoted_levels.is_empty() {
                             Ok(())
                         } else {
@@ -3559,9 +3767,9 @@ impl<'a> TermExporter<'a> {
                                     .collect(),
                             });
                             let shifted_ret = if n_fields == 0 {
-                                ret_ty.as_ref().clone()
+                                effective_ret_ty.clone()
                             } else {
-                                ret_ty.shift(n_fields as isize, m + 1)
+                                effective_ret_ty.shift(n_fields as isize, m + 1)
                             };
                             let arm_ret_ty =
                                 try_subst_params(&shifted_ret, &mvals, &mut subst_budget)?;
@@ -3570,6 +3778,7 @@ impl<'a> TermExporter<'a> {
                         let arm_body = self.emit_term(&arm.body, depth + 1);
                         self.pop_locals(n_fields);
                         arm_clash?;
+                        arm_prop_arities.push(arm_arity?);
                         let arm_body = arm_body?;
                         let ctor_pat = if pat_vars.is_empty() {
                             format!("{ind_name}.{cname}")
@@ -3578,10 +3787,23 @@ impl<'a> TermExporter<'a> {
                         };
                         let mut pats = vec!["_".to_string(); m];
                         pats.push(ctor_pat);
-                        if has_omitted {
-                            pats.extend(std::iter::repeat_n("_".to_string(), m));
+                        if n_eq_witnesses > 0 {
+                            pats.extend(std::iter::repeat_n("_".to_string(), n_eq_witnesses));
                         }
                         rendered_arms.push(format!("| {} => {arm_body}", pats.join(", ")));
+                    }
+                    if let Some(k) = ret_comp_arity
+                        && !arm_prop_arities.is_empty()
+                    {
+                        let first = arm_prop_arities[0];
+                        if arm_prop_arities.iter().any(|&a| a != first) {
+                            return Err("Match arms mix erased Lean Prop and Type sorts".into());
+                        }
+                        if first == Some(k)
+                            && let Some(rw) = motive_body_prop_s
+                        {
+                            motive_body_s = rw;
+                        }
                     }
                     if has_omitted {
                         for (ci, cdecl) in decl.ctors.iter().enumerate() {
@@ -3591,71 +3813,61 @@ impl<'a> TermExporter<'a> {
                             let cname = ctor_names.get(ci).ok_or_else(|| {
                                 format!("invalid omitted Match arm ctor_idx {ci}")
                             })?;
-                            let n_pat = n_idx_wildcards + cdecl.fields.len();
+                            let n_fields = cdecl.fields.len();
+                            let n_pat = n_idx_wildcards + n_fields;
                             let ctor_pat = if n_pat == 0 {
                                 format!("{ind_name}.{cname}")
                             } else {
                                 format!("{ind_name}.{cname} {}", vec!["_"; n_pat].join(" "))
                             };
-                            // Pick the first index position where `index_args[j]` and
-                            // `cdecl.ret_indices[j]` have disjoint heads.
-                            let mut witness_j = 0usize;
-                            let mut use_decide = false;
-                            for (j, idx_arg) in index_args.iter().enumerate() {
-                                let ia = whnf(self.env, idx_arg, EXPORT_WHNF_FUEL)
-                                    .unwrap_or_else(|_| idx_arg.clone());
-                                let ra = cdecl.ret_indices.get(j).cloned().unwrap_or(Term::UnitVal);
-                                match (&ia, &ra) {
-                                    (
-                                        Term::Ctor {
-                                            data_name: d1,
-                                            ctor_idx: c1,
-                                            ..
-                                        },
-                                        Term::Ctor {
-                                            data_name: d2,
-                                            ctor_idx: c2,
-                                            ..
-                                        },
-                                    ) if d1 == d2 && c1 != c2 => {
-                                        witness_j = j;
-                                        use_decide = false;
-                                        break;
-                                    }
-                                    (Term::BoolVal(b1), Term::BoolVal(b2)) if b1 != b2 => {
-                                        witness_j = j;
-                                        use_decide = false;
-                                        break;
-                                    }
-                                    (Term::IntVal(k1, v1), Term::IntVal(k2, v2))
-                                        if k1 == k2 && k1.normalize(*v1) != k2.normalize(*v2) =>
-                                    {
-                                        witness_j = j;
-                                        use_decide = true;
-                                        break;
-                                    }
-                                    (Term::StrVal(s1), Term::StrVal(s2)) if s1 != s2 => {
-                                        witness_j = j;
-                                        use_decide = true;
-                                        break;
-                                    }
-                                    _ => {}
+                            let mut field_env = Vec::with_capacity(p + n_fields);
+                            for pa in param_args {
+                                field_env.push(if n_fields == 0 {
+                                    pa.clone()
+                                } else {
+                                    pa.shift(n_fields as isize, 0)
+                                });
+                            }
+                            for fi in 0..n_fields {
+                                field_env.push(Term::Var(n_fields - 1 - fi));
+                            }
+                            // `R1V-S4-02`: instantiate `cdecl.ret_indices[j]` with `param_args`,
+                            // normalize both sides via `whnf`, and find a non-dependent index with
+                            // a certified top-level or nested head mismatch; fail closed otherwise.
+                            let mut witness: Option<(usize, IndexDisjoint)> = None;
+                            for (eq_pos, &j) in non_dep_indices.iter().enumerate() {
+                                let Some(raw_ra) = cdecl.ret_indices.get(j) else {
+                                    continue;
+                                };
+                                let ia = if n_fields == 0 {
+                                    index_args[j].clone()
+                                } else {
+                                    index_args[j].shift(n_fields as isize, 0)
+                                };
+                                let ra = try_subst_params(raw_ra, &field_env, &mut subst_budget)?;
+                                if let Some(disj) =
+                                    check_indices_disjoint(self.env, self.indexed_inds, &ia, &ra, 0)
+                                {
+                                    witness = Some((eq_pos, disj));
+                                    break;
                                 }
                             }
+                            let Some((witness_eq_pos, disj)) = witness else {
+                                return Err(format!(
+                                    "omitted Match arm '{}.{}' cannot be discharged by non-dependent index disjointness in Lean 4",
+                                    scrut.data_name, cdecl.name
+                                ));
+                            };
                             let mut pats = vec!["_".to_string(); m];
                             pats.push(ctor_pat);
-                            for j in 0..m {
-                                if j == witness_j {
+                            for eq_pos in 0..n_eq_witnesses {
+                                if eq_pos == witness_eq_pos {
                                     pats.push("h_absurd".to_string());
                                 } else {
                                     pats.push("_".to_string());
                                 }
                             }
-                            let discharge = if use_decide {
-                                "(False.elim (absurd h_absurd (by decide)))"
-                            } else {
-                                "(nomatch h_absurd)"
-                            };
+                            let discharge = disj.to_lean_discharge();
                             rendered_arms.push(format!("| {} => {discharge}", pats.join(", ")));
                         }
                     }
@@ -4530,12 +4742,39 @@ pub fn export_resolved_object_to_lean(
                 }
                 continue;
             }
+            // `R1V-S4-03`: Lean 4 forbids mixing `Prop` and `Type u` inductives in a single
+            // `mutual` block, and a `Prop` inductive must never be promoted into `scc_promoted`.
+            let mut has_prop_ind = false;
+            let mut has_type_ind = false;
+            for name in &scc {
+                if let Some(ResolvedSlot::DataDecl { is_prop, .. }) =
+                    obj.slots.get(&SlotPath::from_dotted(name))
+                {
+                    if *is_prop {
+                        has_prop_ind = true;
+                    } else {
+                        has_type_ind = true;
+                    }
+                }
+            }
+            if has_prop_ind && has_type_ind {
+                for name in scc {
+                    allowed.remove(&name);
+                    skipped.insert(
+                        name,
+                        "mutual data group mixes Prop and Type inductives in Lean 4".into(),
+                    );
+                }
+                continue;
+            }
             // Tentatively record promoted levels for SCC members so intra-SCC fixed-universe
             // checks (e.g. `Box0 (MutA ...)`) catch incompatibilities before emitting.
             let mut scc_promoted = promoted_levels.clone();
             for name in &scc {
-                let orig = env.get_inductive(name).map_or(0, |d| d.level);
-                if scc_level > orig {
+                if let Some(d) = env.get_inductive(name)
+                    && !d.is_prop
+                    && scc_level > d.level
+                {
                     scc_promoted.insert(name.clone(), scc_level);
                 }
             }
@@ -7062,5 +7301,148 @@ mod tests {
         assert!(exp.lean_source.contains("Glam.quotSound"));
         assert!(exp.lean_source.contains("Glam.funExt"));
         maybe_dump_lean("phase_t3_quotients_funext.lean", &exp.lean_source);
+    }
+
+    #[test]
+    fn audit_r1v_5_lean_export_match_sorts_and_mixed_mutual_scc() {
+        // 1. `R1V-S4-02`:
+        //   - 0-arm `Fin Zero` match (non-empty inductive with omitted constructors via index!)
+        //   - `motive_arity == 0` partial GADT match (`extract_u64` & `extract_nested`)
+        //   - Nested `Ctor` index disjointness (`S (S Z)` vs `S (S (S n))`) AND nested `Str` (`BoxS "a"` vs `BoxS "b"`)
+        //   - Dependent 2-index GADT (`Dep (t : Tag) (v : tagTy t)`) omitting `MkB` via non-dependent index `t`
+        //   - `motive_arity > 0` `Comp`/`Borrow` -> `Prop` rewrite!
+        let src_ok = r#"(:tx
+          (:data MyNat () (Z) (S ($n : .)))
+          (:data Fin () : ((~n : ^MyNat))
+            (Fz (~k : ^MyNat) : ((:ctor ^MyNat.S ~k)))
+            (Fs (~k : ^MyNat) ($f : (. ~k)) : ((:ctor ^MyNat.S ~k))))
+          (:introduce fin_zero_absurd :
+            (:pi ((~A : (:Type 0)) ($f : (:Data Fin (:ctor MyNat.Z)))) ~A) =
+            (:lam ((~A : (:Type 0)) ($f : (:Data Fin (:ctor MyNat.Z))))
+              (:match $f Fin ~A)))
+          (:data BoxS () (MkS ($s : :Str)))
+          (:data Tagged () : ((~b : ^BoxS) (~n : ^MyNat))
+            (T1 ($x : :U64) : ((:ctor ^BoxS.MkS "a") (:ctor ^MyNat.S (:ctor ^MyNat.S (:ctor ^MyNat.Z)))))
+            (T2 ($y : :U64) : ((:ctor ^BoxS.MkS "b") (:ctor ^MyNat.S (:ctor ^MyNat.S (:ctor ^MyNat.Z)))))
+            (T3 ($k : ^MyNat) : ((:ctor ^BoxS.MkS "a") (:ctor ^MyNat.S (:ctor ^MyNat.S (:ctor ^MyNat.S $k))))))
+          (:introduce only_t1 :
+            (:pi (($t : (:Data Tagged (:ctor BoxS.MkS "a") (:ctor MyNat.S (:ctor MyNat.S (:ctor MyNat.Z)))))) :U64) =
+            (:lam (($t : (:Data Tagged (:ctor BoxS.MkS "a") (:ctor MyNat.S (:ctor MyNat.S (:ctor MyNat.Z))))))
+              (:match $t Tagged :U64
+                (:arm T1 ($x) $x))))
+          (:data Tag () (TA) (TB))
+          (:introduce tag_ty : (:pi (($t : Tag)) (:Type 0)) =
+            (:lam (($t : Tag))
+              (:match $t Tag (:Type 0)
+                (:arm TA () :U64)
+                (:arm TB () :Bool))))
+          (:data Dep () : ((~t : ^Tag) (~v : (^tag_ty ~t)))
+            (MkA ($n : :U64) : ((:ctor ^Tag.TA) $n))
+            (MkB ($b : :Bool) : ((:ctor ^Tag.TB) $b)))
+          (:introduce dep_only_a :
+            (:pi (($n : :U64) ($d : (:Data Dep (:ctor Tag.TA) $n))) :U64) =
+            (:lam (($n : :U64) ($d : (:Data Dep (:ctor Tag.TA) $n)))
+              (:match $d Dep (:motive (~ti ~vi ~s) :U64)
+                (:arm MkA ($x) $x))))
+          (:introduce dep_prop_borrow :
+            (:pi (($t : Tag) ($v : (tag_ty $t)) ($d : (:Data Dep $t $v)))
+              (:Comp 0)) =
+            (:lam (($t : Tag) ($v : (tag_ty $t)) ($d : (:Data Dep $t $v)))
+              (:match $d Dep (:motive (~ti ~vi ~s) (:Comp 0))
+                (:arm MkA ($x) (:pi (($u : (:& :U64))) (:Eq :U64 $x $x)))
+                (:arm MkB ($b) (:pi (($u : (:& :U64))) (:Eq :Bool $b $b))))))
+        )"#;
+        let doc = parse_tx_sexpr(src_ok).expect("parse R1V-5 Lean ok test");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check R1V-5 Lean ok test");
+        let exp = export_resolved_object_to_lean(&rep.resolved, "audit_r1v_5/match_ok");
+        assert!(
+            exp.skipped_slots.is_empty(),
+            "R1V-S4-02 ok test must export every slot with 0 skips; skipped={:?}",
+            exp.skipped_slots
+        );
+        assert!(
+            exp.lean_source
+                .contains("injection h_absurd with h_absurd; exact absurd h_absurd (by decide)"),
+            "expected nested String injection discharge for BoxS.MkS \"a\" vs \"b\":\n{}",
+            exp.lean_source
+        );
+        assert!(
+            exp.lean_source.contains("(False.elim (by cases h_absurd))"),
+            "expected nested Ctor cases discharge for S (S Z) vs S (S (S k)):\n{}",
+            exp.lean_source
+        );
+        assert!(
+            exp.lean_source.contains("→ Prop)"),
+            "expected motive_arity > 0 Comp/Borrow -> Prop rewrite on dep_prop_borrow:\n{}",
+            exp.lean_source
+        );
+        maybe_dump_lean("audit_r1v_5_match_ok.lean", &exp.lean_source);
+
+        // 2. `R1V-S4-02` negative: `motive_arity > 0` mixing erased `Prop` and `Type` MUST be rejected!
+        let src_mixed_arms = r#"(:tx
+          (:data Tag () (TA) (TB))
+          (:data Box () : ((~t : ^Tag))
+            (MkA : ((:ctor ^Tag.TA)))
+            (MkB : ((:ctor ^Tag.TB))))
+          (:introduce bad_dep_mix :
+            (:pi (($t : Tag) ($b : (:Data Box $t))) (:Comp 0)) =
+            (:lam (($t : Tag) ($b : (:Data Box $t)))
+              (:match $b Box (:motive (~ti ~s) (:Comp 0))
+                (:arm MkA () (:pi (($u : (:& :U64))) (:Eq :U64 0 0)))
+                (:arm MkB () (:pi (($u : (:& :U64))) :U64)))))
+        )"#;
+        let doc2 = parse_tx_sexpr(src_mixed_arms).expect("parse R1V-5 mixed arms");
+        let mut store2 = SpecStore::new();
+        let root2 = store2.insert(SpecNode {
+            parents: doc2.delta.add_parents,
+            clauses: doc2.delta.clauses,
+        });
+        let rep2 = check_object(&mut store2, &mut CheckCache::new(), &std_eval_env(), root2)
+            .expect("check R1V-5 mixed arms");
+        let exp2 = export_resolved_object_to_lean(&rep2.resolved, "audit_r1v_5/mixed_arms");
+        assert!(
+            exp2.skipped_slots
+                .iter()
+                .any(|(k, m)| k == "bad_dep_mix" && m.contains("mix erased Lean Prop and Type")),
+            "R1V-S4-02: motive_arity > 0 mixing Prop and Type arms must be skipped; skipped={:?}",
+            exp2.skipped_slots
+        );
+
+        // 3. `R1V-S4-03` negative: mutual `:data` SCC mixing `:prop` and `Type` MUST be skipped!
+        let src_mixed_scc = r#"(:tx
+          (:data :prop MutP () (MkP (~b : ^MutT)))
+          (:data MutT () (MkT (~p : ^MutP)))
+        )"#;
+        let doc3 = parse_tx_sexpr(src_mixed_scc).expect("parse R1V-5 mixed mutual SCC");
+        let mut store3 = SpecStore::new();
+        let root3 = store3.insert(SpecNode {
+            parents: doc3.delta.add_parents,
+            clauses: doc3.delta.clauses,
+        });
+        let rep3 = check_object(&mut store3, &mut CheckCache::new(), &std_eval_env(), root3)
+            .expect("check R1V-5 mixed mutual SCC");
+        let exp3 = export_resolved_object_to_lean(&rep3.resolved, "audit_r1v_5/mixed_scc");
+        assert!(
+            exp3.skipped_slots
+                .iter()
+                .any(|(k, m)| k == "MutP" && m.contains("mixes Prop and Type"))
+                && exp3
+                    .skipped_slots
+                    .iter()
+                    .any(|(k, m)| k == "MutT" && m.contains("mixes Prop and Type")),
+            "R1V-S4-03: mutual SCC mixing Prop and Type must skip both members; skipped={:?}",
+            exp3.skipped_slots
+        );
+        assert!(
+            !exp3.lean_source.contains("mutual\n"),
+            "R1V-S4-03: mixed Prop/Type mutual block must not be emitted:\n{}",
+            exp3.lean_source
+        );
     }
 }
