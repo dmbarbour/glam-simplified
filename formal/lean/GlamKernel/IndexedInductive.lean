@@ -321,50 +321,60 @@ theorem glam_acc_rec_beta {α : Type} {r : α → α → Prop} {P : α → Type}
     GlamAccRec step x (.intro x h) = step x (fun y hy => GlamAccRec step y (h y hy)) := rfl
 
 -- ============================================================================
--- 4. 0-Arm Unreachable Match Linear Obligation Discharge (`check.rs`)
+-- 4. 0-Arm Unreachable Match Polymorphic Absurd Usage (`check.rs`, `R1V-S1-04`)
 -- ============================================================================
 
-/-- Usage vector produced by a provably unreachable 0-arm `Match` (`check.rs`):
-    discharges every outer `Usage.one` linear binder while leaving `Zero`/`Many` binders at `Zero`. -/
-def zeroArmDischarge (mults : List Usage) : UsageVec :=
-  mults.map (fun m => if m == .one then .one else .zero)
+/-- Usage vector augmented with `absurd : Bool` tracking strict ex-falso execution paths
+    (exact mirror of `UsageVec { uses, absurd }` in `crates/glam-kernel/src/usage.rs`). -/
+structure AbsurdUsageVec where
+  uses   : UsageVec
+  absurd : Bool
+  deriving DecidableEq, Repr
 
-theorem zeroArmDischarge_length (mults : List Usage) :
-    (zeroArmDischarge mults).length = mults.length := by
-  simp [zeroArmDischarge]
+/-- Checks that no `Usage.one` linear binder was duplicated (`Usage.many`) even before
+    reaching an absurd `0`-arm match (`ensure_no_absurd_linear_dup` in `check.rs`). -/
+def noAbsurdLinearDup : List Usage → UsageVec → Bool
+  | [], [] => true
+  | m :: ms, u :: us => (!(m == .one && u == .many)) && noAbsurdLinearDup ms us
+  | _, _ => false
 
-/-- Soundness of 0-arm linear discharge under `UsageVec.joinBranch`:
-    for ANY well-scoped live-branch usage vector `u_live` whose linear slots (`m = .one`)
-    have usage `u_i = .one` (valid consumption before returning) and non-linear slots have
-    any usage, joining `u_live` with `zeroArmDischarge mults` ALWAYS succeeds with `u_live`! -/
-theorem zero_arm_discharge_joins_live (mults : List Usage) (u_live : UsageVec)
-    (hlen : u_live.length = mults.length)
-    (hLin : ∀ (i : Nat) (h1 : i < mults.length) (h2 : i < u_live.length),
-      mults[i]'h1 = .one → u_live[i]'h2 = .one) :
-    UsageVec.joinBranch mults u_live (zeroArmDischarge mults) = some u_live := by
-  induction mults generalizing u_live with
-  | nil =>
-    cases u_live with
-    | nil => rfl
-    | cons _ _ => simp at hlen
-  | cons m ms ih =>
-    cases u_live with
-    | nil => simp at hlen
-    | cons u us =>
-      simp only [List.length_cons, Nat.succ.injEq] at hlen
-      have hRest := ih us hlen (fun i h1 h2 hm =>
-        hLin (i + 1) (Nat.succ_lt_succ h1) (Nat.succ_lt_succ h2) hm)
-      simp only [zeroArmDischarge, List.map_cons, UsageVec.joinBranch] at hRest ⊢
-      rw [hRest]
-      cases m with
-      | zero =>
-        cases u <;> rfl
-      | one =>
-        have hu : u = .one := hLin 0 (Nat.zero_lt_succ _) (Nat.zero_lt_succ _) rfl
-        subst hu
-        rfl
-      | many =>
-        cases u <;> rfl
+/-- Exact Lean 4 mirror of `join_branch_usages` (`check.rs`, `R1V-S1-04`). -/
+def joinBranchAbsurd (mults : List Usage) (u1 u2 : AbsurdUsageVec) : Option AbsurdUsageVec :=
+  match u1.absurd, u2.absurd with
+  | true, false  => if noAbsurdLinearDup mults u1.uses then some u2 else none
+  | false, true  => if noAbsurdLinearDup mults u2.uses then some u1 else none
+  | true, true   =>
+    if u1.uses.length == u2.uses.length then
+      some { uses := List.zipWith Usage.max u1.uses u2.uses, absurd := true }
+    else none
+  | false, false =>
+    (UsageVec.joinBranch mults u1.uses u2.uses).map (fun u => { uses := u, absurd := false })
+
+/-- Exact Lean 4 mirror of `check_mult_absurd`: when `absurd = true`, an unconsumed linear
+    binding (`Zero`) is discharged by ex-falso, while duplication (`Many`) is STILL rejected! -/
+def checkMultAbsurd (declared consumed : Usage) (absurd : Bool) : Bool :=
+  if absurd && declared == .one && consumed == .zero then true
+  else declared.allows consumed
+
+/-- Polymorphic absurd branch joins with ANY live sibling branch `u_live` (no `hLin`
+    restriction — works whether linear vars were consumed before, during, or after `if`!)
+    provided the absurd branch itself did not duplicate any linear binder. -/
+theorem zero_arm_discharge_joins_live (mults : List Usage)
+    (u_live : UsageVec) (u_absurd : UsageVec)
+    (hNoDup : noAbsurdLinearDup mults u_absurd = true) :
+    joinBranchAbsurd mults { uses := u_live, absurd := false } { uses := u_absurd, absurd := true } =
+      some { uses := u_live, absurd := false } := by
+  simp [joinBranchAbsurd, hNoDup]
+
+/-- Absurd ex-falso NEVER permits linear duplication (`Usage.one` with `Usage.many`). -/
+theorem absurd_forbids_linear_duplication (absurd : Bool) :
+    checkMultAbsurd .one .many absurd = false := by
+  cases absurd <;> rfl
+
+/-- Zero-scaled (erased) subterms and suspended closures (`Lam`/`Rec`/`LazyVal`) cannot
+    discharge outer linear obligations because `absurd` is reset to `false`. -/
+theorem non_absurd_forbids_linear_drop :
+    checkMultAbsurd .one .zero false = false := rfl
 
 end IndexedInductive
 

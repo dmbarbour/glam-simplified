@@ -9829,4 +9829,277 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn audit_r1v_s1_erased_capture_live_sort_table_and_absurd_match() {
+        let mut env = Env::new();
+        // Opaque linear token + consumer + Empty + LinEmpty
+        env.insert_opaque(
+            GlobalKey::Slot("LinTok".into()),
+            Term::Sort(Sort::Val(0, ResourceMode::LINEAR)),
+        );
+        let lin_tok = Term::Global(GlobalKey::Slot("LinTok".into()));
+        env.insert_opaque(
+            GlobalKey::Slot("drop_tok".into()),
+            Term::pi(Usage::One, lin_tok.clone(), Term::u64_ty()),
+        );
+        let drop_tok = Term::Global(GlobalKey::Slot("drop_tok".into()));
+        env.register_inductive_with_mode("Empty", vec![], vec![], ResourceMode::UNRESTRICTED)
+            .unwrap();
+        env.register_inductive_with_mode("LinEmpty", vec![], vec![], ResourceMode::LINEAR)
+            .unwrap();
+        let empty_ty = Term::DataTy {
+            name: "Empty".into(),
+            args: vec![],
+        };
+        let lin_empty_ty = Term::DataTy {
+            name: "LinEmpty".into(),
+            args: vec![],
+        };
+
+        // 1. R1V-S1-01: forbid Usage::One linear capture inside Type-valued Pair, Sort-codomain Lam, and Borrow.obs!
+        let consume_and_type = Term::let_in(
+            Usage::Many,
+            Term::u64_ty(),
+            Term::app(drop_tok.clone(), Term::Var(0)),
+            Term::u64_ty(),
+        );
+        let bad_pair_sig = Term::sigma(Usage::One, Term::type_u(0), Term::u64_ty());
+        let bad_pair = Term::lam(
+            Usage::One,
+            lin_tok.clone(),
+            Term::pair(
+                Usage::One,
+                consume_and_type.clone(),
+                Term::u64_val(42),
+                bad_pair_sig.clone(),
+            ),
+        );
+        assert!(
+            check(
+                &env,
+                &bad_pair,
+                &Term::pi(Usage::One, lin_tok.clone(), bad_pair_sig)
+            )
+            .is_err(),
+            "R1V-S1-01: Type-valued Pair.fst MUST NOT consume linear token"
+        );
+
+        let bad_sort_lam = Term::lam(
+            Usage::One,
+            lin_tok.clone(),
+            Term::lam(
+                Usage::Many,
+                Term::u64_ty(),
+                Term::let_in(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::app(drop_tok.clone(), Term::Var(1)),
+                    Term::u64_ty(),
+                ),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_sort_lam).is_err(),
+            "R1V-S1-01: Sort-codomain closure MUST NOT capture/consume linear token"
+        );
+
+        let bad_borrow = Term::lam(
+            Usage::One,
+            lin_tok.clone(),
+            Term::Borrow {
+                target: Box::new(Term::u64_val(1)),
+                obs: Box::new(Term::let_in(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::app(drop_tok.clone(), Term::Var(1)),
+                    Term::u64_ty(),
+                )),
+                cont: Box::new(Term::u64_val(0)),
+            },
+        );
+        assert!(
+            check(
+                &env,
+                &bad_borrow,
+                &Term::pi(Usage::One, lin_tok.clone(), Term::u64_ty())
+            )
+            .is_err(),
+            "R1V-S1-01: Type-valued Borrow.obs MUST NOT consume linear token"
+        );
+
+        // Positive control: pure unrestricted Type-valued function still passes!
+        let ok_type_fn = Term::lam(
+            Usage::Many,
+            Term::BoolTy,
+            Term::If {
+                cond: Box::new(Term::Var(0)),
+                then_br: Box::new(Term::u64_ty()),
+                else_br: Box::new(Term::BoolTy),
+            },
+        );
+        let ok_type_fn_ty = Term::pi(Usage::Many, Term::BoolTy, Term::type_u(0));
+        check(&env, &ok_type_fn, &ok_type_fn_ty).expect("pure Type-valued fn must pass");
+
+        // 2. R1V-S1-02: `check_with_sorts` MUST record ONLY live AST node addresses (zero dangling temporaries!)
+        let pair_ty = Term::sigma(Usage::Many, Term::u64_ty(), Term::u64_ty());
+        let live_term = Term::let_pair(
+            Term::pair(Usage::Many, Term::u64_val(1), Term::u64_val(2), pair_ty),
+            Term::prim(
+                PrimOp::IntAddWrap(IntKind::U64),
+                vec![Term::Var(1), Term::Var(0)],
+            ),
+        );
+        let expected = Term::u64_ty();
+        let sorts = check_with_sorts(&env, &live_term, &expected).expect("check_with_sorts");
+        let mut live_ptrs = std::collections::BTreeSet::new();
+        let mut stack = vec![&live_term, &expected];
+        while let Some(t) = stack.pop() {
+            if live_ptrs.insert(std::ptr::from_ref(t) as usize) {
+                let _ = t.try_visit_children(&mut |_, c| {
+                    stack.push(c);
+                    Ok::<(), ()>(())
+                });
+            }
+        }
+        for &k in sorts.nodes.keys() {
+            assert!(
+                live_ptrs.contains(&k),
+                "R1V-S1-02: KernelSortTable leaked dangling temporary address {k:#x}"
+            );
+        }
+        for &k in sorts.match_data.keys() {
+            assert!(
+                live_ptrs.contains(&k),
+                "R1V-S1-02: KernelSortTable.match_data leaked dangling address {k:#x}"
+            );
+        }
+
+        // 3. R1V-S1-04: 0-arm unreachable Match polymorphic absurd usage
+        let absurd_lin_scrut = Term::lam(
+            Usage::One,
+            lin_empty_ty.clone(),
+            Term::Match {
+                scrutinee: Box::new(Term::Var(0)),
+                motive_arity: 0,
+                ret_ty: Box::new(Term::u64_ty()),
+                arms: vec![],
+            },
+        );
+        check(
+            &env,
+            &absurd_lin_scrut,
+            &Term::pi(Usage::One, lin_empty_ty, Term::u64_ty()),
+        )
+        .expect("R1V-S1-04: linear empty scrutinee 0-arm match must pass");
+
+        // Linear token consumed BEFORE 0-arm match
+        let pre_consume_absurd = Term::lam(
+            Usage::One,
+            lin_tok.clone(),
+            Term::lam(
+                Usage::Many,
+                empty_ty.clone(),
+                Term::let_in(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::app(drop_tok.clone(), Term::Var(1)),
+                    Term::Match {
+                        scrutinee: Box::new(Term::Var(1)),
+                        motive_arity: 0,
+                        ret_ty: Box::new(Term::u64_ty()),
+                        arms: vec![],
+                    },
+                ),
+            ),
+        );
+        infer_closed(&env, &pre_consume_absurd)
+            .expect("R1V-S1-04: linear token consumed before 0-arm match must pass");
+
+        // Non-tail absurd branch joined with live branch followed by consuming tok AFTER `if`!
+        let non_tail_absurd = Term::lam(
+            Usage::One,
+            lin_tok.clone(),
+            Term::lam(
+                Usage::Many,
+                Term::BoolTy,
+                Term::lam(
+                    Usage::Many,
+                    empty_ty.clone(),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::If {
+                            cond: Box::new(Term::Var(1)),
+                            then_br: Box::new(Term::u64_val(0)),
+                            else_br: Box::new(Term::Match {
+                                scrutinee: Box::new(Term::Var(0)),
+                                motive_arity: 0,
+                                ret_ty: Box::new(Term::u64_ty()),
+                                arms: vec![],
+                            }),
+                        },
+                        Term::app(drop_tok.clone(), Term::Var(3)),
+                    ),
+                ),
+            ),
+        );
+        infer_closed(&env, &non_tail_absurd)
+            .expect("R1V-S1-04: non-tail absurd branch joined before linear consumer must pass");
+
+        // Negative control 1: suspended Lam containing 0-arm match MUST NOT discharge outer linear token!
+        let bad_suspended_absurd = Term::lam(
+            Usage::One,
+            lin_tok.clone(),
+            Term::let_in(
+                Usage::Many,
+                Term::pi(Usage::Many, empty_ty.clone(), Term::u64_ty()),
+                Term::lam(
+                    Usage::Many,
+                    empty_ty.clone(),
+                    Term::Match {
+                        scrutinee: Box::new(Term::Var(0)),
+                        motive_arity: 0,
+                        ret_ty: Box::new(Term::u64_ty()),
+                        arms: vec![],
+                    },
+                ),
+                Term::u64_val(42),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_suspended_absurd).is_err(),
+            "R1V-S1-04 negative control: uncalled Lam with 0-arm match must NOT discharge linear token"
+        );
+
+        // Negative control 2: duplicating linear token BEFORE 0-arm match MUST STILL FAIL!
+        let bad_dup_before_absurd = Term::lam(
+            Usage::One,
+            lin_tok,
+            Term::lam(
+                Usage::Many,
+                empty_ty,
+                Term::let_in(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::app(drop_tok.clone(), Term::Var(1)),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::app(drop_tok, Term::Var(2)),
+                        Term::Match {
+                            scrutinee: Box::new(Term::Var(2)),
+                            motive_arity: 0,
+                            ret_ty: Box::new(Term::u64_ty()),
+                            arms: vec![],
+                        },
+                    ),
+                ),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_dup_before_absurd).is_err(),
+            "R1V-S1-04 negative control: duplicating linear token before 0-arm match must fail"
+        );
+    }
 }
