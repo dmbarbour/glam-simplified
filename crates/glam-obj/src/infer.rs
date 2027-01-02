@@ -157,7 +157,7 @@ pub fn register_used_synthetic_records(env: &mut Env, term: &Term) {
 
 /// True iff `contract` is a type-level synonym (`Sort(non-Prop)` or `Pi(..., Sort(non-Prop))`).
 /// True iff `contract` is a type- or predicate-level synonym (`Sort` or `Pi(..., Sort)`).
-pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
+pub fn is_type_alias_contract(contract: &Term) -> bool {
     match contract {
         Term::Sort(_) => true,
         Term::Pi { body_ty, .. } => is_type_alias_contract(body_ty),
@@ -2962,7 +2962,7 @@ pub fn partition_inductives_by_scc(items: &[IndGroupItem], env: &Env) -> Vec<Vec
 /// nominal structs' real constructors, registering `DataDecl`s in reverse-topological SCC order
 /// so indexed inductives referencing `Tag.A` see `Tag`'s real constructors and an isolated failing
 /// SCC can NEVER roll back unrelated inductives (`R12-S2-08`).
-pub(crate) fn build_pre_mode_env(
+pub fn build_pre_mode_env(
     base_env: &Env,
     data_items: &[IndGroupItem],
     nominal_structs: &[(String, glam_kernel::ResourceMode)],
