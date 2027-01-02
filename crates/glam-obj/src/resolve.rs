@@ -7855,7 +7855,7 @@ fn lower_with_struct(
     };
     check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
     ctx.bundle_deps.push(spath.clone());
-    let mut updates: BTreeMap<String, ObjTerm> = BTreeMap::new();
+    let mut updates: BTreeMap<String, (ObjTerm, usize)> = BTreeMap::new();
     for (fname, fval) in raw_updates {
         if !sinfo.field_set.contains(fname) {
             return Err(ObjError::UnknownField {
@@ -7863,8 +7863,11 @@ fn lower_with_struct(
                 field: fname.clone(),
             });
         }
+        // `R2V-S2-07`: meter shifted update subtrees against `MAX_LOWERED_NODES`!
+        let before = *ctx.lowered_nodes;
         let lowered_val = lower_obj_term(fval, ctx)?;
-        updates.insert(fname.clone(), lowered_val);
+        let val_cost = ctx.lowered_nodes.saturating_sub(before);
+        updates.insert(fname.clone(), (lowered_val, val_cost));
     }
     let scrut = lower_obj_term(scrut_raw, ctx)?;
     if sinfo.is_nominal() {
@@ -7872,7 +7875,8 @@ fn lower_with_struct(
         ctx.charge(m.saturating_add(3))?;
         let mut ctor_fields = Vec::with_capacity(m);
         for (i, (fname, _)) in sinfo.fields.iter().enumerate() {
-            if let Some(uval) = updates.get(fname) {
+            if let Some((uval, val_cost)) = updates.get(fname) {
+                ctx.charge(*val_cost)?;
                 ctor_fields.push(uval.shift(m as isize, 0));
             } else {
                 ctor_fields.push(ObjTerm::Var(m - 1 - i));
@@ -7899,7 +7903,8 @@ fn lower_with_struct(
     }
     let mut out_fields = Vec::with_capacity(sinfo.fields.len());
     for (fname, _) in &sinfo.fields {
-        if let Some(uval) = updates.get(fname) {
+        if let Some((uval, val_cost)) = updates.get(fname) {
+            ctx.charge(*val_cost)?;
             out_fields.push((fname.clone(), uval.shift(1, 0)));
         } else {
             out_fields.push((
