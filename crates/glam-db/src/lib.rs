@@ -9520,4 +9520,153 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
     }
+
+    #[test]
+    fn audit_r3h_hb_03_shallow_intervening_merge_and_missing_delta_parent_land_cleanly() {
+        use glam_hash::{ContentHash, SpecHash};
+        use glam_obj::{ParentEdge, SlotPath, SpecNode, parse_tx_sexpr};
+
+        let home = std::env::temp_dir().join(format!(
+            "glam_r3h_hb_03_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let db = GlamDb::open(&home).unwrap();
+
+        // Shallow bundle omits `C0`, includes `C1 = base` (`parents: [C0]`), side-branch `S1`
+        // (`parents: [C0]`, `delta: None`), and intervening merge `head = M` (`parents: [C1, S1]`).
+        let missing_c0 =
+            ContentHash::blake3(glam_hash::CanonicalHasher::new(b"shallow_missing_c0").finish());
+        let spec_c1 = db
+            .put_single_spec(&SpecNode {
+                parents: vec![],
+                clauses: parse_tx_sexpr("(:tx (:introduce a : :U64 = 1))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            })
+            .unwrap();
+        let spec_c1_sh = SpecHash::from_content_hash(spec_c1.clone());
+        let c1 = db
+            .put_commit(&CommitNode {
+                parents: vec![missing_c0.clone()],
+                root_spec: spec_c1,
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![SlotPath::single("a")],
+                witnesses: vec![],
+                change_id: Some("c1".into()),
+                author: "test".into(),
+                message: "c1".into(),
+                timestamp_s: 1,
+            })
+            .unwrap();
+        let spec_s1 = db
+            .put_single_spec(&SpecNode {
+                parents: vec![],
+                clauses: parse_tx_sexpr("(:tx (:introduce side : :U64 = 2))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            })
+            .unwrap();
+        let spec_s1_sh = SpecHash::from_content_hash(spec_s1.clone());
+        let s1 = db
+            .put_commit(&CommitNode {
+                parents: vec![missing_c0],
+                root_spec: spec_s1,
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![SlotPath::single("side")],
+                witnesses: vec![],
+                change_id: Some("s1".into()),
+                author: "test".into(),
+                message: "s1".into(),
+                timestamp_s: 2,
+            })
+            .unwrap();
+        let spec_m = db
+            .put_single_spec(&SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(spec_c1_sh.clone()),
+                    ParentEdge::static_parent(spec_s1_sh),
+                ],
+                clauses: vec![],
+            })
+            .unwrap();
+        let head_m = db
+            .put_commit(&CommitNode {
+                parents: vec![c1.clone(), s1],
+                root_spec: spec_m,
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![],
+                witnesses: vec![],
+                change_id: Some("m".into()),
+                author: "test".into(),
+                message: "merge head".into(),
+                timestamp_s: 3,
+            })
+            .unwrap();
+        db.upsert_ref(&RefEntry {
+            project: "sh_inter".into(),
+            ref_name: "head".into(),
+            kind: RefKind::Head,
+            commit_hash: head_m,
+            base_commit: None,
+            change_id: Some("m".into()),
+            updated_at: 3,
+        })
+        .unwrap();
+
+        // Draft branched from `c1` introducing disjoint slot `d`:
+        let d_delta = parse_tx_sexpr("(:tx (:introduce d : :U64 = 99))")
+            .unwrap()
+            .delta;
+        let spec_d = db
+            .put_single_spec(&SpecNode {
+                parents: vec![ParentEdge::static_parent(spec_c1_sh)],
+                clauses: d_delta.clauses.clone(),
+            })
+            .unwrap();
+        let commit_d = db
+            .put_commit(&CommitNode {
+                parents: vec![c1.clone()],
+                root_spec: spec_d,
+                delta: Some(d_delta),
+                read_set: FootprintSummary::default(),
+                write_set: vec![SlotPath::single("d")],
+                witnesses: vec![],
+                change_id: Some("d".into()),
+                author: "test".into(),
+                message: "draft d".into(),
+                timestamp_s: 4,
+            })
+            .unwrap();
+        db.upsert_ref(&RefEntry {
+            project: "sh_inter".into(),
+            ref_name: "wip/d".into(),
+            kind: RefKind::Draft,
+            commit_hash: commit_d,
+            base_commit: Some(c1),
+            change_id: Some("d".into()),
+            updated_at: 4,
+        })
+        .unwrap();
+
+        let out = db
+            .land_draft("sh_inter", "wip/d", "head", LandPolicy::AutoRebase)
+            .expect(
+                "R3H-HB-03: landing draft against shallow-merged intervening head MUST succeed",
+            );
+        assert!(
+            matches!(out, LandOutcome::Tier2Reverified { .. }),
+            "R3H-HB-03: expected Tier2Reverified fallback, got {out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

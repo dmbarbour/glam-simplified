@@ -6408,7 +6408,7 @@ fn build_mode_env<'a>(
         }
     }
     for info in data_schemas.values() {
-        for (_, pty) in &info.params {
+        for (_, pty) in info.params.iter().chain(info.indices.iter()) {
             crate::infer::register_used_synthetic_records(&mut env, pty);
             crate::abelian::insert_used_proof_builtins(&mut env, pty);
         }
@@ -6416,6 +6416,10 @@ fn build_mode_env<'a>(
             for (_, fty) in &c.fields {
                 crate::infer::register_used_synthetic_records(&mut env, fty);
                 crate::abelian::insert_used_proof_builtins(&mut env, fty);
+            }
+            for ridx in &c.ret_indices {
+                crate::infer::register_used_synthetic_records(&mut env, ridx);
+                crate::abelian::insert_used_proof_builtins(&mut env, ridx);
             }
         }
     }
@@ -9346,6 +9350,10 @@ fn compute_layer_and_impl_hashes(
                                     prior_decl_cache.insert_opaque(&mut layer_env, &dp, ct);
                                 }
                             }
+                            crate::infer::register_used_synthetic_records(
+                                &mut layer_env,
+                                &layer.contract,
+                            );
                             crate::abelian::insert_used_proof_builtins(
                                 &mut layer_env,
                                 &layer.contract,

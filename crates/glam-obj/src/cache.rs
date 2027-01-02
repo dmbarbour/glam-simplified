@@ -26,25 +26,33 @@ use crate::spec::{ReadDep, SpecStore};
 
 /// Per-`check_resolved` memoized `Arc<Decl>` + proof-builtin table so `insert_impl_dep_transitive`
 /// and `ReadDep::Interface` reuse elaborated slot declarations in `O(1)` (`R2H-HC-04`).
+type CachedSlotDecl = (Arc<Decl>, Vec<BuiltinId>, Vec<String>);
+
 #[derive(Default)]
 pub(crate) struct SlotDeclCache {
-    opaque: HashMap<SlotPath, (Arc<Decl>, Vec<BuiltinId>)>,
-    transparent: HashMap<SlotPath, (Arc<Decl>, Vec<BuiltinId>)>,
+    opaque: HashMap<SlotPath, CachedSlotDecl>,
+    transparent: HashMap<SlotPath, CachedSlotDecl>,
 }
 
 impl SlotDeclCache {
     pub(crate) fn insert_opaque(&mut self, env: &mut Env, dp: &SlotPath, ct: &Term) {
-        let (decl, builtins) = self.opaque.entry(dp.clone()).or_insert_with(|| {
+        let (decl, builtins, recs) = self.opaque.entry(dp.clone()).or_insert_with(|| {
             let mut bset = BTreeSet::new();
             crate::abelian::collect_used_proof_builtins(ct, &mut bset);
+            let mut rset = BTreeSet::new();
+            crate::infer::collect_used_synthetic_records(ct, &mut rset);
             (
                 Arc::new(Decl {
                     ty: ct.clone(),
                     body: None,
                 }),
                 bset.into_iter().collect(),
+                rset.into_iter().collect(),
             )
         });
+        for r in recs {
+            crate::infer::ensure_canonical_record_registered(env, r);
+        }
         crate::abelian::insert_proof_builtins(env, builtins);
         env.insert_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
     }
@@ -56,19 +64,26 @@ impl SlotDeclCache {
         ct: &Term,
         layers: &[crate::resolve::SlotLayer],
     ) {
-        let (decl, builtins) = self.transparent.entry(dp.clone()).or_insert_with(|| {
+        let (decl, builtins, recs) = self.transparent.entry(dp.clone()).or_insert_with(|| {
             let body = elaborate_layers(dp, layers);
             let mut bset = BTreeSet::new();
             crate::abelian::collect_used_proof_builtins(ct, &mut bset);
             crate::abelian::collect_used_proof_builtins(&body, &mut bset);
+            let mut rset = BTreeSet::new();
+            crate::infer::collect_used_synthetic_records(ct, &mut rset);
+            crate::infer::collect_used_synthetic_records(&body, &mut rset);
             (
                 Arc::new(Decl {
                     ty: ct.clone(),
                     body: Some(body),
                 }),
                 bset.into_iter().collect(),
+                rset.into_iter().collect(),
             )
         });
+        for r in recs {
+            crate::infer::ensure_canonical_record_registered(env, r);
+        }
         crate::abelian::insert_proof_builtins(env, builtins);
         env.insert_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
     }

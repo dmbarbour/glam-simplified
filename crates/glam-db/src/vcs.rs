@@ -3429,9 +3429,14 @@ impl GlamDb {
                 if !has_merge_commit {
                     deltas.push(d);
                 }
-            } else {
+            } else if !has_missing_delta {
                 let parent_spec = match c.parents.first() {
-                    Some(p) => Some(self.get_commit(p)?.root_spec),
+                    Some(p) => match self.get_commit(p) {
+                        Ok(pc) => Some(pc.root_spec),
+                        // `R3H-HB-03`: shallow cutoff parent absent from local DB -> mark missing delta!
+                        Err(DbError::UnknownCasNode(_)) => None,
+                        Err(e) => return Err(e),
+                    },
                     None => None,
                 };
                 if parent_spec.as_ref() != Some(&c.root_spec) {
@@ -3502,7 +3507,16 @@ impl GlamDb {
                 break;
             }
             steps += 1;
-            let c = self.get_commit(&cur)?;
+            let c = match self.get_commit(&cur) {
+                Ok(c) => c,
+                // `R3H-HB-03`: shallow-imported ancestor commit strictly below `target_head`
+                // degrades cleanly to `!trusted_linear_chain` (`semantic_diff` + Tier-2)!
+                Err(DbError::UnknownCasNode(_)) if &cur != target_head => {
+                    trusted_linear_chain = false;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             // Multi-parent merge commits or `delta: None` commits that modified `root_spec`
             // cannot rely solely on recorded `write_set`/`read_set`; fall back to `semantic_diff`
             // and escalate out of Tier 1 (`R4-S5-04`).
@@ -3531,7 +3545,12 @@ impl GlamDb {
                 }
             } else {
                 let parent_spec = match c.parents.first() {
-                    Some(p) => Some(self.get_commit(p)?.root_spec),
+                    Some(p) => match self.get_commit(p) {
+                        Ok(pc) => Some(pc.root_spec),
+                        // `R3H-HB-03`: shallow cutoff parent absent -> fall back to `semantic_diff`!
+                        Err(DbError::UnknownCasNode(_)) => None,
+                        Err(e) => return Err(e),
+                    },
                     None => None,
                 };
                 if parent_spec.as_ref() != Some(&c.root_spec) {

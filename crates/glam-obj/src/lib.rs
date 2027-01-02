@@ -12598,4 +12598,65 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r3h_hb_02_slot_decl_cache_registers_synthetic_records_for_prior_mult() {
+        let mut store = SpecStore::new();
+        let parent_doc = parse_tx_sexpr(
+            r#"(:tx
+              (:struct TyBox (t : (:Type 0 :linear)))
+              (:introduce tb : TyBox = (:new TyBox (t (:Record (a :U64)))))
+              (:introduce x : (:proj (:unfold tb) t) = (:record (a 10))))"#,
+        )
+        .expect("parse parent");
+        let hp = store.insert(SpecNode {
+            parents: parent_doc.delta.add_parents,
+            clauses: parent_doc.delta.clauses,
+        });
+        let child_doc = parse_tx_sexpr(
+            r#"(:tx
+              (:override x : (:proj (:unfold tb) t) =
+                (:record (a (:u64.add.wrap (:proj _x a) (:proj _x a))))))"#,
+        )
+        .expect("parse child");
+        let hc = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(hp)],
+            clauses: child_doc.delta.clauses,
+        });
+        let rep =
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), hc).expect("check child");
+        let x_slot = rep.resolved.slots.get(&SlotPath::single("x")).unwrap();
+        let ResolvedSlot::Term {
+            contract, layers, ..
+        } = x_slot
+        else {
+            panic!("expected Term slot");
+        };
+        assert_eq!(
+            layers[0].prior_mult,
+            Usage::Many,
+            "R3H-HB-02: SlotDeclCache must register synthetic record {{a:Val0}} so prior_mult is Usage::Many, not One"
+        );
+        // Verify elaborated term passes `glam_kernel::check` cleanly under the same `Env`!
+        let mut check_env = Env::new();
+        let tb_slot = rep.resolved.slots.get(&SlotPath::single("tb")).unwrap();
+        if let ResolvedSlot::Term {
+            contract: tb_ct, ..
+        } = tb_slot
+        {
+            let tb_body = tb_slot.elaborate_term(&SlotPath::single("tb")).unwrap();
+            crate::infer::register_used_synthetic_records(&mut check_env, tb_ct);
+            crate::infer::register_used_synthetic_records(&mut check_env, &tb_body);
+            check_env.insert_transparent(
+                glam_kernel::GlobalKey::slot("tb"),
+                tb_ct.clone(),
+                tb_body,
+            );
+        }
+        let elab_x = x_slot.elaborate_term(&SlotPath::single("x")).unwrap();
+        crate::infer::register_used_synthetic_records(&mut check_env, contract);
+        crate::infer::register_used_synthetic_records(&mut check_env, &elab_x);
+        glam_kernel::check(&check_env, &elab_x, contract)
+            .expect("R3H-HB-02: elaborate_term(x) must pass glam_kernel::check cleanly");
+    }
 }
