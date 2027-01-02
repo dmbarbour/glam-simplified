@@ -6127,21 +6127,21 @@ const MAX_LOWERED_NODES: usize = 250_000;
 /// lowering, stopping multi-slot trait-bundle / `StrVal` / `BytesVal` amplification (`R12-S2-05`).
 const MAX_OBJECT_LOWERED_NODES: usize = 500_000;
 
-struct LowerCtx<'a> {
-    caller: &'a SlotPath,
-    impl_deps: &'a BTreeSet<SlotPath>,
-    data_schemas: &'a BTreeMap<SlotPath, RawDataInfo>,
-    struct_schemas: &'a BTreeMap<SlotPath, RawStructInfo>,
-    struct_node_counts: &'a BTreeMap<SlotPath, usize>,
-    traits: &'a BTreeMap<SlotPath, TraitInfo>,
-    known_slots: &'a BTreeSet<SlotPath>,
-    bundle_guards: &'a [BundleGuard],
-    bundle_deps: &'a mut Vec<SlotPath>,
-    lowered_nodes: &'a mut usize,
-    object_lowered_nodes: &'a mut usize,
+struct LowerCtx<'s, 'm> {
+    caller: &'m SlotPath,
+    impl_deps: &'m BTreeSet<SlotPath>,
+    data_schemas: &'s BTreeMap<SlotPath, RawDataInfo>,
+    struct_schemas: &'s BTreeMap<SlotPath, RawStructInfo>,
+    struct_node_counts: &'s BTreeMap<SlotPath, usize>,
+    traits: &'s BTreeMap<SlotPath, TraitInfo>,
+    known_slots: &'s BTreeSet<SlotPath>,
+    bundle_guards: &'m [BundleGuard],
+    bundle_deps: &'m mut Vec<SlotPath>,
+    lowered_nodes: &'m mut usize,
+    object_lowered_nodes: &'m mut usize,
 }
 
-impl LowerCtx<'_> {
+impl LowerCtx<'_, '_> {
     #[inline]
     fn charge(&mut self, n: usize) -> Result<(), ObjError> {
         *self.lowered_nodes = self.lowered_nodes.saturating_add(n);
@@ -7051,7 +7051,7 @@ fn expand_using_binder_body(
     term: &ObjTerm,
     tpath: &SlotPath,
     tinfo: &TraitInfo,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
     depth: usize,
 ) -> Result<ObjTerm, ObjError> {
     ctx.charge(term.node_weight())?;
@@ -7267,7 +7267,7 @@ fn expand_using_binder_body(
     }
 }
 
-fn lower_obj_term(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError> {
+fn lower_obj_term(term: &ObjTerm, ctx: &mut LowerCtx<'_, '_>) -> Result<ObjTerm, ObjError> {
     ctx.charge(1)?;
     // Peel unary wrappers, `Let`, `Lam`/`Pi`, and plain `App` spines iteratively and split
     // every heavy lowering arm into `#[inline(never)]` helpers so debug stack frames stay
@@ -7366,7 +7366,7 @@ fn lower_obj_term(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Obj
 }
 
 #[inline(never)]
-fn lower_let_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError> {
+fn lower_let_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_, '_>) -> Result<ObjTerm, ObjError> {
     let mut frames = Vec::new();
     let mut cur = term;
     while let ObjTerm::Let {
@@ -7388,7 +7388,7 @@ fn lower_let_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Ob
 }
 
 #[inline(never)]
-fn lower_unary_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError> {
+fn lower_unary_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_, '_>) -> Result<ObjTerm, ObjError> {
     enum UnaryFrame<'a> {
         LazyVal,
         Force,
@@ -7462,7 +7462,7 @@ fn lower_unary_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, 
 }
 
 #[inline(never)]
-fn lower_pi_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError> {
+fn lower_pi_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_, '_>) -> Result<ObjTerm, ObjError> {
     let mut frames = Vec::new();
     let mut cur = term;
     while let ObjTerm::Pi {
@@ -7484,7 +7484,7 @@ fn lower_pi_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Obj
 }
 
 #[inline(never)]
-fn lower_lam_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError> {
+fn lower_lam_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_, '_>) -> Result<ObjTerm, ObjError> {
     let mut frames = Vec::new();
     let mut cur = term;
     while let ObjTerm::Lam {
@@ -7505,7 +7505,7 @@ fn lower_lam_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Ob
 }
 
 #[inline(never)]
-fn lower_app_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError> {
+fn lower_app_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_, '_>) -> Result<ObjTerm, ObjError> {
     if let Some((dpath, mut raw_args)) = extract_data_app_spine(term, ctx.data_schemas) {
         let mut l_args = Vec::with_capacity(raw_args.len());
         for a in raw_args.drain(..) {
@@ -7540,7 +7540,7 @@ fn validate_trait_guard(
     tpath: &SlotPath,
     tinfo: &TraitInfo,
     guard_id: Option<&str>,
-    ctx: &LowerCtx<'_>,
+    ctx: &LowerCtx<'_, '_>,
 ) -> Result<(), ObjError> {
     let Some(gid) = guard_id else {
         return Ok(());
@@ -7566,22 +7566,22 @@ fn validate_trait_guard(
 }
 
 #[inline(never)]
-fn lower_using_pi(
+fn lower_using_pi<'s>(
     trait_ref: &SchemaRef,
     outer_fn_mode: ResourceMode,
     body_ty: &ObjTerm,
     guard_id: Option<&str>,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'s, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let tpath = resolved_schema_path(trait_ref, ":using", ctx.caller)?.clone();
-    let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
+    let Some(tinfo): Option<&'s TraitInfo> = ctx.traits.get(&tpath) else {
         return Err(ObjError::InvalidTraitBundle {
             slot: ctx.caller.clone(),
             reason: format!("unknown trait '{}'", tpath.to_dotted()),
         });
     };
-    validate_trait_guard(&tpath, &tinfo, guard_id, ctx)?;
-    let expanded = expand_using_binder_body(body_ty, &tpath, &tinfo, ctx, 0)?;
+    validate_trait_guard(&tpath, tinfo, guard_id, ctx)?;
+    let expanded = expand_using_binder_body(body_ty, &tpath, tinfo, ctx, 0)?;
     let mut acc = lower_obj_term(&expanded, ctx)?;
     let mut seen_one = false;
     let mut modes = Vec::with_capacity(tinfo.members.len());
@@ -7610,21 +7610,21 @@ fn lower_using_pi(
 }
 
 #[inline(never)]
-fn lower_using_lam(
+fn lower_using_lam<'s>(
     trait_ref: &SchemaRef,
     body: &ObjTerm,
     guard_id: Option<&str>,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'s, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let tpath = resolved_schema_path(trait_ref, ":using", ctx.caller)?.clone();
-    let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
+    let Some(tinfo): Option<&'s TraitInfo> = ctx.traits.get(&tpath) else {
         return Err(ObjError::InvalidTraitBundle {
             slot: ctx.caller.clone(),
             reason: format!("unknown trait '{}'", tpath.to_dotted()),
         });
     };
-    validate_trait_guard(&tpath, &tinfo, guard_id, ctx)?;
-    let expanded = expand_using_binder_body(body, &tpath, &tinfo, ctx, 0)?;
+    validate_trait_guard(&tpath, tinfo, guard_id, ctx)?;
+    let expanded = expand_using_binder_body(body, &tpath, tinfo, ctx, 0)?;
     let mut acc = lower_obj_term(&expanded, ctx)?;
     let mut mglobals = BTreeSet::new();
     for m in tinfo.members.iter().rev() {
@@ -7640,22 +7640,22 @@ fn lower_using_lam(
     Ok(acc)
 }
 
-fn resolve_bundle_members(
+fn resolve_bundle_members<'s>(
     trait_ref: &SchemaRef,
     inst_ref: &SchemaRef,
     guard_id: Option<&str>,
     trait_guard_id: Option<&str>,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'s, '_>,
 ) -> Result<Vec<ObjTerm>, ObjError> {
     let tpath = resolved_schema_path(trait_ref, ":bundle trait", ctx.caller)?.clone();
     let ipath = resolved_schema_path(inst_ref, ":bundle instance", ctx.caller)?.clone();
-    let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
+    let Some(tinfo): Option<&'s TraitInfo> = ctx.traits.get(&tpath) else {
         return Err(ObjError::InvalidTraitBundle {
             slot: ctx.caller.clone(),
             reason: format!("unknown trait '{}'", tpath.to_dotted()),
         });
     };
-    validate_trait_guard(&tpath, &tinfo, trait_guard_id, ctx)?;
+    validate_trait_guard(&tpath, tinfo, trait_guard_id, ctx)?;
     let exact_guard = match guard_id {
         Some(gid) => {
             let Some(bg) = ctx.bundle_guards.iter().find(|bg| bg.id_hex() == gid) else {
@@ -7698,7 +7698,7 @@ fn resolve_bundle_members(
 fn lower_bundle_app(
     fun: &ObjTerm,
     arg: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let ObjTerm::Bundle {
         trait_ref,
@@ -7726,7 +7726,7 @@ fn lower_bundle_app(
 fn lower_auto(
     callee: &ObjTerm,
     args: &[ObjTerm],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let l_callee = lower_obj_term(callee, ctx)?;
     let mut l_args = Vec::with_capacity(args.len());
@@ -7756,41 +7756,45 @@ fn lower_auto(
 }
 
 #[inline(never)]
-fn lower_match_data(
+fn lower_match_data<'s>(
     data: &SchemaRef,
     scrutinee: &ObjTerm,
     motive_arity: usize,
     ret_ty: &ObjTerm,
     arms: &[ObjNamedMatchArm],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'s, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let dpath = resolved_schema_path(data, ":match", ctx.caller)?.clone();
-    let (is_opaque, ctor_map): (bool, BTreeMap<String, (usize, usize)>) =
-        if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
-            (
-                dinfo.is_opaque,
-                dinfo
-                    .ctor_index
-                    .iter()
-                    .map(|(n, &idx)| (n.clone(), (idx, dinfo.ctors[idx].1.len())))
-                    .collect(),
-            )
-        } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
-            && sinfo.is_nominal()
-        {
-            let mut m = BTreeMap::new();
-            m.insert("Mk".to_string(), (0, sinfo.fields.len()));
-            (sinfo.is_opaque, m)
-        } else {
-            return Err(ObjError::NotADataSchema(dpath));
-        };
+    enum MatchSchema<'s> {
+        Data(&'s RawDataInfo),
+        NominalStruct(usize),
+    }
+    let (is_opaque, schema_kind) = if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
+        (dinfo.is_opaque, MatchSchema::Data(dinfo))
+    } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
+        && sinfo.is_nominal()
+    {
+        (
+            sinfo.is_opaque,
+            MatchSchema::NominalStruct(sinfo.fields.len()),
+        )
+    } else {
+        return Err(ObjError::NotADataSchema(dpath));
+    };
     check_opaque_access(ctx.caller, &dpath, is_opaque, ctx.impl_deps)?;
     ctx.bundle_deps.push(dpath.clone());
     let l_scrut = lower_obj_term(scrutinee, ctx)?;
     let l_ret_ty = lower_obj_term(ret_ty, ctx)?;
     let mut l_arms: Vec<ObjMatchArm> = Vec::with_capacity(arms.len());
     for arm in arms {
-        let Some(&(cidx, arity)) = ctor_map.get(&arm.ctor_name) else {
+        let ctor_entry = match schema_kind {
+            MatchSchema::Data(dinfo) => dinfo
+                .ctor_index
+                .get(&arm.ctor_name)
+                .map(|&idx| (idx, dinfo.ctors[idx].1.len())),
+            MatchSchema::NominalStruct(nfields) => (arm.ctor_name == "Mk").then_some((0, nfields)),
+        };
+        let Some((cidx, arity)) = ctor_entry else {
             return Err(ObjError::UnknownCtor {
                 data: dpath.clone(),
                 ctor: arm.ctor_name.clone(),
@@ -7823,13 +7827,13 @@ fn lower_match_data(
 }
 
 #[inline(never)]
-fn lower_new_struct(
+fn lower_new_struct<'s>(
     schema: &SchemaRef,
     raw_fields: &[(String, ObjTerm)],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'s, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let spath = resolved_schema_path(schema, ":new", ctx.caller)?.clone();
-    let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
+    let Some(sinfo): Option<&'s RawStructInfo> = ctx.struct_schemas.get(&spath) else {
         return Err(ObjError::NotAStructSchema(spath));
     };
     check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
@@ -7867,14 +7871,14 @@ fn lower_new_struct(
 }
 
 #[inline(never)]
-fn lower_with_struct(
+fn lower_with_struct<'s>(
     schema: &SchemaRef,
     scrut_raw: &ObjTerm,
     raw_updates: &[(String, ObjTerm)],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'s, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let spath = resolved_schema_path(schema, ":with", ctx.caller)?.clone();
-    let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
+    let Some(sinfo): Option<&'s RawStructInfo> = ctx.struct_schemas.get(&spath) else {
         return Err(ObjError::NotAStructSchema(spath));
     };
     check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
@@ -8027,7 +8031,7 @@ fn charge_non_nominal_struct(
     spath: &SlotPath,
     sinfo: &RawStructInfo,
     copies: usize,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<(), ObjError> {
     if !sinfo.is_nominal() && copies > 0 {
         let cost = ctx
@@ -8041,15 +8045,15 @@ fn charge_non_nominal_struct(
 }
 
 #[inline(never)]
-fn lower_focus_field(
+fn lower_focus_field<'s>(
     schema: &SchemaRef,
     base_raw: &ObjTerm,
     field: &str,
     body_raw: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'s, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let spath = resolved_schema_path(schema, ":focus", ctx.caller)?.clone();
-    let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
+    let Some(sinfo): Option<&'s RawStructInfo> = ctx.struct_schemas.get(&spath) else {
         return Err(ObjError::NotAStructSchema(spath));
     };
     check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
@@ -8066,7 +8070,7 @@ fn lower_focus_field(
     let body_cost = ctx.lowered_nodes.saturating_sub(before_body);
     let m = sinfo.fields.len();
     ctx.charge(m.saturating_add(4).saturating_add(body_cost))?;
-    charge_non_nominal_struct(&spath, &sinfo, 2, ctx)?;
+    charge_non_nominal_struct(&spath, sinfo, 2, ctx)?;
     if sinfo.is_nominal() {
         let mut focused_body = Some(body.remap_var0_and_shift(m - 1 - t_idx, m));
         let mut ctor_fields = Vec::with_capacity(m);
@@ -8080,11 +8084,11 @@ fn lower_focus_field(
         return Ok(ObjTerm::Match {
             scrutinee: Box::new(base),
             motive_arity: 0,
-            ret_ty: Box::new(struct_type_obj(&spath, &sinfo)),
+            ret_ty: Box::new(struct_type_obj(&spath, sinfo)),
             arms: vec![ObjMatchArm {
                 ctor_idx: 0,
                 field_count: m,
-                body: struct_build_obj(&spath, &sinfo, ctor_fields),
+                body: struct_build_obj(&spath, sinfo, ctor_fields),
             }],
         });
     }
@@ -8120,20 +8124,20 @@ fn lower_focus_field(
 }
 
 #[inline(never)]
-fn lower_zoom_struct(
+fn lower_zoom_struct<'s>(
     outer_ref: &SchemaRef,
     sub_ref: &SchemaRef,
     base_raw: &ObjTerm,
     body_raw: &ObjTerm,
     result_ty_raw: Option<&ObjTerm>,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'s, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let opath = resolved_schema_path(outer_ref, ":zoom outer", ctx.caller)?.clone();
     let spath = resolved_schema_path(sub_ref, ":zoom sub", ctx.caller)?.clone();
-    let Some(oinfo) = ctx.struct_schemas.get(&opath).cloned() else {
+    let Some(oinfo): Option<&'s RawStructInfo> = ctx.struct_schemas.get(&opath) else {
         return Err(ObjError::NotAStructSchema(opath));
     };
-    let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
+    let Some(sinfo): Option<&'s RawStructInfo> = ctx.struct_schemas.get(&spath) else {
         return Err(ObjError::NotAStructSchema(spath));
     };
     check_opaque_access(ctx.caller, &opath, oinfo.is_opaque, ctx.impl_deps)?;
@@ -8178,8 +8182,8 @@ fn lower_zoom_struct(
     if rty_cost > 0 {
         ctx.charge(rty_cost.saturating_mul(2))?;
     }
-    charge_non_nominal_struct(&opath, &oinfo, if res_ty.is_some() { 4 } else { 2 }, ctx)?;
-    charge_non_nominal_struct(&spath, &sinfo, 2, ctx)?;
+    charge_non_nominal_struct(&opath, oinfo, if res_ty.is_some() { 4 } else { 2 }, ctx)?;
+    charge_non_nominal_struct(&spath, sinfo, 2, ctx)?;
 
     let outer_binders = if oinfo.is_nominal() { m } else { 1 };
     let sub_mult = if sinfo.mode.is_substructural() {
@@ -8192,14 +8196,14 @@ fn lower_zoom_struct(
     } else {
         Usage::Many
     };
-    let outer_ty = struct_type_obj(&opath, &oinfo);
-    let sub_ty = struct_type_obj(&spath, &sinfo);
+    let outer_ty = struct_type_obj(&opath, oinfo);
+    let sub_ty = struct_type_obj(&spath, sinfo);
 
     let sub_init_vals: Vec<ObjTerm> = sub_to_outer
         .iter()
-        .map(|&oi| read_outer_field(&oinfo, oi, 0))
+        .map(|&oi| read_outer_field(oinfo, oi, 0))
         .collect();
-    let sub_init = struct_build_obj(&spath, &sinfo, sub_init_vals);
+    let sub_init = struct_build_obj(&spath, sinfo, sub_init_vals);
     let sub_call = ObjTerm::let_in(
         sub_mult,
         sub_ty.shift(outer_binders as isize, 0),
@@ -8216,10 +8220,10 @@ fn lower_zoom_struct(
                 if let Some(j) = sub_slot {
                     vals.push(ObjTerm::Var(k - 1 - j));
                 } else {
-                    vals.push(read_outer_field(&oinfo, i, 2 + k));
+                    vals.push(read_outer_field(oinfo, i, 2 + k));
                 }
             }
-            let outer_val = struct_build_obj(&opath, &oinfo, vals);
+            let outer_val = struct_build_obj(&opath, oinfo, vals);
             ObjTerm::Match {
                 scrutinee: Box::new(ObjTerm::Var(1)),
                 motive_arity: 0,
@@ -8244,10 +8248,10 @@ fn lower_zoom_struct(
                         field: sinfo.fields[*j].0.clone(),
                     });
                 } else {
-                    vals.push(read_outer_field(&oinfo, i, 2));
+                    vals.push(read_outer_field(oinfo, i, 2));
                 }
             }
-            let outer_val = struct_build_obj(&opath, &oinfo, vals);
+            let outer_val = struct_build_obj(&opath, oinfo, vals);
             ObjTerm::pair(
                 outer_mult,
                 outer_val,
@@ -8256,7 +8260,7 @@ fn lower_zoom_struct(
             )
         };
         let lp = ObjTerm::let_pair(sub_call, reassemble_in_pair);
-        return Ok(wrap_outer_destruct(&oinfo, base, top_ret_ty, lp));
+        return Ok(wrap_outer_destruct(oinfo, base, top_ret_ty, lp));
     }
 
     let reassembled = if sinfo.is_nominal() {
@@ -8265,7 +8269,7 @@ fn lower_zoom_struct(
             if let Some(j) = sub_slot {
                 vals.push(ObjTerm::Var(k - 1 - j));
             } else {
-                vals.push(read_outer_field(&oinfo, i, k));
+                vals.push(read_outer_field(oinfo, i, k));
             }
         }
         ObjTerm::Match {
@@ -8275,7 +8279,7 @@ fn lower_zoom_struct(
             arms: vec![ObjMatchArm {
                 ctor_idx: 0,
                 field_count: k,
-                body: struct_build_obj(&opath, &oinfo, vals),
+                body: struct_build_obj(&opath, oinfo, vals),
             }],
         }
     } else {
@@ -8287,39 +8291,39 @@ fn lower_zoom_struct(
                     field: sinfo.fields[*j].0.clone(),
                 });
             } else {
-                vals.push(read_outer_field(&oinfo, i, 1));
+                vals.push(read_outer_field(oinfo, i, 1));
             }
         }
         ObjTerm::let_in(
             Usage::Many,
             sub_ty.shift(outer_binders as isize, 0),
             sub_call,
-            struct_build_obj(&opath, &oinfo, vals),
+            struct_build_obj(&opath, oinfo, vals),
         )
     };
-    Ok(wrap_outer_destruct(&oinfo, base, outer_ty, reassembled))
+    Ok(wrap_outer_destruct(oinfo, base, outer_ty, reassembled))
 }
 
 #[inline(never)]
-fn lower_split_state(
+fn lower_split_state<'s>(
     outer_ref: &SchemaRef,
     left_ref: &SchemaRef,
     right_ref: &SchemaRef,
     base_raw: &ObjTerm,
     borrow_field: Option<&str>,
     body_raw: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'s, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let opath = resolved_schema_path(outer_ref, ":split-state outer", ctx.caller)?.clone();
     let lpath = resolved_schema_path(left_ref, ":split-state left", ctx.caller)?.clone();
     let rpath = resolved_schema_path(right_ref, ":split-state right", ctx.caller)?.clone();
-    let Some(oinfo) = ctx.struct_schemas.get(&opath).cloned() else {
+    let Some(oinfo): Option<&'s RawStructInfo> = ctx.struct_schemas.get(&opath) else {
         return Err(ObjError::NotAStructSchema(opath));
     };
-    let Some(linfo) = ctx.struct_schemas.get(&lpath).cloned() else {
+    let Some(linfo): Option<&'s RawStructInfo> = ctx.struct_schemas.get(&lpath) else {
         return Err(ObjError::NotAStructSchema(lpath));
     };
-    let Some(rinfo) = ctx.struct_schemas.get(&rpath).cloned() else {
+    let Some(rinfo): Option<&'s RawStructInfo> = ctx.struct_schemas.get(&rpath) else {
         return Err(ObjError::NotAStructSchema(rpath));
     };
     check_opaque_access(ctx.caller, &opath, oinfo.is_opaque, ctx.impl_deps)?;
@@ -8410,9 +8414,9 @@ fn lower_split_state(
             .saturating_add(12)
             .saturating_add(body_cost),
     )?;
-    charge_non_nominal_struct(&opath, &oinfo, 3, ctx)?;
-    charge_non_nominal_struct(&lpath, &linfo, 1, ctx)?;
-    charge_non_nominal_struct(&rpath, &rinfo, 1, ctx)?;
+    charge_non_nominal_struct(&opath, oinfo, 3, ctx)?;
+    charge_non_nominal_struct(&lpath, linfo, 1, ctx)?;
+    charge_non_nominal_struct(&rpath, rinfo, 1, ctx)?;
 
     let outer_binders = if oinfo.is_nominal() { m } else { 1 };
     let left_mult = if linfo.mode.is_substructural() {
@@ -8425,9 +8429,9 @@ fn lower_split_state(
     } else {
         Usage::Many
     };
-    let outer_ty = struct_type_obj(&opath, &oinfo);
-    let left_ty = struct_type_obj(&lpath, &linfo);
-    let right_ty = struct_type_obj(&rpath, &rinfo);
+    let outer_ty = struct_type_obj(&opath, oinfo);
+    let left_ty = struct_type_obj(&lpath, linfo);
+    let right_ty = struct_type_obj(&rpath, rinfo);
 
     let build_reassemble = |has_borrow: bool| -> ObjTerm {
         let base_extra = if has_borrow { 4 } else { 2 }; // Borrow(2) + LetPair(2) vs LetPair(2)
@@ -8463,11 +8467,11 @@ fn lower_split_state(
                     // Restored borrow target sits at `Var(1)` in `Borrow.cont` -> `Var(3)` inside `LetPair`.
                     ObjTerm::Var(3 + extra_l + extra_r)
                 }
-                FieldOwner::Frame => read_outer_field(&oinfo, i, total_extra),
+                FieldOwner::Frame => read_outer_field(oinfo, i, total_extra),
             };
             outer_vals.push(v);
         }
-        let mut inner = struct_build_obj(&opath, &oinfo, outer_vals);
+        let mut inner = struct_build_obj(&opath, oinfo, outer_vals);
         if rinfo.is_nominal() {
             // `r_new` is `Var(extra_l)` after unpacking `l_new` (`Var(0)` before unpacking `l_new`).
             inner = ObjTerm::Match {
@@ -8503,14 +8507,14 @@ fn lower_split_state(
         // Inside `obs`, `&rf` sits at `Var(0)`, so outer fields sit `1` deeper (`extra = 1`).
         let left_init_vals: Vec<ObjTerm> = left_to_outer
             .iter()
-            .map(|&oi| read_outer_field(&oinfo, oi, 1))
+            .map(|&oi| read_outer_field(oinfo, oi, 1))
             .collect();
         let right_init_vals: Vec<ObjTerm> = right_to_outer
             .iter()
-            .map(|&oi| read_outer_field(&oinfo, oi, 2))
+            .map(|&oi| read_outer_field(oinfo, oi, 2))
             .collect();
-        let left_init = struct_build_obj(&lpath, &linfo, left_init_vals);
-        let right_init = struct_build_obj(&rpath, &rinfo, right_init_vals);
+        let left_init = struct_build_obj(&lpath, linfo, left_init_vals);
+        let right_init = struct_build_obj(&rpath, rinfo, right_init_vals);
         let obs = ObjTerm::let_in(
             left_mult,
             left_ty.shift((outer_binders + 1) as isize, 0),
@@ -8523,20 +8527,20 @@ fn lower_split_state(
             ),
         );
         let cont = ObjTerm::let_pair(ObjTerm::Var(0), build_reassemble(true));
-        let borrowed = ObjTerm::borrow(read_outer_field(&oinfo, bf_idx, 0), obs, cont);
-        return Ok(wrap_outer_destruct(&oinfo, base, outer_ty, borrowed));
+        let borrowed = ObjTerm::borrow(read_outer_field(oinfo, bf_idx, 0), obs, cont);
+        return Ok(wrap_outer_destruct(oinfo, base, outer_ty, borrowed));
     }
 
     let left_init_vals: Vec<ObjTerm> = left_to_outer
         .iter()
-        .map(|&oi| read_outer_field(&oinfo, oi, 0))
+        .map(|&oi| read_outer_field(oinfo, oi, 0))
         .collect();
     let right_init_vals: Vec<ObjTerm> = right_to_outer
         .iter()
-        .map(|&oi| read_outer_field(&oinfo, oi, 1))
+        .map(|&oi| read_outer_field(oinfo, oi, 1))
         .collect();
-    let left_init = struct_build_obj(&lpath, &linfo, left_init_vals);
-    let right_init = struct_build_obj(&rpath, &rinfo, right_init_vals);
+    let left_init = struct_build_obj(&lpath, linfo, left_init_vals);
+    let right_init = struct_build_obj(&rpath, rinfo, right_init_vals);
     let pair_call = ObjTerm::let_in(
         left_mult,
         left_ty.shift(outer_binders as isize, 0),
@@ -8549,7 +8553,7 @@ fn lower_split_state(
         ),
     );
     let lp = ObjTerm::let_pair(pair_call, build_reassemble(false));
-    Ok(wrap_outer_destruct(&oinfo, base, outer_ty, lp))
+    Ok(wrap_outer_destruct(oinfo, base, outer_ty, lp))
 }
 
 #[inline(never)]
@@ -8558,7 +8562,7 @@ fn lower_ctor(
     ctor: &ObjCtorRef,
     type_args: &[ObjTerm],
     fields: &[ObjTerm],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let dpath = resolved_schema_path(data, "Ctor", ctx.caller)?.clone();
     let mut l_ta = Vec::with_capacity(type_args.len());
@@ -8623,7 +8627,7 @@ fn lower_ctor(
 }
 
 #[inline(never)]
-fn lower_slot(sr: &SlotRef, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError> {
+fn lower_slot(sr: &SlotRef, ctx: &mut LowerCtx<'_, '_>) -> Result<ObjTerm, ObjError> {
     match sr {
         SlotRef::Final { depth: 0, path } => {
             if ctx.data_schemas.contains_key(path) {
@@ -8669,7 +8673,7 @@ fn lower_slot(sr: &SlotRef, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError>
 #[inline(never)]
 fn lower_record_val(
     fields: &[(String, ObjTerm)],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let mut out = Vec::with_capacity(fields.len());
     for (k, v) in fields {
@@ -8685,7 +8689,7 @@ fn lower_record_val(
 }
 
 #[inline(never)]
-fn lower_compound(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError> {
+fn lower_compound(term: &ObjTerm, ctx: &mut LowerCtx<'_, '_>) -> Result<ObjTerm, ObjError> {
     // Dispatch each compound variant to a tiny `#[inline(never)]` leaf helper so debug stack
     // frames stay `<= 1.5 KiB/level` even for 256-deep wire `If`/`Pair`/`Borrow` trees (`R8-S2-04`)!
     match term {
@@ -8736,7 +8740,7 @@ fn lower_c_sigma(
     fst_mult: Usage,
     fst_ty: &ObjTerm,
     snd_ty: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     Ok(ObjTerm::sigma(
         fst_mult,
@@ -8751,7 +8755,7 @@ fn lower_c_pair(
     fst: &ObjTerm,
     snd: &ObjTerm,
     sigma_ty: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     Ok(ObjTerm::pair(
         fst_mult,
@@ -8765,7 +8769,7 @@ fn lower_c_pair(
 fn lower_c_let_pair(
     pair: &ObjTerm,
     body: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     Ok(ObjTerm::let_pair(
         lower_obj_term(pair, ctx)?,
@@ -8778,7 +8782,7 @@ fn lower_c_if(
     cond: &ObjTerm,
     then_br: &ObjTerm,
     else_br: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     Ok(ObjTerm::If {
         cond: Box::new(lower_obj_term(cond, ctx)?),
@@ -8791,7 +8795,7 @@ fn lower_c_if(
 fn lower_c_primop(
     op: glam_kernel::PrimOp,
     args: &[ObjTerm],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let mut out = Vec::with_capacity(args.len());
     for a in args {
@@ -8805,7 +8809,7 @@ fn lower_c_eq(
     ty: &ObjTerm,
     lhs: &ObjTerm,
     rhs: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     Ok(ObjTerm::eq(
         lower_obj_term(ty, ctx)?,
@@ -8815,7 +8819,11 @@ fn lower_c_eq(
 }
 
 #[inline(never)]
-fn lower_c_refl(ty: &ObjTerm, val: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, ObjError> {
+fn lower_c_refl(
+    ty: &ObjTerm,
+    val: &ObjTerm,
+    ctx: &mut LowerCtx<'_, '_>,
+) -> Result<ObjTerm, ObjError> {
     Ok(ObjTerm::refl(
         lower_obj_term(ty, ctx)?,
         lower_obj_term(val, ctx)?,
@@ -8825,7 +8833,7 @@ fn lower_c_refl(ty: &ObjTerm, val: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<O
 #[inline(never)]
 fn lower_c_record_ty(
     fs: &[(String, ObjTerm)],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let mut out = Vec::with_capacity(fs.len());
     for (k, v) in fs {
@@ -8844,7 +8852,7 @@ fn lower_c_record_ty(
 fn lower_c_array_ty(
     len: &ObjTerm,
     elem_ty: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     Ok(ObjTerm::array_ty(
         lower_obj_term(len, ctx)?,
@@ -8856,7 +8864,7 @@ fn lower_c_array_ty(
 fn lower_c_data_ty(
     data: &SchemaRef,
     args: &[ObjTerm],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let dpath = resolved_schema_path(data, "DataTy", ctx.caller)?.clone();
     let mut out = Vec::with_capacity(args.len());
@@ -8875,7 +8883,7 @@ fn lower_c_match(
     motive_arity: usize,
     ret_ty: &ObjTerm,
     arms: &[ObjMatchArm],
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let s = lower_obj_term(scrutinee, ctx)?;
     let r = lower_obj_term(ret_ty, ctx)?;
@@ -8902,7 +8910,7 @@ fn lower_c_rec(
     arg_ty: &ObjTerm,
     ret_ty: &ObjTerm,
     body: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     let mut lip = Vec::with_capacity(index_params.len());
     for (im, ity) in index_params {
@@ -8922,7 +8930,7 @@ fn lower_c_borrow(
     target: &ObjTerm,
     obs: &ObjTerm,
     cont: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     Ok(ObjTerm::borrow(
         lower_obj_term(target, ctx)?,
@@ -8935,7 +8943,7 @@ fn lower_c_borrow(
 fn lower_c_try_alt(
     primary: &ObjTerm,
     fallback: &ObjTerm,
-    ctx: &mut LowerCtx<'_>,
+    ctx: &mut LowerCtx<'_, '_>,
 ) -> Result<ObjTerm, ObjError> {
     Ok(ObjTerm::try_alt(
         lower_obj_term(primary, ctx)?,
@@ -9169,6 +9177,31 @@ fn compute_layer_and_impl_hashes(
                     let mut built_layers = Vec::with_capacity(slot.layers.len());
                     let mut prev_iface: Option<InterfaceHash> = None;
                     let mut prev_impl: Option<ImplHash> = None;
+                    // `R3H-HC-03`: precompute prefix weights (incl. `l.deps.len()`) and accumulate
+                    // lower-layer deps incrementally (`O(L * K)` instead of `O(L^2 * K)`), bounded
+                    // by `MAX_PRIOR_ELAB_NODES`!
+                    let layer_prefix_costs: Vec<usize> = if slot.layers.len() > 1 {
+                        let mut pref = Vec::with_capacity(slot.layers.len() + 1);
+                        pref.push(0usize);
+                        let mut sum = 0usize;
+                        for l in &slot.layers {
+                            let lc = count_term_nodes_capped(&l.term, MAX_PRIOR_ELAB_NODES)
+                                .saturating_add(count_term_nodes_capped(
+                                    &l.contract,
+                                    MAX_PRIOR_ELAB_NODES,
+                                ))
+                                .saturating_add(l.deps.len());
+                            sum = sum.saturating_add(lc);
+                            pref.push(sum);
+                        }
+                        pref
+                    } else {
+                        Vec::new()
+                    };
+                    let mut prior_elab_nodes: usize = 0;
+                    let mut cum_prior_ifaces: HashSet<SlotPath> = HashSet::new();
+                    let mut cum_prior_impls: HashSet<SlotPath> = HashSet::new();
+                    let mut cum_seeded_up_to: usize = 0;
 
                     for (layer_idx, layer) in slot.layers.iter().enumerate() {
                         let layer_iface = hash_interface(&layer.contract);
@@ -9276,33 +9309,69 @@ fn compute_layer_and_impl_hashes(
                             );
                             let mut impl_work: Vec<SlotPath> = Vec::new();
                             let mut visited_impls: HashSet<SlotPath> = HashSet::new();
-                            let mut seed_dep =
+                            let seed_dep =
                                 |d: &ReadDep,
                                  env: &mut glam_kernel::Env,
-                                 decl_cache: &mut crate::cache::SlotDeclCache| match d {
-                                    ReadDep::Interface { path: dp, .. } => {
-                                        if !visited_impls.contains(dp) {
-                                            if let Some(ct) = abstracts.get(dp) {
-                                                decl_cache.insert_opaque(env, dp, ct);
-                                            } else if let Some(pt) = terms.get(dp) {
-                                                decl_cache.insert_opaque(env, dp, &pt.contract);
+                                 decl_cache: &mut crate::cache::SlotDeclCache,
+                                 impl_work: &mut Vec<SlotPath>| {
+                                    match d {
+                                        ReadDep::Interface { path: dp, .. } => {
+                                            if !visited_impls.contains(dp) {
+                                                if let Some(ct) = abstracts.get(dp) {
+                                                    decl_cache.insert_opaque(env, dp, ct);
+                                                } else if let Some(pt) = terms.get(dp) {
+                                                    decl_cache.insert_opaque(env, dp, &pt.contract);
+                                                }
                                             }
                                         }
+                                        ReadDep::Impl { path: dp, .. } => {
+                                            impl_work.push(dp.clone());
+                                        }
+                                        _ => {}
                                     }
-                                    ReadDep::Impl { path: dp, .. } => {
-                                        impl_work.push(dp.clone());
-                                    }
-                                    _ => {}
                                 };
                             if transparent_prior {
-                                for lower in &slot.layers[..scope_idx] {
-                                    for ld in &lower.deps {
-                                        seed_dep(ld, &mut layer_env, &mut prior_decl_cache);
+                                prior_elab_nodes =
+                                    prior_elab_nodes.saturating_add(layer_prefix_costs[scope_idx]);
+                                if prior_elab_nodes > MAX_PRIOR_ELAB_NODES {
+                                    return Err(ObjError::ResourceLimitExceeded(format!(
+                                        "cumulative PriorImpl resolution exceeded limit ({MAX_PRIOR_ELAB_NODES} nodes) at '{}'",
+                                        path
+                                    )));
+                                }
+                                while cum_seeded_up_to < scope_idx {
+                                    for ld in &slot.layers[cum_seeded_up_to].deps {
+                                        match ld {
+                                            ReadDep::Interface { path: dp, .. } => {
+                                                cum_prior_ifaces.insert(dp.clone());
+                                            }
+                                            ReadDep::Impl { path: dp, .. } => {
+                                                cum_prior_impls.insert(dp.clone());
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    cum_seeded_up_to += 1;
+                                }
+                                for dp in &cum_prior_impls {
+                                    impl_work.push(dp.clone());
+                                }
+                                for dp in &cum_prior_ifaces {
+                                    if !visited_impls.contains(dp) {
+                                        if let Some(ct) = abstracts.get(dp) {
+                                            prior_decl_cache.insert_opaque(&mut layer_env, dp, ct);
+                                        } else if let Some(pt) = terms.get(dp) {
+                                            prior_decl_cache.insert_opaque(
+                                                &mut layer_env,
+                                                dp,
+                                                &pt.contract,
+                                            );
+                                        }
                                     }
                                 }
                             }
                             for nd in &scope_layer.deps {
-                                seed_dep(nd, &mut layer_env, &mut prior_decl_cache);
+                                seed_dep(nd, &mut layer_env, &mut prior_decl_cache, &mut impl_work);
                             }
                             while let Some(dp) = impl_work.pop() {
                                 if !visited_impls.insert(dp.clone()) {

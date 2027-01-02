@@ -173,28 +173,34 @@ fn large_elim_ok(env: &Env, d: &InductiveDecl) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Env {
     decls: BTreeMap<GlobalKey, Arc<Decl>>,
-    inductives: BTreeMap<String, Arc<InductiveDecl>>,
+    inductives: Arc<BTreeMap<String, Arc<InductiveDecl>>>,
 }
 
 impl Env {
     pub fn new() -> Self {
         Self::default()
     }
+    fn inds_mut(&mut self) -> &mut BTreeMap<String, Arc<InductiveDecl>> {
+        Arc::make_mut(&mut self.inductives)
+    }
     pub fn insert_opaque(&mut self, key: impl Into<GlobalKey>, ty: Term) {
-        self.decls
-            .insert(key.into(), Arc::new(Decl { ty, body: None }));
+        self.insert_decl_arc(key, Arc::new(Decl { ty, body: None }));
     }
     pub fn insert_transparent(&mut self, key: impl Into<GlobalKey>, ty: Term, body: Term) {
-        self.decls.insert(
-            key.into(),
+        self.insert_decl_arc(
+            key,
             Arc::new(Decl {
                 ty,
                 body: Some(body),
             }),
         );
     }
-    pub fn insert_decl_arc(&mut self, key: impl Into<GlobalKey>, decl: Arc<Decl>) {
-        self.decls.insert(key.into(), decl);
+    pub fn insert_decl_arc(
+        &mut self,
+        key: impl Into<GlobalKey>,
+        decl: Arc<Decl>,
+    ) -> Option<Arc<Decl>> {
+        self.decls.insert(key.into(), decl)
     }
     pub fn get(&self, key: &GlobalKey) -> Option<&Decl> {
         self.decls.get(key).map(Arc::as_ref)
@@ -224,7 +230,7 @@ impl Env {
     /// Monotonically merge inductives from `other` into `self` (`R1H-HB-04`, `R2V-S1-03`).
     pub fn merge_inductives_from(&mut self, other: &Env) -> Result<(), (String, KernelError)> {
         let mut to_add = Vec::new();
-        for (k, v) in &other.inductives {
+        for (k, v) in other.inductives.as_ref() {
             match self.inductives.get(k) {
                 Some(e) if e == v => {}
                 Some(_) => return Err(non_pos_err(k, "conflicting inductive merge")),
@@ -242,9 +248,8 @@ impl Env {
         }) {
             return Err(non_pos_err(to_add[0].0, "incompatible decl env in merge"));
         }
-        for (k, v) in to_add {
-            self.inductives.insert(k.clone(), v.clone());
-        }
+        self.inds_mut()
+            .extend(to_add.into_iter().map(|(k, v)| (k.clone(), v.clone())));
         Ok(())
     }
 
@@ -275,7 +280,7 @@ impl Env {
                 ));
             }
         }
-        for (other, d) in &self.inductives {
+        for (other, d) in self.inductives.as_ref() {
             if gnames.contains(other.as_str()) {
                 continue;
             }
@@ -295,12 +300,10 @@ impl Env {
         }
         let saved: Vec<_> = group
             .iter()
-            .filter_map(|s| self.inductives.remove(&s.name).map(|d| (s.name.clone(), d)))
+            .filter_map(|s| self.inds_mut().remove(&s.name).map(|d| (s.name.clone(), d)))
             .collect();
         if let Err(e) = self.register_inductive_group(group) {
-            for (n, d) in saved {
-                self.inductives.insert(n, d);
-            }
+            self.inds_mut().extend(saved);
             return Err(e);
         }
         Ok(())
@@ -339,13 +342,7 @@ impl Env {
         let mut seen = BTreeSet::new();
         for s in &group {
             if !seen.insert(s.name.as_str()) || self.inductives.contains_key(&s.name) {
-                return Err((
-                    s.name.clone(),
-                    KernelError::NonPositiveInductive(
-                        s.name.clone(),
-                        "duplicate inductive name".into(),
-                    ),
-                ));
+                return Err(non_pos_err(&s.name, "duplicate inductive name"));
             }
             if s.is_prop && s.mode.is_substructural() {
                 return Err(non_pos_err(
@@ -355,7 +352,7 @@ impl Env {
             }
         }
         for s in &group {
-            self.inductives.insert(
+            self.inds_mut().insert(
                 s.name.clone(),
                 Arc::new(InductiveDecl {
                     name: s.name.clone(),
@@ -409,7 +406,7 @@ impl Env {
                 }
             }
             for (i, s) in group.iter().enumerate() {
-                if let Some(d) = self.inductives.get_mut(&s.name) {
+                if let Some(d) = self.inds_mut().get_mut(&s.name) {
                     Arc::make_mut(d).is_recursive = reach[i][i];
                 }
             }
@@ -553,7 +550,7 @@ impl Env {
                         }
                         new_psp.push(ok);
                     }
-                    let d = Arc::make_mut(self.inductives.get_mut(&s.name).unwrap());
+                    let d = Arc::make_mut(self.inds_mut().get_mut(&s.name).unwrap());
                     if eff_mode != d.mode || lvl != d.level || new_psp != d.param_strictly_positive
                     {
                         (d.mode, d.level, d.param_strictly_positive, changed) =
@@ -626,13 +623,13 @@ impl Env {
             }
             for s in &group {
                 let ok = large_elim_ok(self, &self.inductives[&s.name]);
-                Arc::make_mut(self.inductives.get_mut(&s.name).unwrap()).allows_large_elim = ok;
+                Arc::make_mut(self.inds_mut().get_mut(&s.name).unwrap()).allows_large_elim = ok;
             }
             Ok(())
         })();
         if let Err(e) = res {
             for s in &group {
-                self.inductives.remove(&s.name);
+                self.inds_mut().remove(&s.name);
             }
             return Err(e);
         }

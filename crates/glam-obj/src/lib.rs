@@ -12659,4 +12659,199 @@ mod tests {
         glam_kernel::check(&check_env, &elab_x, contract)
             .expect("R3H-HB-02: elaborate_term(x) must pass glam_kernel::check cleanly");
     }
+
+    #[test]
+    fn audit_r3h_hc_01_02_03_zero_clone_lowering_env_overlay_and_prior_deps() {
+        // 1. R3H-HC-01: Zero-clone Phase-5 lowering for large traits, structs, and wide :data
+        //    with hundreds of :bundle / :new / :match sites.
+        {
+            let mut src = String::from("(:tx\n  (:extend BigT\n");
+            for i in 0..30 {
+                src.push_str(&format!("    (:abstract m{i} : :U64)\n"));
+            }
+            src.push_str("  )\n  (:extend Inst\n");
+            for i in 0..30 {
+                src.push_str(&format!("    (:introduce m{i} : :U64 = {i})\n"));
+            }
+            src.push_str("  )\n  (:introduce use_t : (:pi (:using $t : BigT) :U64) = (:lam (:using $t : BigT) $t.m0))\n");
+            src.push_str("  (:struct :linear BigS");
+            for i in 0..25 {
+                src.push_str(&format!(" (f{i} : :U64)"));
+            }
+            src.push_str(")\n  (:data BigD ()");
+            for i in 0..50 {
+                src.push_str(&format!(" (C{i})"));
+            }
+            src.push_str(")\n");
+            for i in 0..300 {
+                src.push_str(&format!(
+                    "  (:introduce b{i} : :U64 = (use_t (:bundle BigT Inst)))\n"
+                ));
+            }
+            for i in 0..200 {
+                src.push_str(&format!("  (:introduce s{i} : BigS = (:new BigS"));
+                for j in 0..25 {
+                    src.push_str(&format!(" (f{j} {j})"));
+                }
+                src.push_str("))\n");
+            }
+            src.push_str("  (:introduce d0 : BigD = (:ctor BigD.C0))\n");
+            let mut arms = String::new();
+            for j in 0..50 {
+                arms.push_str(&format!(" (:arm C{j} () {j})"));
+            }
+            for i in 0..100 {
+                src.push_str(&format!(
+                    "  (:introduce dm{i} : :U64 = (:match d0 BigD :U64{arms}))\n"
+                ));
+            }
+            src.push(')');
+
+            let doc = parse_tx_sexpr(&src).expect("parse HC-01");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let t0 = std::time::Instant::now();
+            let obj = resolve_object(&mut store, h).expect("resolve HC-01");
+            assert!(obj.slots.contains_key(&SlotPath::single("b299")));
+            assert!(obj.slots.contains_key(&SlotPath::single("s199")));
+            assert!(obj.slots.contains_key(&SlotPath::single("dm99")));
+            assert!(
+                t0.elapsed().as_secs_f64() < 2.5,
+                "R3H-HC-01: zero-clone LowerCtx must resolve quickly, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // 2. R3H-HC-02: Zero-clone EnvOverlayGuard + Arc<Inductives> + strip_shadowed_base_slots
+        //    across 300 :data decls + 400 slots unfolding `a` during resolve, check, IR, and print.
+        {
+            let mut src = String::from("(:tx\n  (:introduce a : :U64 = 7)\n");
+            for i in 0..300 {
+                src.push_str(&format!("  (:data D{i} () (Mk ($v : :U64)))\n"));
+            }
+            for i in 0..400 {
+                src.push_str(&format!(
+                    "  (:introduce u{i} : :U64 = (:u64.add.wrap (:unfold a) {i}))\n"
+                ));
+            }
+            src.push(')');
+            let doc = parse_tx_sexpr(&src).expect("parse HC-02");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            // Base env with shadowed slots (`a`, `u0`, `u1`) exercises `strip_shadowed_base_slots`.
+            let mut base_env = Env::new();
+            base_env.insert_opaque(glam_kernel::GlobalKey::slot("a"), Term::BoolTy);
+            base_env.insert_opaque(glam_kernel::GlobalKey::slot("u0"), Term::BoolTy);
+            base_env.insert_opaque(glam_kernel::GlobalKey::slot("u1"), Term::BoolTy);
+
+            let t0 = std::time::Instant::now();
+            let rep = check_object(&mut store, &mut CheckCache::new(), &base_env, h)
+                .expect("check HC-02");
+            let (_arena, ir_slots) =
+                crate::ir::compile_object_to_ir(&rep.resolved, &base_env).expect("ir HC-02");
+            assert!(ir_slots.contains_key(&SlotPath::single("u399")));
+            let printed = crate::print_resolved_object(&rep.resolved);
+            assert!(printed.contains("u399"));
+            assert!(
+                t0.elapsed().as_secs_f64() < 3.5,
+                "R3H-HC-02: EnvOverlayGuard + Arc<Inductives> check/IR/print must stay fast, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // 3. R3H-HC-03: Incremental PriorImpl cum_prior_impls/ifaces + l.deps.len() metering.
+        {
+            // (a) Below budget: 40-layer PriorImpl chain with 100 ReadDep::Impl helpers in layer 0
+            //     resolves, checks, and prints cleanly & rapidly.
+            let mut base_src = String::from("(:tx\n");
+            for i in 0..100 {
+                base_src.push_str(&format!("  (:introduce h{i} : :U64 = {i})\n"));
+            }
+            let mut leaves: Vec<String> = (0..100).map(|i| format!("(:unfold h{i})")).collect();
+            while leaves.len() > 1 {
+                let mut next = Vec::with_capacity(leaves.len().div_ceil(2));
+                let mut it = leaves.into_iter();
+                while let Some(a) = it.next() {
+                    if let Some(b) = it.next() {
+                        next.push(format!("(:u64.add.wrap {a} {b})"));
+                    } else {
+                        next.push(a);
+                    }
+                }
+                leaves = next;
+            }
+            let expr = leaves.pop().unwrap();
+            base_src.push_str(&format!("  (:introduce chain : :U64 = {expr})\n)"));
+
+            let base_doc = parse_tx_sexpr(&base_src).expect("parse HC-03 base");
+            let ov_doc =
+                parse_tx_sexpr("(:tx (:override chain = (:u64.add.wrap (:unfold _chain) 1)))")
+                    .expect("parse HC-03 ov");
+            let mut store = SpecStore::new();
+            let mut cur = store.insert(SpecNode {
+                parents: base_doc.delta.add_parents,
+                clauses: base_doc.delta.clauses,
+            });
+            for _ in 0..40 {
+                cur = store.insert(SpecNode {
+                    parents: vec![ParentEdge::static_parent(cur)],
+                    clauses: ov_doc.delta.clauses.clone(),
+                });
+            }
+            let t0 = std::time::Instant::now();
+            let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), cur.clone())
+                .expect("check HC-03a");
+            let printed = crate::print_resolved_object(&rep.resolved);
+            assert!(printed.contains("chain"));
+            assert!(
+                t0.elapsed().as_secs_f64() < 2.5,
+                "R3H-HC-03a: 40-layer PriorImpl with 100 deps must stay O(L*K), took {:?}",
+                t0.elapsed()
+            );
+
+            // (b) Over budget: pushing a large layer-0 `PriorImpl` stack past
+            //     `MAX_PRIOR_ELAB_NODES` (1_000_000, metered with `deps.len()`) must fail closed
+            //     with `ObjError::ResourceLimitExceeded`!
+            let mut over_src = String::from("(:tx\n");
+            for i in 0..100 {
+                over_src.push_str(&format!("  (:introduce h{i} : :U64 = {i})\n"));
+            }
+            over_src.push_str("  (:introduce big : :U64 = (:let* ((($x0 : :U64) (:unfold h0))\n");
+            for i in 1..1000 {
+                over_src.push_str(&format!(
+                    "    (($x{i} : :U64) (:u64.add.wrap $x{} (:unfold h{})))\n",
+                    i - 1,
+                    i % 100
+                ));
+            }
+            over_src.push_str("  ) $x999))\n)");
+            let over_base = parse_tx_sexpr(&over_src).expect("parse HC-03b base");
+            let over_ov =
+                parse_tx_sexpr("(:tx (:override big = (:u64.add.wrap (:unfold _big) 1)))")
+                    .expect("parse HC-03b ov");
+            let mut store_b = SpecStore::new();
+            let mut cur_b = store_b.insert(SpecNode {
+                parents: over_base.delta.add_parents,
+                clauses: over_base.delta.clauses,
+            });
+            for _ in 0..220 {
+                cur_b = store_b.insert(SpecNode {
+                    parents: vec![ParentEdge::static_parent(cur_b)],
+                    clauses: over_ov.delta.clauses.clone(),
+                });
+            }
+            let err = resolve_object(&mut store_b, cur_b)
+                .expect_err("R3H-HC-03b: excessive PriorImpl dep+node prefix must fail closed");
+            assert!(
+                matches!(err, ObjError::ResourceLimitExceeded(_)),
+                "R3H-HC-03b: expected ResourceLimitExceeded, got {err:?}"
+            );
+        }
+    }
 }

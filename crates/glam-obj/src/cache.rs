@@ -28,6 +28,110 @@ use crate::spec::{ReadDep, SpecStore};
 /// and `ReadDep::Interface` reuse elaborated slot declarations in `O(1)` (`R2H-HC-04`).
 type CachedSlotDecl = (Arc<Decl>, Vec<BuiltinId>, Vec<String>);
 
+/// Target for inserting `Decl`s into either an owned `Env` or a scoped `EnvOverlayGuard`
+/// (`R3H-HC-02`: eliminates `O(N^2)` `Env::clone()` across per-slot/per-layer checks & printing).
+pub(crate) trait EnvSink {
+    fn env_mut(&mut self) -> &mut Env;
+    fn put_decl_arc(&mut self, key: GlobalKey, decl: Arc<Decl>);
+}
+
+impl EnvSink for Env {
+    fn env_mut(&mut self) -> &mut Env {
+        self
+    }
+    fn put_decl_arc(&mut self, key: GlobalKey, decl: Arc<Decl>) {
+        self.insert_decl_arc(key, decl);
+    }
+}
+
+/// Scoped reversible overlay over `Env.decls` (`R3H-HC-02`): records ONLY modified/inserted
+/// `GlobalKey`s and restores them in reverse order on `Drop` (`O(|overlay|)` vs `O(|Env.decls|)`).
+pub(crate) struct EnvOverlayGuard<'a> {
+    env: &'a mut Env,
+    saved: Vec<(GlobalKey, Option<Arc<Decl>>)>,
+    touched: HashSet<GlobalKey>,
+}
+
+impl<'a> EnvOverlayGuard<'a> {
+    pub(crate) fn new(env: &'a mut Env) -> Self {
+        Self {
+            env,
+            saved: Vec::new(),
+            touched: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn insert_decl_arc(&mut self, key: GlobalKey, decl: Arc<Decl>) {
+        let prev = self.env.insert_decl_arc(key.clone(), decl);
+        if self.touched.insert(key.clone()) {
+            self.saved.push((key, prev));
+        }
+    }
+
+    pub(crate) fn insert_opaque(&mut self, key: GlobalKey, ty: Term) {
+        self.insert_decl_arc(key, Arc::new(Decl { ty, body: None }));
+    }
+
+    pub(crate) fn insert_transparent(&mut self, key: GlobalKey, ty: Term, body: Term) {
+        self.insert_decl_arc(
+            key,
+            Arc::new(Decl {
+                ty,
+                body: Some(body),
+            }),
+        );
+    }
+
+    pub(crate) fn env(&self) -> &Env {
+        self.env
+    }
+
+    pub(crate) fn env_mut(&mut self) -> &mut Env {
+        self.env
+    }
+}
+
+impl EnvSink for EnvOverlayGuard<'_> {
+    fn env_mut(&mut self) -> &mut Env {
+        self.env
+    }
+    fn put_decl_arc(&mut self, key: GlobalKey, decl: Arc<Decl>) {
+        self.insert_decl_arc(key, decl);
+    }
+}
+
+impl Drop for EnvOverlayGuard<'_> {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.drain(..).rev() {
+            match prev {
+                Some(d) => {
+                    self.env.insert_decl_arc(key, d);
+                }
+                None => {
+                    self.env.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Strip any `GlobalKey::Slot` declarations in `env` shadowed by `obj.slots` in `O(|env.decls|)`
+/// instead of `O(|obj.slots|)` (`R1H-HC-01`, `R3H-HC-02`: 0 iterations for `std_eval_env()`).
+pub(crate) fn strip_shadowed_base_slots(env: &mut Env, obj: &ResolvedObject) {
+    let to_remove: Vec<GlobalKey> = env
+        .iter_decls()
+        .filter_map(|(k, _)| match k {
+            GlobalKey::Slot(sym) if obj.slots.contains_key(&SlotPath::from_dotted(sym)) => {
+                Some(k.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    for k in to_remove {
+        env.remove(&k);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SlotDeclCache {
     opaque: HashMap<SlotPath, CachedSlotDecl>,
@@ -35,7 +139,7 @@ pub(crate) struct SlotDeclCache {
 }
 
 impl SlotDeclCache {
-    pub(crate) fn insert_opaque(&mut self, env: &mut Env, dp: &SlotPath, ct: &Term) {
+    pub(crate) fn insert_opaque(&mut self, env: &mut impl EnvSink, dp: &SlotPath, ct: &Term) {
         let (decl, builtins, recs) = self.opaque.entry(dp.clone()).or_insert_with(|| {
             let mut bset = BTreeSet::new();
             crate::abelian::collect_used_proof_builtins(ct, &mut bset);
@@ -51,15 +155,15 @@ impl SlotDeclCache {
             )
         });
         for r in recs {
-            crate::infer::ensure_canonical_record_registered(env, r);
+            crate::infer::ensure_canonical_record_registered(env.env_mut(), r);
         }
-        crate::abelian::insert_proof_builtins(env, builtins);
-        env.insert_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
+        crate::abelian::insert_proof_builtins(env.env_mut(), builtins);
+        env.put_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
     }
 
     pub(crate) fn insert_transparent(
         &mut self,
-        env: &mut Env,
+        env: &mut impl EnvSink,
         dp: &SlotPath,
         ct: &Term,
         layers: &[crate::resolve::SlotLayer],
@@ -82,10 +186,10 @@ impl SlotDeclCache {
             )
         });
         for r in recs {
-            crate::infer::ensure_canonical_record_registered(env, r);
+            crate::infer::ensure_canonical_record_registered(env.env_mut(), r);
         }
-        crate::abelian::insert_proof_builtins(env, builtins);
-        env.insert_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
+        crate::abelian::insert_proof_builtins(env.env_mut(), builtins);
+        env.put_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
     }
 }
 
@@ -228,13 +332,10 @@ fn check_resolved(
     // `(:struct ...)` types into a derived `Env`, hashing their interfaces into `data_digest`.
     let mut env_with_data = base_env.clone();
     let mut schema_env = base_env.clone();
-    // `R1H-HC-01`: strip any `base_env` slot decls shadowed by `obj.slots` so `env_with_data`
-    // and `schema_env` never leak stale `base_env` declarations into non-dependent slots!
-    for path in obj.slots.keys() {
-        let key = GlobalKey::slot(path.env_symbol());
-        env_with_data.remove(&key);
-        schema_env.remove(&key);
-    }
+    // `R1H-HC-01` & `R3H-HC-02`: strip any `base_env` slot decls shadowed by `obj.slots` in
+    // `O(|base_env.decls|)` so `env_with_data` and `schema_env` never leak stale declarations!
+    strip_shadowed_base_slots(&mut env_with_data, obj);
+    strip_shadowed_base_slots(&mut schema_env, obj);
     // `R2H-HC-02`: hash the POST-shadowing effective `base_env` (before user inductives are
     // registered) so shadowing a `base_env` decl cannot reuse a stale `CheckCache` hit!
     let base_env_digest = hash_base_env(&env_with_data);
@@ -634,18 +735,18 @@ fn check_resolved(
                         abs_alias_deps.push(gsp);
                     }
                 }
-                let abs_env_owned;
+                let mut overlay_guard;
                 let abs_env: &Env = if impl_deps.is_empty() && abs_alias_deps.is_empty() {
                     &schema_env
                 } else {
-                    let mut e = schema_env.clone();
+                    overlay_guard = EnvOverlayGuard::new(&mut schema_env);
                     let mut visited_impls = HashSet::new();
                     for dp in impl_deps {
                         insert_impl_dep_transitive(
                             obj,
                             path,
                             dp,
-                            &mut e,
+                            &mut overlay_guard,
                             &mut visited_impls,
                             &mut decl_cache,
                         )?;
@@ -655,14 +756,13 @@ fn check_resolved(
                             obj,
                             path,
                             ap,
-                            &mut e,
+                            &mut overlay_guard,
                             &mut visited_impls,
                             &mut decl_cache,
                         )?;
                     }
-                    crate::abelian::insert_used_proof_builtins(&mut e, contract);
-                    abs_env_owned = e;
-                    &abs_env_owned
+                    crate::abelian::insert_used_proof_builtins(overlay_guard.env_mut(), contract);
+                    overlay_guard.env()
                 };
                 // Wrapping as `Unit -> contract↑1` rejects free `Var(0)` (shifted to `Var(1)`),
                 // non-sort terms (`42`), AND escaping top-level `BorrowTy`s, while allowing
@@ -684,24 +784,23 @@ fn check_resolved(
                 ..
             } => {
                 if has_opaque_schema {
-                    let d_env_owned;
+                    let mut overlay_guard;
                     let d_env: &Env = if impl_deps.is_empty() {
                         &schema_env
                     } else {
-                        let mut e = schema_env.clone();
+                        overlay_guard = EnvOverlayGuard::new(&mut schema_env);
                         let mut visited_impls = HashSet::new();
                         for dp in impl_deps {
                             insert_impl_dep_transitive(
                                 obj,
                                 path,
                                 dp,
-                                &mut e,
+                                &mut overlay_guard,
                                 &mut visited_impls,
                                 &mut decl_cache,
                             )?;
                         }
-                        d_env_owned = e;
-                        &d_env_owned
+                        overlay_guard.env()
                     };
                     let mut locals = Vec::new();
                     for (pm, pty) in params {
@@ -767,24 +866,23 @@ fn check_resolved(
                 fields, impl_deps, ..
             } => {
                 if has_opaque_schema {
-                    let s_env_owned;
+                    let mut overlay_guard;
                     let s_env: &Env = if impl_deps.is_empty() {
                         &schema_env
                     } else {
-                        let mut e = schema_env.clone();
+                        overlay_guard = EnvOverlayGuard::new(&mut schema_env);
                         let mut visited_impls = HashSet::new();
                         for dp in impl_deps {
                             insert_impl_dep_transitive(
                                 obj,
                                 path,
                                 dp,
-                                &mut e,
+                                &mut overlay_guard,
                                 &mut visited_impls,
                                 &mut decl_cache,
                             )?;
                         }
-                        s_env_owned = e;
-                        &s_env_owned
+                        overlay_guard.env()
                     };
                     for (_, fty) in fields {
                         if term_has_match(fty) {
@@ -801,15 +899,16 @@ fn check_resolved(
     let mut prior_elab_nodes = 0usize;
     for (path, slot) in &obj.slots {
         if let ResolvedSlot::Term { layers, .. } = slot {
-            // Precompute prefix node weights once for multi-layer slots so `PriorImpl` metering
-            // runs in `O(1)` before any `elaborate_layers` allocation (`R2H-HC-04`).
+            // Precompute prefix node + dep weights once for multi-layer slots so `PriorImpl`
+            // metering runs in `O(1)` (`R2H-HC-04`, `R3H-HC-03`: includes `l.deps.len()`).
             let layer_prefix_nodes: Vec<usize> = if layers.len() > 1 {
                 let mut pref = Vec::with_capacity(layers.len() + 1);
                 pref.push(0usize);
                 let mut sum = 0usize;
                 for l in layers {
                     let lc = count_term_nodes_capped(&l.term, MAX_PRIOR_ELAB_NODES)
-                        .saturating_add(count_term_nodes_capped(&l.contract, MAX_PRIOR_ELAB_NODES));
+                        .saturating_add(count_term_nodes_capped(&l.contract, MAX_PRIOR_ELAB_NODES))
+                        .saturating_add(l.deps.len());
                     sum = sum.saturating_add(lc);
                     pref.push(sum);
                 }
@@ -817,6 +916,10 @@ fn check_resolved(
             } else {
                 Vec::new()
             };
+            // `R3H-HC-03`: incrementally accumulate lower-layer deps (`O(L * K)` instead of `O(L^2 * K)`).
+            let mut cum_prior_ifaces: HashSet<SlotPath> = HashSet::new();
+            let mut cum_prior_impls: HashSet<SlotPath> = HashSet::new();
+            let mut cum_seeded_up_to: usize = 0;
             for (idx, layer) in layers.iter().enumerate() {
                 let mut fh = FactHash::hasher();
                 fh.write_digest(base_env_digest)
@@ -858,35 +961,43 @@ fn check_resolved(
                                 path
                             )));
                         }
-                        // Unfolding `@prior` exposes lower layers' bodies in `whnf`, so
-                        // seed `local_env` with every lower layer's dependencies (AUD-043b).
-                        for lower in &layers[..idx] {
-                            for ldep in &lower.deps {
+                        // Advance incremental lower-layer dep accumulators up to `idx` (`R3H-HC-03`).
+                        while cum_seeded_up_to < idx {
+                            for ldep in &layers[cum_seeded_up_to].deps {
                                 match ldep {
                                     ReadDep::Interface { path: dp, .. } => {
-                                        if !visited_impls.contains(dp)
-                                            && let Some(
-                                                ResolvedSlot::Abstract { contract: ct, .. }
-                                                | ResolvedSlot::Term { contract: ct, .. },
-                                            ) = obj.slots.get(dp)
-                                        {
-                                            decl_cache.insert_opaque(&mut local_env, dp, ct);
-                                        }
+                                        cum_prior_ifaces.insert(dp.clone());
                                     }
                                     ReadDep::Impl { path: dp, .. } => {
-                                        insert_impl_dep_transitive(
-                                            obj,
-                                            path,
-                                            dp,
-                                            &mut local_env,
-                                            &mut visited_impls,
-                                            &mut decl_cache,
-                                        )?;
+                                        cum_prior_impls.insert(dp.clone());
                                     }
                                     ReadDep::PriorInterface { .. }
                                     | ReadDep::PriorImpl { .. }
                                     | ReadDep::RootAnchored { .. } => {}
                                 }
+                            }
+                            cum_seeded_up_to += 1;
+                        }
+                        // Unfolding `@prior` exposes lower layers' bodies in `whnf`, so
+                        // seed `local_env` with every lower layer's deduplicated dependencies (AUD-043b).
+                        for dp in &cum_prior_impls {
+                            insert_impl_dep_transitive(
+                                obj,
+                                path,
+                                dp,
+                                &mut local_env,
+                                &mut visited_impls,
+                                &mut decl_cache,
+                            )?;
+                        }
+                        for dp in &cum_prior_ifaces {
+                            if !visited_impls.contains(dp)
+                                && let Some(
+                                    ResolvedSlot::Abstract { contract: ct, .. }
+                                    | ResolvedSlot::Term { contract: ct, .. },
+                                ) = obj.slots.get(dp)
+                            {
+                                decl_cache.insert_opaque(&mut local_env, dp, ct);
                             }
                         }
                         let prev_term = elaborate_layers(path, &layers[..idx]);
@@ -1009,7 +1120,7 @@ fn insert_impl_dep_transitive(
     obj: &ResolvedObject,
     requester: &SlotPath,
     root_dp: &SlotPath,
-    local_env: &mut Env,
+    local_env: &mut impl EnvSink,
     visited: &mut HashSet<SlotPath>,
     decl_cache: &mut SlotDeclCache,
 ) -> Result<(), ObjError> {
