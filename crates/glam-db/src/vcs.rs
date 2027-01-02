@@ -112,6 +112,10 @@ const MAX_DISCOVERY_FIELD_BYTES: usize = 512;
 /// Hard cap on total `discovery_index` rows inserted during a single bulk `import_bundle`
 /// (`R20-HC-01`: bounds `O(R * M)` cache writes across up to `MAX_BUNDLE_REF_HINTS = 10_000` refs).
 const MAX_IMPORT_DISCOVERY_ROWS: usize = 20_000;
+/// Cap distinct specs resolved/evaluated for `discovery_index` in a single bulk import (`R1V-S5-02`).
+const MAX_IMPORT_DISCOVERY_SPECS: usize = 64;
+/// Cap total discovery eval calls across ALL specs in a single bulk import (`R1V-S5-02`).
+const MAX_IMPORT_DISCOVERY_EVAL_CALLS: usize = MAX_DISCOVERY_EVAL_CALLS * 2;
 
 /// Hard cap on `ObjectEvaluator::eval_slot` calls per commit while building `discovery_index`
 /// (`R20-HC-01`: bounds CPU when a commit declares many expensive `*.META.doc.*` slots).
@@ -2232,10 +2236,8 @@ impl GlamDb {
             HashAlg::Blake3_256,
         );
         let new_commit_h = new_commit_env.content_hash();
-        self.backend
-            .put_envelopes_and_refs_atomic(&[new_spec_env, new_commit_env], &[])?;
-
-        let swap = self.backend.cas_swap_ref(
+        let swap = self.backend.cas_put_envelopes_and_swap_ref(
+            &[new_spec_env, new_commit_env],
             Some(&parent_commit_h),
             &RefEntry {
                 project: project.to_string(),
@@ -2773,23 +2775,25 @@ impl GlamDb {
                 // `R16-HC-01` & `R20-HC-05`: defense-in-depth cached QTT check IN MEMORY before
                 // persisting any rebased `SpecNode`s / `CommitNode`s to `durable.sqlite`!
                 self.check_store_spec(&mut rebased_store, rebased_sh, project, None)?;
-                let rebased_commit_h = self.put_rebased_specs_and_commit_chain(
-                    &target_head,
-                    &rebased_spec,
-                    &step_spec_nodes,
-                    &step_specs,
-                    &draft_deltas,
-                    &draft_reads,
-                    &draft_writes.iter().cloned().collect::<Vec<_>>(),
-                    &verified_draft_witnesses,
-                    draft_entry.change_id.clone(),
-                    &draft_commit.author,
-                    &draft_commit.message,
-                    "commuted",
-                )?;
+                let (rebased_commit_h, rebased_envs) = self
+                    .build_rebased_specs_and_commit_envelopes(
+                        &target_head,
+                        &rebased_spec,
+                        &step_spec_nodes,
+                        &step_specs,
+                        &draft_deltas,
+                        &draft_reads,
+                        &draft_writes.iter().cloned().collect::<Vec<_>>(),
+                        &verified_draft_witnesses,
+                        draft_entry.change_id.clone(),
+                        &draft_commit.author,
+                        &draft_commit.message,
+                        "commuted",
+                    );
                 #[cfg(test)]
                 fire_occ_hook(OccHookPoint::Tier1, attempt);
-                match self.backend.cas_swap_ref(
+                match self.backend.cas_put_envelopes_and_swap_ref(
+                    &rebased_envs,
                     Some(&target_head),
                     &RefEntry {
                         project: project.to_string(),
@@ -2919,7 +2923,7 @@ impl GlamDb {
                 verified_draft_witnesses.clone()
             };
 
-            let rebased_commit_h = self.put_rebased_specs_and_commit_chain(
+            let (rebased_commit_h, rebased_envs) = self.build_rebased_specs_and_commit_envelopes(
                 &target_head,
                 &rebased_spec,
                 &step_spec_nodes,
@@ -2932,11 +2936,12 @@ impl GlamDb {
                 &draft_commit.author,
                 &draft_commit.message,
                 "tier-2 re-verified",
-            )?;
+            );
 
             #[cfg(test)]
             fire_occ_hook(OccHookPoint::Tier2, attempt);
-            match self.backend.cas_swap_ref(
+            match self.backend.cas_put_envelopes_and_swap_ref(
+                &rebased_envs,
                 Some(&target_head),
                 &RefEntry {
                     project: project.to_string(),
@@ -3022,11 +3027,11 @@ impl GlamDb {
     }
 
     /// Persist all rebased `SpecNode`s AND the linear chain of rebased `CommitNode`s (one per
-    /// `SpecDelta` step) onto `target_head` in ONE single atomic SQLite transaction (`R19-S5-02`,
-    /// `R20-HC-05`), preserving the 1-to-1 `CommitNode <-> SpecDelta <-> SpecNode` invariant
-    /// without per-step fsyncs or pre-validation orphan writes!
+    /// Build the rebased `SpecNode` + `CommitNode` envelopes in memory so the caller can
+    /// persist them + CAS-swap the target ref in ONE single `BEGIN IMMEDIATE` transaction
+    /// (`R19-S5-02`, `R20-HC-05`, `R1V-S5-08`).
     #[allow(clippy::too_many_arguments)]
-    fn put_rebased_specs_and_commit_chain(
+    fn build_rebased_specs_and_commit_envelopes(
         &self,
         target_head: &ContentHash,
         rebased_spec: &ContentHash,
@@ -3040,7 +3045,7 @@ impl GlamDb {
         author: &str,
         message: &str,
         tag: &str,
-    ) -> Result<ContentHash, DbError> {
+    ) -> (ContentHash, Vec<CasEnvelope>) {
         let ts = now_unix_s();
         if draft_deltas.is_empty() {
             let env = pack_commit_envelope(
@@ -3059,8 +3064,7 @@ impl GlamDb {
                 HashAlg::Blake3_256,
             );
             let h = env.content_hash();
-            self.backend.put_envelopes_and_refs_atomic(&[env], &[])?;
-            return Ok(h);
+            return (h, vec![env]);
         }
         let total = draft_deltas.len();
         let mut envelopes: Vec<CasEnvelope> = Vec::with_capacity(step_spec_nodes.len() + total);
@@ -3111,9 +3115,7 @@ impl GlamDb {
             cur_parent = env.content_hash();
             envelopes.push(env);
         }
-        self.backend
-            .put_envelopes_and_refs_atomic(&envelopes, &[])?;
-        Ok(cur_parent)
+        (cur_parent, envelopes)
     }
 
     /// Hydrate any `ParentEdge::Static` specs referenced inside `delta` (including nested `Extend`
@@ -3189,21 +3191,38 @@ impl GlamDb {
         base: &ContentHash,
         tip: &ContentHash,
     ) -> Result<DraftChain, DbError> {
-        let mut chain = Vec::new();
-        let mut cur = tip.clone();
-        let mut reached_base = &cur == base;
-        for _ in 0..4096 {
-            if &cur == base {
-                reached_base = true;
-                break;
+        // `R1V-S5-01`: BFS ALL parents stopping at `base` (bounded at 4096 commits) so multi-parent
+        // merge side-branches are always parsed/validated and their witnesses are never dropped!
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited: HashSet<ContentHash> = HashSet::new();
+        let mut nodes: Vec<(ContentHash, CommitNode)> = Vec::new();
+        let mut reached_base = tip == base;
+        let mut has_merge_commit = false;
+
+        if !reached_base {
+            visited.insert(tip.clone());
+            queue.push_back(tip.clone());
+        }
+        while let Some(cur) = queue.pop_front() {
+            if nodes.len() >= 4096 {
+                return Err(DbError::InvalidInput(format!(
+                    "draft DAG from {} to {} exceeds 4096 commit bound",
+                    tip.short_hex(),
+                    base.short_hex()
+                )));
             }
             let c = self.get_commit(&cur)?;
-            let next = c.parents.first().cloned();
-            chain.push((cur.clone(), c));
-            match next {
-                Some(p) => cur = p,
-                None => break,
+            if c.parents.len() > 1 {
+                has_merge_commit = true;
             }
+            for p in &c.parents {
+                if p == base {
+                    reached_base = true;
+                } else if visited.insert(p.clone()) {
+                    queue.push_back(p.clone());
+                }
+            }
+            nodes.push((cur, c));
         }
         if !reached_base {
             return Err(DbError::InvalidInput(format!(
@@ -3212,7 +3231,9 @@ impl GlamDb {
                 base.short_hex()
             )));
         }
-        chain.reverse();
+        // For linear chains (`!has_merge_commit`), `nodes` is `[tip, ..., child_of_base]`, so
+        // reversing gives exact chronological `base -> tip` order for delta replay!
+        nodes.reverse();
 
         let mut deltas = Vec::new();
         let mut writes = BTreeSet::new();
@@ -3222,18 +3243,13 @@ impl GlamDb {
         let mut seen_witnesses: HashSet<ContentHash> = HashSet::new();
         let mut has_parent_mut = false;
         let mut has_destructive_parent_mut = false;
-        let mut has_missing_delta = false;
-        for (_, c) in chain {
-            // Accumulate every commit's witnesses across `base..tip` (`R20-HB-02`).
+        let mut has_missing_delta = has_merge_commit;
+        for (_, c) in nodes {
+            // Accumulate every reachable commit's witnesses across ALL parents (`R20-HB-02`, `R1V-S5-01`).
             for wh in c.witnesses {
                 if seen_witnesses.insert(wh.clone()) {
                     witnesses.push(wh);
                 }
-            }
-            // Multi-parent merge commits cannot be faithfully rebased onto a diverged target
-            // by replaying only `c.delta` (`R5-S5-06`).
-            if c.parents.len() > 1 {
-                has_missing_delta = true;
             }
             if let Some(d) = c.delta {
                 if delta_has_parent_mut(&d) {
@@ -3248,7 +3264,9 @@ impl GlamDb {
                 for pfx in collect_delta_remove_trees(&d) {
                     remove_trees.insert(pfx);
                 }
-                deltas.push(d);
+                if !has_merge_commit {
+                    deltas.push(d);
+                }
             } else {
                 let parent_spec = match c.parents.first() {
                     Some(p) => Some(self.get_commit(p)?.root_spec),
@@ -3653,38 +3671,60 @@ impl GlamDb {
             }
         }
 
-        // Memoize BOTH `resolve_commit` AND `build_discovery_records` per unique `commit_h`,
-        // share borrowed slices across RefHints (zero per-ref cloning), cap bulk-import discovery
-        // rows at `MAX_IMPORT_DISCOVERY_ROWS`, and persist in ONE SQLite transaction (`R19-S5-04`,
-        // `R20-HC-01`).
-        let mut records_by_commit: HashMap<ContentHash, Vec<DiscoveryRecord>> = HashMap::new();
-        let mut batch_plan: Vec<(&str, &str, Option<&ContentHash>, usize)> = Vec::new();
+        // Memoize `get_commit` by `commit_h` (`R19-S5-04`) AND `resolve_spec` +
+        // `build_discovery_records_budgeted` by `root_spec` (`R1V-S5-02`), share ONE cumulative
+        // eval-call budget + unique-spec cap across the whole import, cap total rows at
+        // `MAX_IMPORT_DISCOVERY_ROWS`, and persist in ONE SQLite transaction (`R20-HC-01`).
+        let mut commit_to_spec: HashMap<ContentHash, Option<ContentHash>> = HashMap::new();
+        let mut records_by_spec: HashMap<ContentHash, Vec<DiscoveryRecord>> = HashMap::new();
+        let mut batch_plan: Vec<(&str, &str, Option<ContentHash>, usize)> = Vec::new();
         let mut total_rows = 0usize;
+        let mut total_eval_calls = 0usize;
         for ((proj, ref_name), commit_h) in &refs_to_refresh {
             if total_rows >= MAX_IMPORT_DISCOVERY_ROWS {
                 // Still clear any stale rows for overwritten refs without adding new rows.
                 batch_plan.push((proj.as_str(), ref_name.as_str(), None, 0));
                 continue;
             }
-            if !records_by_commit.contains_key(commit_h) {
+            let spec_opt = commit_to_spec
+                .entry(commit_h.clone())
+                .or_insert_with(|| self.get_commit(commit_h).ok().map(|c| c.root_spec))
+                .clone();
+            let Some(spec_h) = spec_opt else {
+                batch_plan.push((proj.as_str(), ref_name.as_str(), None, 0));
+                continue;
+            };
+            if !records_by_spec.contains_key(&spec_h) {
+                if records_by_spec.len() >= MAX_IMPORT_DISCOVERY_SPECS {
+                    batch_plan.push((proj.as_str(), ref_name.as_str(), None, 0));
+                    continue;
+                }
                 let recs = self
-                    .resolve_commit(commit_h)
+                    .resolve_spec(&spec_h)
                     .ok()
-                    .map(|resolved| build_discovery_records("", "", &resolved))
+                    .map(|resolved| {
+                        build_discovery_records_budgeted(
+                            "",
+                            "",
+                            &resolved,
+                            &mut total_eval_calls,
+                            MAX_IMPORT_DISCOVERY_EVAL_CALLS,
+                        )
+                    })
                     .unwrap_or_default();
-                records_by_commit.insert(commit_h.clone(), recs);
+                records_by_spec.insert(spec_h.clone(), recs);
             }
-            let recs = &records_by_commit[commit_h];
+            let recs = &records_by_spec[&spec_h];
             let take = recs.len().min(MAX_IMPORT_DISCOVERY_ROWS - total_rows);
             total_rows += take;
-            batch_plan.push((proj.as_str(), ref_name.as_str(), Some(commit_h), take));
+            batch_plan.push((proj.as_str(), ref_name.as_str(), Some(spec_h), take));
         }
         if !batch_plan.is_empty() {
             let batches: Vec<(&str, &str, &[DiscoveryRecord])> = batch_plan
                 .iter()
-                .map(|(p, r, ch_opt, take)| {
-                    let slice: &[DiscoveryRecord] = match ch_opt {
-                        Some(ch) => &records_by_commit[*ch][..*take],
+                .map(|(p, r, sh_opt, take)| {
+                    let slice: &[DiscoveryRecord] = match sh_opt {
+                        Some(sh) => &records_by_spec[sh][..*take],
                         None => &[],
                     };
                     (*p, *r, slice)
@@ -4471,6 +4511,23 @@ fn build_discovery_records(
     ref_name: &str,
     obj: &ResolvedObject,
 ) -> Vec<DiscoveryRecord> {
+    let mut eval_calls = 0usize;
+    build_discovery_records_budgeted(
+        project,
+        ref_name,
+        obj,
+        &mut eval_calls,
+        MAX_DISCOVERY_EVAL_CALLS,
+    )
+}
+
+fn build_discovery_records_budgeted(
+    project: &str,
+    ref_name: &str,
+    obj: &ResolvedObject,
+    eval_calls: &mut usize,
+    eval_call_limit: usize,
+) -> Vec<DiscoveryRecord> {
     let ev = ObjectEvaluator::new(
         obj.clone(),
         EvalConfig {
@@ -4479,12 +4536,11 @@ fn build_discovery_records(
             par_threshold: usize::MAX,
         },
     );
-    let mut eval_calls = 0usize;
     let mut eval_s = |p: &SlotPath| -> Option<String> {
-        if eval_calls >= MAX_DISCOVERY_EVAL_CALLS || !obj.slots.contains_key(p) {
+        if *eval_calls >= eval_call_limit || !obj.slots.contains_key(p) {
             return None;
         }
-        eval_calls += 1;
+        *eval_calls += 1;
         ev.eval_slot(p)
             .ok()
             .and_then(Value::into_str)

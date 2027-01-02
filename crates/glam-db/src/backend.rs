@@ -109,6 +109,18 @@ pub trait StorageBackend {
         &self,
         expected_old: Option<&ContentHash>,
         next: &RefEntry,
+    ) -> Result<CasSwapOutcome, DbError> {
+        self.cas_put_envelopes_and_swap_ref(&[], expected_old, next)
+    }
+
+    /// Atomically check `expected_old` on `(next.project, next.ref_name)`, and ONLY if it matches
+    /// persist `envelopes` and update the ref in ONE `BEGIN IMMEDIATE` SQLite transaction
+    /// (`R1V-S5-08`: zero orphan CAS envelopes on CAS conflict).
+    fn cas_put_envelopes_and_swap_ref(
+        &self,
+        envelopes: &[CasEnvelope],
+        expected_old: Option<&ContentHash>,
+        next: &RefEntry,
     ) -> Result<CasSwapOutcome, DbError>;
 
     // --- Remotes ---
@@ -596,12 +608,14 @@ impl StorageBackend for SqliteBackend {
         Ok(n > 0)
     }
 
-    fn cas_swap_ref(
+    fn cas_put_envelopes_and_swap_ref(
         &self,
+        envelopes: &[CasEnvelope],
         expected_old: Option<&ContentHash>,
         next: &RefEntry,
     ) -> Result<CasSwapOutcome, DbError> {
-        // Strict microsecond atomic Compare-And-Swap inside SQLite `BEGIN IMMEDIATE`.
+        // Strict microsecond atomic Compare-And-Swap (+ envelope persistence) inside SQLite
+        // `BEGIN IMMEDIATE` (`R1V-S5-08`: zero orphan envelopes written on CAS mismatch).
         self.durable.execute_batch("BEGIN IMMEDIATE;")?;
         let res = (|| -> Result<CasSwapOutcome, DbError> {
             let current: Option<Vec<u8>> = self
@@ -626,6 +640,28 @@ impl StorageBackend for SqliteBackend {
                     actual: current_hash,
                 });
             }
+            let now = now_unix_s() as i64;
+            if !envelopes.is_empty() {
+                let mut env_stmt = self.durable.prepare(
+                    "INSERT OR IGNORE INTO cas_nodes(hash, alg, kind, refs_blob, body_blob, byte_len, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
+                for env in envelopes {
+                    let hash = env.content_hash();
+                    let key = hash.to_storage_key();
+                    let refs_blob = encode_refs_blob(&env.refs);
+                    let byte_len = (refs_blob.len() + env.body.len()) as i64;
+                    env_stmt.execute(params![
+                        key,
+                        env.hash_alg.id() as i64,
+                        env.kind.id() as i64,
+                        refs_blob,
+                        &env.body,
+                        byte_len,
+                        now,
+                    ])?;
+                }
+            }
             self.durable.execute(
                 "INSERT INTO refs(project, ref_name, kind, commit_hash, base_commit, change_id, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -642,7 +678,7 @@ impl StorageBackend for SqliteBackend {
                     next.commit_hash.to_storage_key(),
                     next.base_commit.as_ref().map(ContentHash::to_storage_key),
                     next.change_id.as_deref(),
-                    now_unix_s() as i64,
+                    now,
                 ],
             )?;
             Ok(CasSwapOutcome::Swapped)
@@ -1169,7 +1205,10 @@ impl StorageBackend for SqliteBackend {
             if !final_path.exists() {
                 let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp_path = shard_dir.join(format!(".tmp.{}.{seq}", std::process::id()));
-                fs::write(&tmp_path, bytes)?;
+                if let Err(e) = fs::write(&tmp_path, bytes) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(DbError::Io(e));
+                }
                 #[cfg(test)]
                 fire_blob_rename_hook(&hex);
                 // Atomic rename on POSIX; tolerate concurrent writer creating identical CAS blob,
@@ -1213,10 +1252,10 @@ impl StorageBackend for SqliteBackend {
             Ok(inline)
         } else if let Some(rel) = blob_path {
             let full = self.blobs_dir.join(rel);
-            if full.exists() {
-                Ok(Some(fs::read(full)?))
-            } else {
-                Ok(None)
+            match fs::read(&full) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(DbError::Io(e)),
             }
         } else {
             Ok(None)

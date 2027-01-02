@@ -413,6 +413,10 @@ target = "shuttle_concurrency_stress"
 features = ["shuttle"]
 cone = [
   "Cargo.toml",
+  "Cargo.lock",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
   "crates/glam-eval/Cargo.toml",
   "crates/glam-eval/src",
   "crates/glam-eval/tests/shuttle_concurrency_stress.rs",
@@ -425,9 +429,11 @@ target = "shuttle_concurrency_stress"
 features = ["shuttle"]
 cone = [
   "Cargo.toml",
+  "Cargo.lock",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
   "crates/glam-eval/Cargo.toml",
-  "crates/glam-obj/src/autopar.rs",
-  "crates/glam-obj/src/ir.rs",
   "crates/glam-eval/src",
   "crates/glam-eval/tests/shuttle_concurrency_stress.rs",
 ]
@@ -439,10 +445,28 @@ target = "shuttle_concurrency_stress"
 features = ["shuttle"]
 cone = [
   "Cargo.toml",
+  "Cargo.lock",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
   "crates/glam-eval/Cargo.toml",
-  "crates/glam-eval/src/arena.rs",
-  "crates/glam-eval/src/eval.rs",
-  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/src",
+  "crates/glam-eval/tests/shuttle_concurrency_stress.rs",
+]
+
+[[stress_tests]]
+name = "shuttle_replay_harness_smoke"
+package = "glam-eval"
+target = "shuttle_concurrency_stress"
+features = ["shuttle"]
+cone = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/Cargo.toml",
+  "crates/glam-eval/src",
   "crates/glam-eval/tests/shuttle_concurrency_stress.rs",
 ]
 
@@ -453,9 +477,13 @@ target = "shuttle_search_stress"
 features = ["shuttle"]
 cone = [
   "Cargo.toml",
+  "Cargo.lock",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
   "crates/glam-verify/Cargo.toml",
-  "crates/glam-verify/src/search.rs",
-  "crates/glam-verify/src/sync.rs",
+  "crates/glam-verify/src",
   "crates/glam-verify/tests/shuttle_search_stress.rs",
 ]
 
@@ -466,9 +494,12 @@ target = "loom_sync_stress"
 features = ["loom"]
 cone = [
   "Cargo.toml",
+  "Cargo.lock",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
   "crates/glam-eval/Cargo.toml",
-  "crates/glam-eval/src/artifact.rs",
-  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/src",
   "crates/glam-eval/tests/loom_sync_stress.rs",
 ]
 
@@ -479,9 +510,12 @@ target = "loom_sync_stress"
 features = ["loom"]
 cone = [
   "Cargo.toml",
+  "Cargo.lock",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
   "crates/glam-eval/Cargo.toml",
-  "crates/glam-eval/src/eval.rs",
-  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/src",
   "crates/glam-eval/tests/loom_sync_stress.rs",
 ]
 
@@ -492,9 +526,12 @@ target = "loom_sync_stress"
 features = ["loom"]
 cone = [
   "Cargo.toml",
+  "Cargo.lock",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
   "crates/glam-eval/Cargo.toml",
-  "crates/glam-eval/src/arena.rs",
-  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/src",
   "crates/glam-eval/tests/loom_sync_stress.rs",
 ]
 
@@ -505,8 +542,11 @@ target = "loom_sync_stress"
 features = ["loom"]
 cone = [
   "Cargo.toml",
+  "Cargo.lock",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
   "crates/glam-eval/Cargo.toml",
-  "crates/glam-eval/src/eval.rs",
-  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/src",
   "crates/glam-eval/tests/loom_sync_stress.rs",
 ]
