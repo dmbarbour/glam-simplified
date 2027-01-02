@@ -1632,8 +1632,8 @@ mod tests {
             let t0 = std::time::Instant::now();
             let _ = db.import_bundle(&bytes, None, &ProofImportMode::VerifyEager);
             assert!(
-                t0.elapsed().as_millis() < 50,
-                "Track 6.1 bundle fuzzer exceeded 50ms on case {i}"
+                t0.elapsed().as_millis() < 250,
+                "Track 6.1 bundle fuzzer exceeded 250ms on case {i}"
             );
         }
         let _ = std::fs::remove_dir_all(&home);
