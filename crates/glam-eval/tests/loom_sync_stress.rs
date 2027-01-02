@@ -284,8 +284,14 @@ fn stress_test_loom_object_evaluator_4_rwlock_deadlock_freedom() {
         let sa = slot_a.clone();
         let sc = slot_c.clone();
 
-        let t1 = thread::spawn(move || e1.eval_slot(&sa).expect("eval a"));
-        let t2 = thread::spawn(move || e2.eval_slot(&sc).expect("eval c"));
+        let t1 = loom::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || e1.eval_slot(&sa).expect("eval a"))
+            .expect("spawn t1");
+        let t2 = loom::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || e2.eval_slot(&sc).expect("eval c"))
+            .expect("spawn t2");
 
         assert_eq!(t1.join().unwrap(), Value::Int(IntKind::U64, 42));
         assert_eq!(t2.join().unwrap(), Value::Int(IntKind::U64, 53));

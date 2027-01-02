@@ -18,6 +18,7 @@ use crate::artifact::{BlobRope, Dir, drop_values_and_dirs};
 
 const MAX_FLAT_LAYOUT_DEPTH: usize = 8;
 const MAX_FLAT_LOGICAL_NODES: usize = 64;
+const MAX_FLAT_LAYOUT_AST_NODES: usize = 256;
 const MAX_FLAT_DATA_VARIANTS: usize = 64;
 const MAX_FLAT_STRIDE: usize = 65_536;
 const MAX_FLAT_SLAB_BYTES: usize = 256 * 1024 * 1024;
@@ -66,7 +67,7 @@ pub enum FlatLayout {
         variants: Vec<(usize, Vec<FlatLayout>)>,
     },
     FixedArray {
-        elem: Box<FlatLayout>,
+        elem: Arc<FlatLayout>,
         len: usize,
         stride: usize,
     },
@@ -131,16 +132,47 @@ impl FlatLayout {
         }
     }
 
+    /// Total AST nodes across all variants of this `FlatLayout` (`R1V-S3-03`).
+    pub fn ast_nodes(&self) -> usize {
+        match self {
+            FlatLayout::Erased | FlatLayout::Unit | FlatLayout::Bool | FlatLayout::Int(_) => 1,
+            FlatLayout::Pair { fst, snd, .. } => 1usize
+                .saturating_add(fst.ast_nodes())
+                .saturating_add(snd.ast_nodes()),
+            FlatLayout::Data { variants, .. } => {
+                let mut total = 1usize;
+                for (_, fs) in variants {
+                    for f in fs {
+                        total = total.saturating_add(f.ast_nodes());
+                    }
+                }
+                total
+            }
+            FlatLayout::FixedArray { elem, .. } => 1usize.saturating_add(elem.ast_nodes()),
+        }
+    }
+
     #[inline]
     fn within_bounds(&self, outer_depth: usize) -> bool {
         outer_depth.saturating_add(self.depth()) <= MAX_FLAT_LAYOUT_DEPTH
             && self
                 .logical_nodes()
                 .is_some_and(|n| n <= MAX_FLAT_LOGICAL_NODES)
+            && self.ast_nodes() <= MAX_FLAT_LAYOUT_AST_NODES
     }
 
-    fn infer_single(val: &Value, depth: usize) -> Option<Self> {
-        if depth >= MAX_FLAT_LAYOUT_DEPTH {
+    #[inline]
+    fn charge_ast(rem_ast: &mut usize, cost: usize) -> bool {
+        if let Some(next) = rem_ast.checked_sub(cost) {
+            *rem_ast = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn infer_single(val: &Value, depth: usize, rem_ast: &mut usize) -> Option<Self> {
+        if depth >= MAX_FLAT_LAYOUT_DEPTH || !Self::charge_ast(rem_ast, 1) {
             return None;
         }
         let layout = match val {
@@ -149,8 +181,8 @@ impl FlatLayout {
             Value::Bool(_) => FlatLayout::Bool,
             Value::Int(k, _) => FlatLayout::Int(*k),
             Value::Pair(ab) => {
-                let fst = Self::infer_single(&ab.0, depth + 1)?;
-                let snd = Self::infer_single(&ab.1, depth + 1)?;
+                let fst = Self::infer_single(&ab.0, depth + 1, rem_ast)?;
+                let snd = Self::infer_single(&ab.1, depth + 1, rem_ast)?;
                 let stride = fst.stride().checked_add(snd.stride())?;
                 if stride > MAX_FLAT_STRIDE {
                     return None;
@@ -172,7 +204,7 @@ impl FlatLayout {
                 let mut flayouts = Vec::with_capacity(fields.len());
                 let mut payload = 0usize;
                 for f in fields.iter() {
-                    let fl = Self::infer_single(f, depth + 1)?;
+                    let fl = Self::infer_single(f, depth + 1, rem_ast)?;
                     payload = payload.checked_add(fl.stride())?;
                     if payload > MAX_FLAT_STRIDE {
                         return None;
@@ -191,19 +223,25 @@ impl FlatLayout {
                 if len == 0 || len >= MAX_FLAT_LOGICAL_NODES {
                     return None;
                 }
-                let elem = match buf.as_ref() {
-                    ArrayBuf::Flat(slab) => slab.codec.canonical_layout()?.clone(),
-                    ArrayBuf::Generic { items, .. } => Self::infer_slice_depth(items, depth + 1)?,
+                let elem: Arc<FlatLayout> = match buf.as_ref() {
+                    ArrayBuf::Flat(slab) => {
+                        let FlatCodec::Canonical(ref arc_l) = slab.codec else {
+                            return None;
+                        };
+                        if !Self::charge_ast(rem_ast, arc_l.ast_nodes()) {
+                            return None;
+                        }
+                        Arc::clone(arc_l)
+                    }
+                    ArrayBuf::Generic { items, .. } => {
+                        Arc::new(Self::infer_slice_depth(items, depth + 1, rem_ast)?)
+                    }
                 };
                 let stride = elem.stride().checked_mul(len)?;
                 if stride > MAX_FLAT_STRIDE {
                     return None;
                 }
-                FlatLayout::FixedArray {
-                    elem: Box::new(elem),
-                    len,
-                    stride,
-                }
+                FlatLayout::FixedArray { elem, len, stride }
             }
             Value::Str(_) | Value::Bytes(_) | Value::Lazy(_) | Value::Blob(_) | Value::Dir(_) => {
                 return None;
@@ -212,17 +250,19 @@ impl FlatLayout {
         layout.within_bounds(depth).then_some(layout)
     }
 
-    fn unify_with(&mut self, val: &Value, depth: usize) -> bool {
+    fn unify_with(&mut self, val: &Value, depth: usize, rem_ast: &mut usize) -> bool {
         if depth >= MAX_FLAT_LAYOUT_DEPTH {
             return false;
         }
-        let ok = match (&mut *self, val) {
+        match (&mut *self, val) {
             (FlatLayout::Erased, Value::Erased)
             | (FlatLayout::Unit, Value::Unit)
             | (FlatLayout::Bool, Value::Bool(_)) => true,
             (FlatLayout::Int(k1), Value::Int(k2, _)) => k1 == k2,
             (FlatLayout::Pair { stride, fst, snd }, Value::Pair(ab)) => {
-                if !fst.unify_with(&ab.0, depth + 1) || !snd.unify_with(&ab.1, depth + 1) {
+                if !fst.unify_with(&ab.0, depth + 1, rem_ast)
+                    || !snd.unify_with(&ab.1, depth + 1, rem_ast)
+                {
                     return false;
                 }
                 let Some(ns) = fst.stride().checked_add(snd.stride()) else {
@@ -258,7 +298,7 @@ impl FlatLayout {
                         }
                         let mut payload = 0usize;
                         for (fl, fv) in fls.iter_mut().zip(fields.iter()) {
-                            if !fl.unify_with(fv, depth + 1) {
+                            if !fl.unify_with(fv, depth + 1, rem_ast) {
                                 return false;
                             }
                             let Some(next) = payload.checked_add(fl.stride()) else {
@@ -285,7 +325,7 @@ impl FlatLayout {
                         }
                         let mut fls = Vec::with_capacity(fields.len());
                         for f in fields.iter() {
-                            let Some(fl) = Self::infer_single(f, depth + 1) else {
+                            let Some(fl) = Self::infer_single(f, depth + 1, rem_ast) else {
                                 return false;
                             };
                             fls.push(fl);
@@ -335,16 +375,18 @@ impl FlatLayout {
                         {
                             return true;
                         }
+                        let elem_mut = Arc::make_mut(elem);
                         for i in 0..*len {
                             let item = slab.get(i).unwrap();
-                            if !elem.unify_with(&item, depth + 1) {
+                            if !elem_mut.unify_with(&item, depth + 1, rem_ast) {
                                 return false;
                             }
                         }
                     }
                     ArrayBuf::Generic { items, .. } => {
+                        let elem_mut = Arc::make_mut(elem);
                         for item in items {
-                            if !elem.unify_with(item, depth + 1) {
+                            if !elem_mut.unify_with(item, depth + 1, rem_ast) {
                                 return false;
                             }
                         }
@@ -360,24 +402,24 @@ impl FlatLayout {
                 true
             }
             _ => false,
-        };
-        ok && self.within_bounds(depth)
+        }
     }
 
-    fn infer_slice_depth(vals: &[Value], depth: usize) -> Option<Self> {
+    fn infer_slice_depth(vals: &[Value], depth: usize, rem_ast: &mut usize) -> Option<Self> {
         let first = vals.first()?;
-        let mut layout = Self::infer_single(first, depth)?;
+        let mut layout = Self::infer_single(first, depth, rem_ast)?;
         for v in &vals[1..] {
-            if !layout.unify_with(v, depth) {
+            if !layout.unify_with(v, depth, rem_ast) {
                 return None;
             }
         }
-        Some(layout)
+        layout.within_bounds(depth).then_some(layout)
     }
 
     /// Infer the tightest canonical `FlatLayout` covering all elements of a non-empty slice.
     pub fn infer_slice(vals: &[Value]) -> Option<Self> {
-        Self::infer_slice_depth(vals, 0)
+        let mut rem_ast = MAX_FLAT_LAYOUT_AST_NODES;
+        Self::infer_slice_depth(vals, 0, &mut rem_ast)
     }
 }
 
@@ -509,7 +551,7 @@ impl BytesCodec for FlatLayout {
             }
             FlatLayout::FixedArray { elem, len, .. } => {
                 Value::Array(Arc::new(ArrayBuf::Flat(FlatSlab {
-                    codec: FlatCodec::Canonical(Arc::new((**elem).clone())),
+                    codec: FlatCodec::Canonical(Arc::clone(elem)),
                     len: *len,
                     data: src.to_vec(),
                 })))
@@ -834,12 +876,40 @@ impl ArrayBuf {
         self.len() == 0
     }
 
-    /// Estimated step cost for copy-on-write cloning (`Arc::make_mut` when `strong_count > 1`, `R3-S3-05`).
+    /// Estimated step cost for copy-on-write cloning (`Arc::make_mut` when `strong_count > 1`, `R3-S3-05`, `R1V-S3-05`).
     pub fn cow_clone_step_cost(&self) -> usize {
         match self {
-            ArrayBuf::Flat(slab) => slab.data.len() / 64,
+            ArrayBuf::Flat(slab) => (slab.data.len() / 64).max(slab.len / 64),
             ArrayBuf::Generic { items, .. } => {
                 items.len().saturating_mul(std::mem::size_of::<Value>()) / 64
+            }
+        }
+    }
+
+    /// Try `O(1)` in-place mutation WITHOUT promoting `Flat -> Generic` (`R1V-S3-05`).
+    /// Returns `Ok(true)` if updated in place, `Ok(false)` if `Flat` needs metered promotion first.
+    pub fn try_set_in_place_no_promote(
+        &mut self,
+        idx: usize,
+        val: Value,
+    ) -> Result<Result<(), Value>, String> {
+        if idx >= self.len() {
+            return Err(format!(
+                "array index {idx} out of bounds (len={})",
+                self.len()
+            ));
+        }
+        match self {
+            ArrayBuf::Flat(slab) => {
+                if slab.set_in_place(idx, &val) {
+                    Ok(Ok(()))
+                } else {
+                    Ok(Err(val))
+                }
+            }
+            ArrayBuf::Generic { .. } => {
+                self.set_in_place(idx, val)?;
+                Ok(Ok(()))
             }
         }
     }

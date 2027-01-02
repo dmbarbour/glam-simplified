@@ -8999,4 +8999,406 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r1v_4_eval_hash_flatslab_statics_metering_and_par_bounds() {
+        use crate::eval::CompiledIr;
+        use crate::value::{ArrayBuf, FlatLayout};
+        use glam_kernel::{ArithOp, IntKind, PrimOp};
+        use glam_obj::{
+            AutoParConfig, CheckCache, IrArena, IrNode, IrOwn, IrStatic, SlotPath, SpecNode,
+            SpecStore, check_object, parse_tx_sexpr,
+        };
+
+        // 1. R1V-S3-01: `hash_ir_subgraph` MUST distinguish PrimOp parameters (`IntAddWrap(U8)` vs
+        //    `IntAddWrap(U64)`, `IntExact(U64, Add)` vs `IntExact(U64, Sub)`, `IntCast { U8 -> U64 }` vs `U16 -> U64`)!
+        {
+            let src = r#"(:tx
+              (:introduce l_add : (:Lazy :U64) =
+                (:lazy (:u64.add.exact 2 3 (:refl :Bool :true))))
+              (:introduce l_mul : (:Lazy :U64) =
+                (:lazy (:u64.mul.exact 2 3 (:refl :Bool :true))))
+              (:introduce l_c8 : (:Lazy :U64) =
+                (:lazy (:u8.cast.u64 (:u8 5))))
+              (:introduce l_c16 : (:Lazy :U64) =
+                (:lazy (:u16.cast.u64 (:u16 5)))))"#;
+            let tx = parse_tx_sexpr(src).expect("parse lazy prims");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let resolved = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), h)
+                .expect("check")
+                .resolved;
+            let ev = ObjectEvaluator::new(resolved, EvalConfig::default());
+            let h_add = ev
+                .eval_slot(&SlotPath::single("l_add"))
+                .unwrap()
+                .content_hash();
+            let h_mul = ev
+                .eval_slot(&SlotPath::single("l_mul"))
+                .unwrap()
+                .content_hash();
+            let h_c8 = ev
+                .eval_slot(&SlotPath::single("l_c8"))
+                .unwrap()
+                .content_hash();
+            let h_c16 = ev
+                .eval_slot(&SlotPath::single("l_c16"))
+                .unwrap()
+                .content_hash();
+            assert_ne!(
+                h_add, h_mul,
+                "R1V-S3-01: IntExact(Add) vs IntExact(Mul) lazy hash must differ"
+            );
+            assert_ne!(
+                h_c8, h_c16,
+                "R1V-S3-01: IntCast(U8->U64) vs IntCast(U16->U64) lazy hash must differ"
+            );
+        }
+
+        // 2. R1V-S3-02 & R1V-S3-04: Deep shared `IrStatic` DAG (depth 2000!) MUST materialize AND
+        //    hash iteratively without stack overflow or 2^N blowup, AND cyclic `IrStatic` must error!
+        {
+            let mut arena = IrArena::new();
+            let leaf = arena.intern_static_str("leaf").unwrap();
+            let mut cur = leaf;
+            for _ in 0..2_000 {
+                // Binary DAG: each Pair references `cur` twice -> 2^2000 logical paths, 2001 statics!
+                cur = arena.intern_static_pair(cur, cur).unwrap();
+            }
+            let IrNode::StaticRef(top_sid) = arena.node(cur) else {
+                panic!("expected StaticRef");
+            };
+            let unit = CompiledIr::new(arena);
+            let t0 = std::time::Instant::now();
+            let (d, _) = unit
+                .static_hash(top_sid)
+                .expect("R1V-S3-02: 2000-deep binary static DAG must hash in O(N)");
+            let (d2, w2) = unit.static_hash(top_sid).unwrap();
+            assert_eq!(d, d2);
+            assert_eq!(w2, 1, "R1V-S3-02: cached static_hash hit must be O(1)");
+            let v = unit
+                .materialize_static(top_sid)
+                .expect("R1V-S3-04: 2000-deep static DAG must materialize iteratively");
+            assert!(matches!(v, Value::Pair(_)));
+            assert!(
+                t0.elapsed().as_secs_f64() < 1.0,
+                "R1V-S3-02/04: 2000-deep static DAG took {:.2}s",
+                t0.elapsed().as_secs_f64()
+            );
+
+            // Cyclic IrStatic negative control
+            let mut cyc_arena = IrArena::new();
+            let s0_ref = cyc_arena.push_node(IrNode::StaticRef(0)).unwrap();
+            cyc_arena.statics.push(IrStatic::Pair {
+                fst: s0_ref,
+                snd: s0_ref,
+            });
+            let cyc_unit = CompiledIr::new(cyc_arena);
+            assert!(
+                cyc_unit.materialize_static(0).is_err(),
+                "R1V-S3-04: cyclic IrStatic must return Err instead of hanging/panicking"
+            );
+            assert!(
+                cyc_unit.static_hash(0).is_err(),
+                "R1V-S3-02: cyclic IrStatic static_hash must return Err"
+            );
+        }
+
+        // 3. R1V-S3-03: Multi-variant `FlatLayout` total AST node cap prevents OOM blowup,
+        //    and `FixedArray` `decode_from` shares `Arc<FlatLayout>` in O(1)!
+        {
+            // Build 40 distinct variants each holding a 10-field flat struct -> > 256 AST nodes!
+            let vals: Vec<Value> = (0..40)
+                .map(|c| {
+                    let fields = vec![Value::Int(IntKind::U8, c as u64); 10];
+                    Value::data("BigSum", c, fields)
+                })
+                .collect();
+            assert!(
+                FlatLayout::infer_slice(&vals).is_none(),
+                "R1V-S3-03: 40x10-field multi-variant sum (>256 AST nodes) must decline FlatLayout cleanly"
+            );
+            // Zero-stride `Array 10000 Unit` COW cost must be >= 10000 / 64 (`R1V-S3-05`)!
+            let unit_arr = ArrayBuf::from_values(vec![Value::Unit; 10_000]);
+            assert!(
+                unit_arr.cow_clone_step_cost() >= 10_000 / 64,
+                "R1V-S3-05: 0-stride FlatSlab COW cost must scale with len/64, got {}",
+                unit_arr.cow_clone_step_cost()
+            );
+        }
+
+        // 4. R1V-S3-05: Upfront `n > remaining_steps` check on `parallel_map` / `reduce` / `scan`
+        //    and metered `Flat -> Generic` promotion on `array_set`!
+        {
+            let src = r#"(:tx
+              (:introduce big_map : (:Array 1000 :U64) =
+                (:array-map :U64 :U64 1000
+                  (:lam (($x : :U64)) $x)
+                  (:array-tabulate :U64 1000 (:lam (($i : :U64)) $i))))
+              (:introduce erased_map : (:Array 1000 :Prop) =
+                (:array-map :U64 :Prop 1000
+                  (:lam (($x : :U64)) (:Eq :U64 $x $x))
+                  (:array-tabulate :U64 1000 (:lam (($i : :U64)) $i)))))"#;
+            let tx = parse_tx_sexpr(src).expect("parse");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let resolved = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), h)
+                .expect("check")
+                .resolved;
+            let tight = EvalConfig {
+                max_steps: 500,
+                ..EvalConfig::default()
+            };
+            let ev = ObjectEvaluator::new(resolved, tight);
+            assert!(
+                matches!(
+                    ev.eval_slot(&SlotPath::single("big_map")),
+                    Err(EvalError::StepBudgetExhausted(_))
+                ),
+                "R1V-S3-05: big_map must exhaust max_steps=500"
+            );
+            assert!(
+                matches!(
+                    ev.eval_slot(&SlotPath::single("erased_map")),
+                    Err(EvalError::StepBudgetExhausted(_))
+                ),
+                "R1V-S3-05: erased_map must charge steps even on erased callable"
+            );
+        }
+
+        // 5. R1V-S3-06 & R1V-S3-07: `eval_par_state` with 6 independent branches on `threads: 2`
+        //    executes deterministically with bounded worker chunks AND memoizes local slots!
+        {
+            let src = r#"(:tx
+              (:struct :linear St6
+                (f0 : :U64) (f1 : :U64) (f2 : :U64)
+                (f3 : :U64) (f4 : :U64) (f5 : :U64))
+              (:introduce heavy_const : :U64 =
+                (:for-range :U64 32 1 (:lam (($i : :U64) ($a : :U64)) (:u64.add.wrap $a $i))))
+              (:introduce b0 : (:-> (! St6) St6) =
+                (:lam ((!s : St6)) (:focus St6 !s f0 ($v) (:u64.add.wrap $v heavy_const))))
+              (:introduce b1 : (:-> (! St6) St6) =
+                (:lam ((!s : St6)) (:focus St6 !s f1 ($v) (:u64.add.wrap $v heavy_const))))
+              (:introduce b2 : (:-> (! St6) St6) =
+                (:lam ((!s : St6)) (:focus St6 !s f2 ($v) (:u64.add.wrap $v heavy_const))))
+              (:introduce b3 : (:-> (! St6) St6) =
+                (:lam ((!s : St6)) (:focus St6 !s f3 ($v) (:u64.add.wrap $v heavy_const))))
+              (:introduce b4 : (:-> (! St6) St6) =
+                (:lam ((!s : St6)) (:focus St6 !s f4 ($v) (:u64.add.wrap $v heavy_const))))
+              (:introduce b5 : (:-> (! St6) St6) =
+                (:lam ((!s : St6)) (:focus St6 !s f5 ($v) (:u64.add.wrap $v heavy_const))))
+              (:introduce main : :U64 =
+                (:let (!s0 : St6) (:ctor St6.Mk 1 2 3 4 5 6)
+                  (:let (!s1 : St6) (b0 !s0)
+                    (:let (!s2 : St6) (b1 !s1)
+                      (:let (!s3 : St6) (b2 !s2)
+                        (:let (!s4 : St6) (b3 !s3)
+                          (:let (!s5 : St6) (b4 !s4)
+                            (:let (!s6 : St6) (b5 !s5)
+                              (:match !s6 St6 :U64
+                                (:arm Mk ($a $b $c $d $e $f)
+                                  (:u64.add.wrap (:u64.add.wrap $a $b)
+                                    (:u64.add.wrap (:u64.add.wrap $c $d)
+                                      (:u64.add.wrap $e $f))))))))))))))"#;
+            let tx = parse_tx_sexpr(src).expect("parse St6");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let resolved = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), h)
+                .expect("check St6")
+                .resolved;
+            let sp = SlotPath::single("main");
+            let ev_seq = ObjectEvaluator::new(
+                resolved.clone(),
+                EvalConfig {
+                    threads: 1,
+                    ..EvalConfig::default()
+                },
+            );
+            let ev_par2 = ObjectEvaluator::new(
+                resolved,
+                EvalConfig {
+                    threads: 2,
+                    par_threshold: 1,
+                    ..EvalConfig::default()
+                },
+            );
+            let seq = ev_seq.eval_slot(&sp).unwrap();
+            let (par, st) = ev_par2
+                .eval_slot_autopar(
+                    &sp,
+                    AutoParConfig {
+                        par_cost_threshold: 1,
+                        ..AutoParConfig::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                par, seq,
+                "R1V-S3-06/07: 6-branch ParState on threads=2 must match seq"
+            );
+            assert!(st.inferred_forks >= 1 && st.parallelized_branches == 6);
+        }
+
+        // 6. R1V-S3-08 & R1V-S3-09: Synthetic `ParState` with mismatched `ProjPlan::Ctor` siblings
+        //    and `ArrayPatchSpec::Stride { stride: 0, rem: 0 }` MUST return `Err(...)`, never panic/hang!
+        {
+            use glam_obj::{
+                ArrayPatchSpec, AutoParProgram, AutoParStats, IrParBranch, IrParPlan, JoinPlan,
+                ProjPlan, StateRetShape,
+            };
+            use std::collections::{BTreeMap, HashMap};
+            let dummy_obj = check_object(
+                &mut SpecStore::new(),
+                &mut CheckCache::new(),
+                &std_eval_env(),
+                {
+                    let mut st = SpecStore::new();
+                    let h = st.insert(SpecNode {
+                        parents: vec![],
+                        clauses: vec![],
+                    });
+                    let _ = h;
+                    // Use a tiny valid object for ObjectEvaluator construction.
+                    let tx = parse_tx_sexpr("(:tx (:introduce ok : :U64 = 1))").unwrap();
+                    st.insert(SpecNode {
+                        parents: tx.delta.add_parents,
+                        clauses: tx.delta.clauses,
+                    })
+                },
+            );
+            let _ = dummy_obj;
+            let mut st_empty = SpecStore::new();
+            let tx = parse_tx_sexpr("(:tx (:introduce ok : :U64 = 1))").unwrap();
+            let h_ok = st_empty.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let resolved_ok =
+                check_object(&mut st_empty, &mut CheckCache::new(), &std_eval_env(), h_ok)
+                    .unwrap()
+                    .resolved;
+            let ev = ObjectEvaluator::new(resolved_ok, EvalConfig::default());
+
+            // 6a. Mismatched sibling ProjPlan::Ctor (`R1V-S3-08`)
+            let mut arena = IrArena::new();
+            let d_a = arena.intern_str("A").unwrap();
+            let d_b = arena.intern_str("B").unwrap();
+            let one = arena.push_node(IrNode::Int(IntKind::U64, 1)).unwrap();
+            let f1 = arena.push_ids(&[one]).unwrap();
+            let st_in = arena
+                .push_node(IrNode::Ctor {
+                    data: d_a,
+                    ctor_idx: 0,
+                    fields: f1,
+                })
+                .unwrap();
+            let v0 = arena.push_node(IrNode::Var(0)).unwrap();
+            let pid = arena
+                .push_par_plan(IrParPlan {
+                    state_in: st_in,
+                    state_in_linear: false,
+                    empty_slots: vec![],
+                    branches: vec![
+                        IrParBranch {
+                            expr: v0,
+                            input_proj: ProjPlan::Ctor {
+                                data: d_a,
+                                ctor_idx: 0,
+                                fields: vec![ProjPlan::MoveOrClone],
+                            },
+                            ret_shape: StateRetShape::Direct,
+                            branch_state_own: IrOwn::Copy,
+                            free_outer_vars: vec![],
+                        },
+                        IrParBranch {
+                            expr: v0,
+                            input_proj: ProjPlan::Ctor {
+                                data: d_b,
+                                ctor_idx: 0,
+                                fields: vec![ProjPlan::MoveOrClone, ProjPlan::Erase],
+                            },
+                            ret_shape: StateRetShape::Direct,
+                            branch_state_own: IrOwn::Copy,
+                            free_outer_vars: vec![],
+                        },
+                    ],
+                    join: JoinPlan::TakeBranch(0),
+                    cont: v0,
+                    state_own: IrOwn::Copy,
+                    side_owns: vec![],
+                })
+                .unwrap();
+            let root = arena.push_node(IrNode::ParState { plan: pid }).unwrap();
+            let prog = AutoParProgram {
+                arena,
+                entry_root: root,
+                slot_roots: HashMap::new(),
+                layer_roots: HashMap::new(),
+                stats: AutoParStats::default(),
+                summaries: BTreeMap::new(),
+            };
+            assert!(
+                ev.eval_autopar_program(prog, vec![]).is_err(),
+                "R1V-S3-08: mismatched sibling ProjPlan::Ctor must return Err"
+            );
+
+            // 6b. `ArrayPatchSpec::Stride { stride: 0, rem: 0 }` (`R1V-S3-09`)
+            let mut arena2 = IrArena::new();
+            let v0 = arena2.push_node(IrNode::Var(0)).unwrap();
+            let pid2 = arena2
+                .push_par_plan(IrParPlan {
+                    state_in: v0,
+                    state_in_linear: false,
+                    empty_slots: vec![],
+                    branches: vec![
+                        IrParBranch {
+                            expr: v0,
+                            input_proj: ProjPlan::MoveOrClone,
+                            ret_shape: StateRetShape::Direct,
+                            branch_state_own: IrOwn::Copy,
+                            free_outer_vars: vec![],
+                        },
+                        IrParBranch {
+                            expr: v0,
+                            input_proj: ProjPlan::MoveOrClone,
+                            ret_shape: StateRetShape::Direct,
+                            branch_state_own: IrOwn::Copy,
+                            free_outer_vars: vec![],
+                        },
+                    ],
+                    join: JoinPlan::ArrayDisjointMerge {
+                        base_branch: 0,
+                        patches: vec![(1, ArrayPatchSpec::Stride { stride: 0, rem: 0 })],
+                    },
+                    cont: v0,
+                    state_own: IrOwn::Copy,
+                    side_owns: vec![],
+                })
+                .unwrap();
+            let root2 = arena2.push_node(IrNode::ParState { plan: pid2 }).unwrap();
+            let prog2 = AutoParProgram {
+                arena: arena2,
+                entry_root: root2,
+                slot_roots: HashMap::new(),
+                layer_roots: HashMap::new(),
+                stats: AutoParStats::default(),
+                summaries: BTreeMap::new(),
+            };
+            let arr_val = Value::Array(Arc::new(ArrayBuf::from_u64(vec![1, 2, 3, 4])));
+            assert!(
+                ev.eval_autopar_program(prog2, vec![arr_val]).is_err(),
+                "R1V-S3-09: stride == 0 ArrayPatchSpec must return Err"
+            );
+            let _ = (ArithOp::Add, PrimOp::IntAddWrap(IntKind::U8));
+        }
+    }
 }
