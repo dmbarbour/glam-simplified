@@ -9144,7 +9144,7 @@ mod tests {
             .with_prop(true),
         )
         .expect("register Prop Acc");
-        assert!(env.get_inductive("Acc").unwrap().allows_large_elim(&env));
+        assert!(env.get_inductive("Acc").unwrap().allows_large_elim);
 
         // Concrete relation `lt_u64 (0 y x : U64) : Prop := Eq Bool (y < x) true`
         let lt_body = Term::lam(
@@ -9593,9 +9593,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !env.get_inductive("PropExists")
-                .unwrap()
-                .allows_large_elim(&env),
+            !env.get_inductive("PropExists").unwrap().allows_large_elim,
             "PropExists has non-Prop unpinned field and must forbid large elim"
         );
         let pe_elim = Term::lam(
@@ -9637,7 +9635,7 @@ mod tests {
             .with_prop(true),
         )
         .unwrap();
-        assert!(!env.get_inductive("PropOr").unwrap().allows_large_elim(&env));
+        assert!(!env.get_inductive("PropOr").unwrap().allows_large_elim);
         let prop_true = Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal);
         let por_tt = Term::DataTy {
             name: "PropOr".into(),
@@ -10101,5 +10099,96 @@ mod tests {
             infer_closed(&env, &bad_dup_before_absurd).is_err(),
             "R1V-S1-04 negative control: duplicating linear token before 0-arm match must fail"
         );
+    }
+
+    #[test]
+    fn audit_r1h_1_prop_match_capture_frozen_large_elim_and_merge_inds() {
+        let mut env = Env::new();
+        env.insert_opaque(
+            GlobalKey::Slot("LinTok".into()),
+            Term::Sort(Sort::Val(0, ResourceMode::LINEAR)),
+        );
+        let lin_tok = Term::Global(GlobalKey::Slot("LinTok".into()));
+        env.insert_opaque(
+            GlobalKey::Slot("drop_tok".into()),
+            Term::pi(Usage::One, lin_tok.clone(), Term::UnitTy),
+        );
+        let drop_tok = Term::Global(GlobalKey::Slot("drop_tok".into()));
+        env.register_inductive_group(vec![InductiveSpec {
+            name: "EqUnit".into(),
+            params: vec![],
+            indices: vec![],
+            ctors: vec![CtorDecl::new("Refl", vec![])],
+            mode: ResourceMode::UNRESTRICTED,
+            is_prop: true,
+        }])
+        .unwrap();
+        let eq_refl = Term::Ctor {
+            data_name: "EqUnit".into(),
+            ctor_idx: 0,
+            type_args: vec![],
+            fields: vec![],
+        };
+
+        // 1. R1H-HB-09: `Match` on `Prop` scrutinee capturing/duplicating linear token MUST FAIL!
+        let bad_prop_match = Term::lam(
+            Usage::One,
+            lin_tok.clone(),
+            Term::let_in(
+                Usage::Many,
+                Term::UnitTy,
+                Term::Match {
+                    scrutinee: Box::new(Term::let_in(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(drop_tok.clone(), Term::Var(0)),
+                        Term::let_in(
+                            Usage::Many,
+                            Term::UnitTy,
+                            Term::app(drop_tok.clone(), Term::Var(1)),
+                            eq_refl.clone(),
+                        ),
+                    )),
+                    motive_arity: 0,
+                    ret_ty: Box::new(Term::UnitTy),
+                    arms: vec![MatchArm {
+                        ctor_idx: 0,
+                        field_count: 0,
+                        body: Term::UnitVal,
+                    }],
+                },
+                Term::app(drop_tok, Term::Var(1)),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_prop_match).is_err(),
+            "R1H-HB-09: Match on Prop scrutinee duplicating linear handle MUST fail"
+        );
+
+        // 2. R1H-HC-01: `allows_large_elim` is frozen at registration time (immune to later decl mutation)!
+        env.insert_opaque(GlobalKey::Slot("SProp".into()), Term::prop());
+        env.register_inductive_group(vec![InductiveSpec {
+            name: "BoxSProp".into(),
+            params: vec![],
+            indices: vec![],
+            ctors: vec![CtorDecl::new(
+                "Mk",
+                vec![(Usage::Zero, Term::Global(GlobalKey::Slot("SProp".into())))],
+            )],
+            mode: ResourceMode::UNRESTRICTED,
+            is_prop: true,
+        }])
+        .unwrap();
+        assert!(env.get_inductive("BoxSProp").unwrap().allows_large_elim);
+        // Removing `SProp` from a derived env MUST NOT flip `allows_large_elim`!
+        let mut derived = env.clone();
+        derived.remove(&GlobalKey::Slot("SProp".into()));
+        assert!(derived.get_inductive("BoxSProp").unwrap().allows_large_elim);
+
+        // 3. R1H-HB-04: `merge_inductives_from` preserves existing inductives even when `other` is empty!
+        let empty = Env::new();
+        derived.merge_inductives_from(&empty);
+        assert!(derived.get_inductive("BoxSProp").is_some());
+        assert!(derived.get_inductive("EqUnit").is_some());
     }
 }

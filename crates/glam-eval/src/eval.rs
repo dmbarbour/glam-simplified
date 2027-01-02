@@ -869,17 +869,21 @@ impl ObjectEvaluator {
                     Some(&mut new_inds),
                 ) {
                     Ok(Some(IrId::ERASED)) => {
-                        self.base_env
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .copy_inductives_from(&new_inds);
+                        if new_inds.iter_inductives().next().is_some() {
+                            self.base_env
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .merge_inductives_from(&new_inds);
+                        }
                         CompiledEntry::Erased
                     }
                     Ok(Some(root)) => {
-                        self.base_env
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .copy_inductives_from(&new_inds);
+                        if new_inds.iter_inductives().next().is_some() {
+                            self.base_env
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .merge_inductives_from(&new_inds);
+                        }
                         CompiledEntry::Compiled(CompiledIr::new(arena), root)
                     }
                     Ok(None) => CompiledEntry::Unknown(path.to_dotted()),
