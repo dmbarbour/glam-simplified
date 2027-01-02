@@ -488,6 +488,25 @@ fn insert_proof_builtin_with_deps(env: &mut Env, b: BuiltinId) {
 
 /// Insert declarations into `env` ONLY for proof builtins actually referenced inside `term`
 /// (iterative `O(1)` stack; zero allocation when `term` mentions no proof builtins).
+pub fn collect_used_proof_builtins(term: &Term, out: &mut std::collections::BTreeSet<BuiltinId>) {
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        if let Term::Global(GlobalKey::Builtin(b)) = cur {
+            out.insert(*b);
+        }
+        let _ = cur.try_visit_children(&mut |_, c| {
+            stack.push(c);
+            Ok::<(), ()>(())
+        });
+    }
+}
+
+pub fn insert_proof_builtins(env: &mut Env, builtins: &[BuiltinId]) {
+    for &b in builtins {
+        insert_proof_builtin_with_deps(env, b);
+    }
+}
+
 pub fn insert_used_proof_builtins(env: &mut Env, term: &Term) {
     let mut stack = vec![term];
     while let Some(cur) = stack.pop() {

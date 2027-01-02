@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::prim::{IntKind, PrimOp};
 use crate::term::{BuiltinId, GlobalKey, Term, push_children};
@@ -171,8 +172,8 @@ fn large_elim_ok(env: &Env, d: &InductiveDecl) -> bool {
 /// Global typing environment (declarations + registered inductive datatypes).
 #[derive(Clone, Debug, Default)]
 pub struct Env {
-    decls: BTreeMap<GlobalKey, Decl>,
-    inductives: BTreeMap<String, InductiveDecl>,
+    decls: BTreeMap<GlobalKey, Arc<Decl>>,
+    inductives: BTreeMap<String, Arc<InductiveDecl>>,
 }
 
 impl Env {
@@ -180,31 +181,37 @@ impl Env {
         Self::default()
     }
     pub fn insert_opaque(&mut self, key: impl Into<GlobalKey>, ty: Term) {
-        self.decls.insert(key.into(), Decl { ty, body: None });
+        self.decls
+            .insert(key.into(), Arc::new(Decl { ty, body: None }));
     }
     pub fn insert_transparent(&mut self, key: impl Into<GlobalKey>, ty: Term, body: Term) {
         self.decls.insert(
             key.into(),
-            Decl {
+            Arc::new(Decl {
                 ty,
                 body: Some(body),
-            },
+            }),
         );
     }
-    pub fn get(&self, key: &GlobalKey) -> Option<&Decl> {
-        self.decls.get(key)
+    pub fn insert_decl_arc(&mut self, key: impl Into<GlobalKey>, decl: Arc<Decl>) {
+        self.decls.insert(key.into(), decl);
     }
-    pub fn remove(&mut self, key: &GlobalKey) -> Option<Decl> {
+    pub fn get(&self, key: &GlobalKey) -> Option<&Decl> {
+        self.decls.get(key).map(Arc::as_ref)
+    }
+    pub fn remove(&mut self, key: &GlobalKey) -> Option<Arc<Decl>> {
         self.decls.remove(key)
     }
     pub fn get_inductive(&self, name: &str) -> Option<&InductiveDecl> {
-        self.inductives.get(name)
+        self.inductives.get(name).map(Arc::as_ref)
     }
     pub fn iter_decls(&self) -> impl Iterator<Item = (&GlobalKey, &Decl)> {
-        self.decls.iter()
+        self.decls.iter().map(|(k, v)| (k, v.as_ref()))
     }
     pub fn iter_inductives(&self) -> impl Iterator<Item = (&str, &InductiveDecl)> {
-        self.inductives.iter().map(|(k, v)| (k.as_str(), v))
+        self.inductives
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_ref()))
     }
     pub fn register_inductive(
         &mut self,
@@ -286,7 +293,7 @@ impl Env {
                 return Err(non_pos_err(other, "inductive has existing dependents"));
             }
         }
-        let saved: Vec<(String, InductiveDecl)> = group
+        let saved: Vec<_> = group
             .iter()
             .filter_map(|s| self.inductives.remove(&s.name).map(|d| (s.name.clone(), d)))
             .collect();
@@ -341,19 +348,16 @@ impl Env {
                 ));
             }
             if s.is_prop && s.mode.is_substructural() {
-                return Err((
-                    s.name.clone(),
-                    KernelError::NonPositiveInductive(
-                        s.name.clone(),
-                        "Prop inductive cannot be substructural".into(),
-                    ),
+                return Err(non_pos_err(
+                    &s.name,
+                    "Prop inductive cannot be substructural",
                 ));
             }
         }
         for s in &group {
             self.inductives.insert(
                 s.name.clone(),
-                InductiveDecl {
+                Arc::new(InductiveDecl {
                     name: s.name.clone(),
                     params: s.params.clone(),
                     indices: s.indices.clone(),
@@ -364,7 +368,7 @@ impl Env {
                     level: 0,
                     param_strictly_positive: vec![true; s.params.len()],
                     allows_large_elim: !s.is_prop,
-                },
+                }),
             );
         }
         let res = (|| -> Result<(), (String, KernelError)> {
@@ -406,7 +410,7 @@ impl Env {
             }
             for (i, s) in group.iter().enumerate() {
                 if let Some(d) = self.inductives.get_mut(&s.name) {
-                    d.is_recursive = reach[i][i];
+                    Arc::make_mut(d).is_recursive = reach[i][i];
                 }
             }
             let check_header = |env: &Env,
@@ -426,12 +430,9 @@ impl Env {
                 for (imult, ity) in &s.indices {
                     charge_infer_steps((ctx.len() / 16).max(1)).map_err(|e| (s.name.clone(), e))?;
                     if *imult != Usage::Zero {
-                        return Err((
-                            s.name.clone(),
-                            KernelError::NonPositiveInductive(
-                                s.name.clone(),
-                                "inductive indices must have Usage::Zero".into(),
-                            ),
+                        return Err(non_pos_err(
+                            &s.name,
+                            "inductive indices must have Usage::Zero",
                         ));
                     }
                     let is = ensure_sort(env, &mut ctx, ity).map_err(|e| (s.name.clone(), e))?;
@@ -552,7 +553,7 @@ impl Env {
                         }
                         new_psp.push(ok);
                     }
-                    let d = self.inductives.get_mut(&s.name).unwrap();
+                    let d = Arc::make_mut(self.inductives.get_mut(&s.name).unwrap());
                     if eff_mode != d.mode || lvl != d.level || new_psp != d.param_strictly_positive
                     {
                         (d.mode, d.level, d.param_strictly_positive, changed) =
@@ -581,13 +582,9 @@ impl Env {
                         if mentions_target(self, PosTarget::Data(&other.name), ity, 32)
                             .map_err(|e| (s.name.clone(), e))?
                         {
-                            return Err((
-                                s.name.clone(),
-                                KernelError::NonPositiveInductive(
-                                    s.name.clone(),
-                                    "index type cannot mention inductive in same mutual group"
-                                        .into(),
-                                ),
+                            return Err(non_pos_err(
+                                &s.name,
+                                "index type cannot mention inductive in same mutual group",
                             ));
                         }
                     }
@@ -629,7 +626,7 @@ impl Env {
             }
             for s in &group {
                 let ok = large_elim_ok(self, &self.inductives[&s.name]);
-                self.inductives.get_mut(&s.name).unwrap().allows_large_elim = ok;
+                Arc::make_mut(self.inductives.get_mut(&s.name).unwrap()).allows_large_elim = ok;
             }
             Ok(())
         })();

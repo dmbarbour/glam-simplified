@@ -12270,4 +12270,249 @@ mod tests {
             "R1H-HC-01: shadowed base_env S:Prop MUST NOT permit illegal large elim on BoxS: {res2:?}"
         );
     }
+
+    #[test]
+    fn audit_r2h_2_cache_shadow_state_depth_prior_mult_env_arc_and_wire() {
+        // 1. `R2H-HC-02`: `CheckCache` MUST NOT reuse a cached `FactHash` when a second spec
+        //    shadows a `base_env` declaration that `bar` depended on indirectly!
+        {
+            let mut base = Env::new();
+            base.insert_transparent(
+                glam_kernel::GlobalKey::slot("secret"),
+                Term::type_u(0),
+                Term::u64_ty(),
+            );
+            base.insert_transparent(
+                glam_kernel::GlobalKey::slot("h"),
+                Term::type_u(0),
+                Term::Global(glam_kernel::GlobalKey::slot("secret")),
+            );
+            let mut store = SpecStore::new();
+            let s1 = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("bar"),
+                ClauseKind::Introduce {
+                    contract: ObjTerm::slot("h"),
+                    body: SlotBody::term(ObjTerm::u64_val(42), vec![]),
+                },
+            )));
+            let s2 = store.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("secret"),
+                        ClauseKind::Introduce {
+                            contract: ObjTerm::BoolTy,
+                            body: SlotBody::term(ObjTerm::BoolVal(true), vec![]),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("bar"),
+                        ClauseKind::Introduce {
+                            contract: ObjTerm::slot("h"),
+                            body: SlotBody::term(ObjTerm::u64_val(42), vec![]),
+                        },
+                    )),
+            );
+            let mut cache = CheckCache::new();
+            check_object(&mut store, &mut cache, &base, s1).expect("s1 checks cleanly");
+            let res2 = check_object(&mut store, &mut cache, &base, s2);
+            assert!(
+                res2.is_err(),
+                "R2H-HC-02: shadowing base_env `secret` MUST invalidate CheckCache for `bar`: {res2:?}"
+            );
+        }
+
+        // 2. `R2H-HC-03`: Nested `(:state ...)` blocks with `:peek` / `<-` MUST update
+        //    cumulative `self.ast_depth` against `MAX_NON_LET_DEPTH (128)` so a 2,016-deep
+        //    `LetPair`/`Borrow` AST can NEVER be constructed!
+        {
+            let mut src = String::from(
+                "(:tx\n  (:struct :linear S (a : :U64))\n  (:introduce f : (:-> (! S) (:sigma (!s : S) :U64)) =\n    (:lam ((!s : S)) (:pair (! !s) 0 : (:sigma (!s2 : S) :U64))))\n  (:introduce deep : (:-> (! S) S) =\n    (:lam ((!s : S))\n",
+            );
+            // 10 nested `:state` blocks each containing 20 `<-` steps = 200 nested `LetPair` (> 128)!
+            for lvl in 0..10 {
+                src.push_str("      (:state (!s : S)\n");
+                for step in 0..20 {
+                    src.push_str(&format!("        ($r_{lvl}_{step} <- (f))\n"));
+                }
+            }
+            src.push_str("        !s");
+            for _ in 0..10 {
+                src.push(')');
+            }
+            src.push_str(")))\n");
+            let err = parse_tx_sexpr(&src).expect_err(
+                "R2H-HC-03: 10x20=200 cumulative `<-` nested :state blocks must exceed MAX_NON_LET_DEPTH (128)",
+            );
+            assert!(
+                err.message.contains("max non-Let AST depth")
+                    || err.message.contains("nesting depth"),
+                "R2H-HC-03: unexpected error: {err:?}"
+            );
+        }
+
+        // 3. `R2H-HA-03`: `SlotLayer.prior_mult` matches `cache.rs` layer `k+1`'s exact
+        //    `ReadDep::Impl` footprint AND is committed into `ImplHash`!
+        {
+            let mut store = SpecStore::new();
+            // Case A: `tb : TyBox = { t = :U64 }`, child overrides `x : (:unfold tb (:proj tb t))`
+            // using `_x` twice -> `prior_mult` MUST be `Usage::Many` so `elaborate_term` checks!
+            let p_doc = parse_tx_sexpr(
+                r#"(:tx
+                  (:struct TyBox (t : (:Type 0 :linear)))
+                  (:introduce tb : TyBox = (:new TyBox (t :U64)))
+                  (:introduce x : (:proj (:unfold tb) t) = 10))"#,
+            )
+            .unwrap();
+            let p_h = store.insert(SpecNode {
+                parents: p_doc.delta.add_parents,
+                clauses: p_doc.delta.clauses,
+            });
+            let c_doc = parse_tx_sexpr(
+                r#"(:tx
+                  (:override x : (:proj (:unfold tb) t) = (:u64.add.wrap _x _x)))"#,
+            )
+            .unwrap();
+            let c_h = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(p_h)],
+                clauses: c_doc.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep = check_object(&mut store, &mut cache, &Env::new(), c_h)
+                .expect("R2H-HA-03 Case A checks");
+            let x_slot = rep.resolved.slots.get(&SlotPath::single("x")).unwrap();
+            let ResolvedSlot::Term {
+                contract, layers, ..
+            } = x_slot
+            else {
+                panic!("expected Term");
+            };
+            assert_eq!(
+                layers[0].prior_mult,
+                Usage::Many,
+                "R2H-HA-03 Case A: unfolding tb via layer 1 ReadDep::Impl resolves (:proj tb t) ~> :U64 (Many)!"
+            );
+            let elab = x_slot.elaborate_term(&SlotPath::single("x")).unwrap();
+            let mut kenv = Env::new();
+            let tb_slot = rep.resolved.slots.get(&SlotPath::single("tb")).unwrap();
+            let ResolvedSlot::Term {
+                contract: tb_ct, ..
+            } = tb_slot
+            else {
+                panic!();
+            };
+            crate::infer::register_used_synthetic_records(&mut kenv, tb_ct);
+            crate::infer::register_used_synthetic_records(&mut kenv, contract);
+            crate::infer::register_used_synthetic_records(&mut kenv, &elab);
+            kenv.insert_transparent(
+                glam_kernel::GlobalKey::slot("tb"),
+                tb_ct.clone(),
+                tb_slot.elaborate_term(&SlotPath::single("tb")).unwrap(),
+            );
+            glam_kernel::check(&kenv, &elab, contract)
+                .expect("R2H-HA-03 Case A: elaborate_term MUST pass glam_kernel::check!");
+
+            // Case B: SAME `tb : TyBox = { t = :U64 }`, but 2-layer `y : (:proj tb t)` does NOT
+            // `:unfold tb` (only `ReadDep::Interface(tb)`): `tb` stays opaque to layer 1, so
+            // `(:proj tb t)` has sort `Type 0 :linear` -> `layers[0].prior_mult` MUST be `Usage::One`!
+            let p2_doc = parse_tx_sexpr(
+                r#"(:tx
+                  (:struct TyBox (t : (:Type 0 :linear)))
+                  (:introduce tb : TyBox = (:new TyBox (t :U64)))
+                  (:abstract mk_t : (:proj tb t))
+                  (:introduce y : (:proj tb t) = mk_t))"#,
+            )
+            .unwrap();
+            let p2_h = store.insert(SpecNode {
+                parents: p2_doc.delta.add_parents,
+                clauses: p2_doc.delta.clauses,
+            });
+            let c2_doc = parse_tx_sexpr(r#"(:tx (:override y = _y))"#).unwrap();
+            let c2_h = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(p2_h)],
+                clauses: c2_doc.delta.clauses,
+            });
+            let rep2 = check_object(&mut store, &mut CheckCache::new(), &Env::new(), c2_h)
+                .expect("R2H-HA-03 Case B checks");
+            let ResolvedSlot::Term { layers: l2, .. } =
+                rep2.resolved.slots.get(&SlotPath::single("y")).unwrap()
+            else {
+                panic!();
+            };
+            assert_eq!(
+                l2[0].prior_mult,
+                Usage::One,
+                "R2H-HA-03 Case B: non-unfolded opaque (:proj tb t) must keep prior_mult == Usage::One!"
+            );
+        }
+
+        // 4. `R2H-HA-04`: Wire envelopes with `ReadDep` or `ParentEdge::LateBound` depth >
+        //    `MAX_PATH_SEGMENTS (64)` MUST be rejected on decode!
+        {
+            let bad_dep_spec = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("x"),
+                ClauseKind::Introduce {
+                    contract: ObjTerm::u64_ty(),
+                    body: SlotBody::term(
+                        ObjTerm::u64_val(1),
+                        vec![ReadDep::Interface {
+                            depth: crate::path::MAX_PATH_SEGMENTS + 1,
+                            path: SlotPath::single("y"),
+                        }],
+                    ),
+                },
+            ));
+            let env1 = bad_dep_spec.to_envelope(glam_hash::HashAlg::Blake3_256);
+            assert!(
+                SpecNode::from_envelope(&env1).is_err(),
+                "R2H-HA-04a: ReadDep depth > MAX_PATH_SEGMENTS must fail wire decode"
+            );
+
+            let bad_parent_spec = SpecNode {
+                parents: vec![ParentEdge::late_bound_at(
+                    crate::path::MAX_PATH_SEGMENTS + 1,
+                    SlotPath::single("p"),
+                )],
+                clauses: vec![],
+            };
+            let env2 = bad_parent_spec.to_envelope(glam_hash::HashAlg::Blake3_256);
+            assert!(
+                SpecNode::from_envelope(&env2).is_err(),
+                "R2H-HA-04b: LateBound ParentEdge depth > MAX_PATH_SEGMENTS must fail wire decode"
+            );
+        }
+
+        // 5. `R2H-HC-04`: 400 callers unfolding a large 400-binding `:let*` slot `big` MUST
+        //    complete in << 3s via `Arc<Decl>` sharing (O(1) per caller instead of cloning)!
+        {
+            let mut src =
+                String::from("(:tx\n  (:introduce big : :U64 = (:let* ((($x0 : :U64) 1)\n");
+            for i in 1..400 {
+                src.push_str(&format!(
+                    "    (($x{i} : :U64) (:u64.add.wrap $x{} 1))\n",
+                    i - 1
+                ));
+            }
+            src.push_str("  ) $x399))\n");
+            for i in 0..400 {
+                src.push_str(&format!(
+                    "  (:introduce c{i} : :U64 = (:u64.add.wrap (:unfold big) {i}))\n"
+                ));
+            }
+            src.push(')');
+            let doc = parse_tx_sexpr(&src).expect("parse R2H-HC-04");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let t0 = std::time::Instant::now();
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), h)
+                .expect("check R2H-HC-04");
+            assert!(
+                t0.elapsed().as_secs_f64() < 3.0,
+                "R2H-HC-04: 400 callers unfolding big slot must reuse Arc<Decl> rapidly, took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
 }

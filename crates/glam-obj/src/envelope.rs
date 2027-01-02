@@ -2237,6 +2237,12 @@ fn read_read_dep(r: &mut WireReader<'_>) -> Result<ReadDep, ObjError> {
         )));
     }
     let depth = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+    if depth > crate::path::MAX_PATH_SEGMENTS {
+        return Err(ObjError::EnvelopeDecode(format!(
+            "wire ReadDep depth {depth} exceeds maximum ({})",
+            crate::path::MAX_PATH_SEGMENTS
+        )));
+    }
     let path = read_slot_path(r)?;
     match tag {
         0 => Ok(ReadDep::Interface { depth, path }),
@@ -2300,6 +2306,12 @@ fn read_parent_edge(r: &mut WireReader<'_>, refs: &[ContentHash]) -> Result<Pare
         }
         1 => {
             let depth = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+            if depth > crate::path::MAX_PATH_SEGMENTS {
+                return Err(ObjError::EnvelopeDecode(format!(
+                    "wire LateBound ParentEdge depth {depth} exceeds maximum ({})",
+                    crate::path::MAX_PATH_SEGMENTS
+                )));
+            }
             let target_slot = read_slot_path(r)?;
             let edge_map = read_edge_map(r)?;
             Ok(ParentEdge::LateBound {

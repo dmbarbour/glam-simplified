@@ -1670,6 +1670,21 @@ pub fn build_layer_kernel_env(
                     }
                 }
             }
+            let prev_nodes: usize = layers[..idx]
+                .iter()
+                .map(|l| {
+                    crate::resolve::count_term_nodes_capped(
+                        &l.term,
+                        crate::resolve::MAX_PRIOR_ELAB_NODES,
+                    )
+                })
+                .fold(0usize, usize::saturating_add);
+            if prev_nodes > env_node_budget {
+                return Err(ObjError::ResourceLimitExceeded(format!(
+                    "IR kernel-env PriorImpl node budget exceeded at '{}'",
+                    path
+                )));
+            }
             let prev_term = elaborate_layers(path, &layers[..idx]);
             pending_terms.push(prev.contract.clone());
             pending_terms.push(prev_term.clone());
@@ -1763,6 +1778,21 @@ pub fn build_layer_kernel_env(
                             continue;
                         }
                         progressed = true;
+                        let impl_nodes: usize = dlayers
+                            .iter()
+                            .map(|l| {
+                                crate::resolve::count_term_nodes_capped(
+                                    &l.term,
+                                    crate::resolve::MAX_PRIOR_ELAB_NODES,
+                                )
+                            })
+                            .fold(0usize, usize::saturating_add);
+                        if impl_nodes > env_node_budget {
+                            return Err(ObjError::ResourceLimitExceeded(format!(
+                                "IR kernel-env Impl dep node budget exceeded at '{}'",
+                                dp
+                            )));
+                        }
                         let body = elaborate_layers(&dp, dlayers);
                         pending_terms.push(ct.clone());
                         pending_terms.push(body.clone());
@@ -1997,6 +2027,18 @@ pub fn build_term_kernel_env(obj: &ResolvedObject, base_env: &Env, term: &Term) 
                             continue;
                         }
                         progressed = true;
+                        let impl_nodes: usize = dlayers
+                            .iter()
+                            .map(|l| {
+                                crate::resolve::count_term_nodes_capped(
+                                    &l.term,
+                                    crate::resolve::MAX_PRIOR_ELAB_NODES,
+                                )
+                            })
+                            .fold(0usize, usize::saturating_add);
+                        if impl_nodes > crate::resolve::MAX_PRIOR_ELAB_NODES {
+                            continue;
+                        }
                         let body = elaborate_layers(&dp, dlayers);
                         pending_terms.push(ct.clone());
                         pending_terms.push(body.clone());
